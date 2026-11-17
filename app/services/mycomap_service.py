@@ -81,7 +81,22 @@ _MYCOMAP_HISTORY_CACHE_KEY = "dikarya:mycomap:blast_history:member:{}:limit:100"
 # for everyone for this long instead. Redis-backed; without Redis it fails open.
 MYCOMAP_HISTORY_BACKOFF_SECONDS = 300
 _HISTORY_BACKOFF_KEY = "dikarya:mycomap:history_backoff"
-MYCOMAP_NCBI_RERUN_WAIT_SECONDS = 600
+# Alan 11/17/26 - An NCBI rebuild of an existing MycoMap.com BLAST used to be
+# one fixed 10-minute wait. MycoMap now answers ~90% of NCBI searches from a
+# local copy of the database, and over 2026-10-20..11-17 every rebuild was
+# already complete at that single 10-minute check except one (xd2b, ~70 min,
+# stuck at queue position 1); 70 newly created BLASTs measured on the
+# one-minute poll had NCBI results by the first check (~60 s) and nearly all of
+# the rest by 3-4 minutes. So check soon and often while an answer is likely
+# and back off as the wait grows: the next check comes after a quarter of the
+# time already waited (min 15 s, max 2 min), which keeps the extra wait to at
+# most ~25% while costing ~17 status reads over the full 15-minute budget.
+# After the budget the job proceeds exactly as the fixed wait did -- a still-
+# queued NCBI search builds from local hits and is rechecked hourly.
+MYCOMAP_NCBI_RERUN_MAX_WAIT_SECONDS = 15 * 60
+MYCOMAP_NCBI_RERUN_MIN_CHECK_SECONDS = 15
+MYCOMAP_NCBI_RERUN_MAX_CHECK_SECONDS = 120
+MYCOMAP_NCBI_RERUN_BACKOFF_FRACTION = 0.25
 MYCOMAP_NCBI_POLL_INTERVAL_SECONDS = 60
 MYCOMAP_NCBI_POLL_MAX_ATTEMPTS = 120
 MYCOMAP_NCBI_LOCAL_FALLBACK_SECONDS = 600
@@ -520,14 +535,94 @@ def validate_mycomap_rerun_limit(value, result_type: str = "local") -> Tuple[int
     return limit, None
 
 
-def get_mycomap_ncbi_rerun_wait_seconds() -> int:
-    """Return how long to wait after queueing an async MycoMap NCBI rerun."""
+def get_mycomap_ncbi_rerun_max_wait_seconds() -> int:
+    """Return how long to keep checking an NCBI rebuild before importing anyway."""
     return _env_int(
-        "MYCOMAP_NCBI_RERUN_WAIT_SECONDS",
-        MYCOMAP_NCBI_RERUN_WAIT_SECONDS,
-        min_value=0,
-        max_value=1800,
+        "MYCOMAP_NCBI_RERUN_MAX_WAIT_SECONDS",
+        MYCOMAP_NCBI_RERUN_MAX_WAIT_SECONDS,
+        min_value=60,
+        max_value=3600,
     )
+
+
+def next_mycomap_ncbi_rerun_check_seconds(elapsed_seconds,
+                                          budget_seconds: Optional[int] = None) -> int:
+    """Return the delay before the next check of a pending NCBI search.
+
+    A quarter of the time already waited, clamped to 15 s..2 min, and never
+    past the overall budget (plus the minimum, so the final check lands just
+    after it rather than a full step later). Used for rebuilds of an existing
+    BLAST (budget: MYCOMAP_NCBI_RERUN_MAX_WAIT_SECONDS) and for the NCBI half
+    of an auto-created one (budget: its local-fallback time).
+    """
+    elapsed = max(0.0, float(elapsed_seconds or 0))
+    step = elapsed * MYCOMAP_NCBI_RERUN_BACKOFF_FRACTION
+    step = min(MYCOMAP_NCBI_RERUN_MAX_CHECK_SECONDS,
+               max(MYCOMAP_NCBI_RERUN_MIN_CHECK_SECONDS, step))
+    budget = (get_mycomap_ncbi_rerun_max_wait_seconds()
+              if budget_seconds is None else budget_seconds)
+    remaining = budget - elapsed
+    if remaining > 0:
+        step = min(step, remaining + MYCOMAP_NCBI_RERUN_MIN_CHECK_SECONDS)
+    return int(round(step))
+
+
+def get_mycomap_ncbi_rerun_max_checks() -> int:
+    """Upper bound on deferred checks within the rebuild budget (a safety cap;
+    the wall-clock budget is what actually ends the wait)."""
+    return -(-get_mycomap_ncbi_rerun_max_wait_seconds()
+             // MYCOMAP_NCBI_RERUN_MIN_CHECK_SECONDS) + 2
+
+
+def mycomap_ncbi_rerun_elapsed_seconds(details: Optional[dict]) -> float:
+    """Seconds since this job asked MycoMap.com to rebuild the NCBI BLAST."""
+    try:
+        requested = float((details or {}).get("ncbi_rerun_requested_at") or 0)
+    except (TypeError, ValueError):
+        requested = 0.0
+    return max(0.0, time.time() - requested) if requested else 0.0
+
+
+def mycomap_ncbi_rerun_still_pending(details: Optional[dict],
+                                     mycomap_url: Optional[str] = None,
+                                     blast_id: Optional[str] = None) -> bool:
+    """True while a MycoMap.com NCBI rebuild is unfinished and worth waiting for.
+
+    Only applies to a rebuild this job requested (``ncbi_rerun_requested_at``
+    set by the rerun call); jobs queued before that field existed, and
+    auto-created or MycoMap.org searches, have their own waits and get False.
+    Returns False once the wait budget is spent, so the caller imports what
+    MycoMap has -- the same outcome the old fixed wait produced. Mutates
+    ``details`` with the check count and queue position.
+    """
+    if not isinstance(details, dict) or not details.get("ncbi_rerun_requested_at"):
+        return False
+    if details.get("provider") == "org" or details.get("auto_created"):
+        return False
+    elapsed = mycomap_ncbi_rerun_elapsed_seconds(details)
+    if elapsed >= get_mycomap_ncbi_rerun_max_wait_seconds():
+        return False
+    queue = get_mycomap_ncbi_queue_status(
+        mycomap_url, blast_id=blast_id or details.get("result_id"),
+    )
+    details["ncbi_rerun_checks"] = int(details.get("ncbi_rerun_checks") or 0) + 1
+    updated = record_mycomap_queue_position(details, queue["queue_position"])
+    details.clear()
+    details.update(updated)
+    pending = queue["queue_position"] is not None or (
+        queue["source"] == "api" and _looks_unfinished(queue["status"])
+    )
+    if not pending and queue["source"] is None:
+        # MycoMap did not answer at all. Waiting another step is cheap and
+        # bounded by the budget; importing now could take stale NCBI hits.
+        pending = True
+    logger.info(
+        "event=mycomap.ncbi_rerun_check blast_id=%s pending=%s status=%s "
+        "queue_position=%s elapsed_seconds=%.0f check=%s",
+        blast_id or details.get("result_id"), pending, queue["status"] or "-",
+        queue["queue_position"], elapsed, details["ncbi_rerun_checks"],
+    )
+    return pending
 
 
 def get_mycomap_ncbi_poll_interval_seconds() -> int:

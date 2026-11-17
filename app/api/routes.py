@@ -2704,7 +2704,7 @@ def start_mycomap_blast_refresh():
     """
     Refresh an existing Mycomap BLAST result (local always, NCBI optionally)
     and gather its sequences for the queue. Runs as a background job because
-    an NCBI rebuild can take about 10 minutes to become available.
+    an NCBI rebuild can take minutes to become available.
 
     Request: {
         "url": "<mycomap URL>",

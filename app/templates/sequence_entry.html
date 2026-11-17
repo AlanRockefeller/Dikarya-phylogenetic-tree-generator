@@ -814,7 +814,7 @@
                         <div id="inaturalist_rebuild_ncbi_option" class="flex items-center gap-2 mb-1">
                             <input type="checkbox" id="inaturalist_rebuild_ncbi"
                                    class="w-4 h-4 text-journal-gold bg-gray-100 border-gray-300 rounded focus:ring-journal-gold"
-                                   title="Rebuild MycoMap NCBI BLAST and schedule this tree to resume in about 10 minutes.">
+                                   title="Rebuild MycoMap NCBI BLAST. The tree resumes as soon as the new NCBI results are ready, usually within a few minutes.">
                             <label for="inaturalist_rebuild_ncbi" class="font-medium">Rebuild NCBI BLAST</label>
                         </div>
                         <!-- Alan 8/31/26 - Label the hit count when the rebuild choice is hidden because a new Mycomap BLAST is automatic. -->
@@ -823,7 +823,7 @@
                         <input type="number" id="inaturalist_ncbi_limit" min="1" max="500" step="1" value="100"
                                class="w-full px-3 py-2 border border-gray-300 dark:border-journal-dark rounded-lg bg-white dark:bg-journal-dark text-gray-900 dark:text-gray-100 focus:ring-2 focus:ring-journal-gold focus:border-transparent">
                         <p id="inaturalist_ncbi_wait_hint" class="hidden mt-1 text-xs text-gray-500 dark:text-gray-400">
-                            The tree job queues immediately, then resumes in about 10 minutes without blocking other tree jobs.
+                            The tree job queues immediately and resumes as soon as MycoMap finishes the NCBI rebuild (usually a few minutes), without blocking other tree jobs.
                         </p>
                     </div>
                 </div>
@@ -939,7 +939,7 @@
                     </div>
                     <div class="flex flex-wrap items-center gap-x-4 gap-y-2">
                         <label class="flex items-center space-x-2 cursor-pointer"
-                               title="Also rebuild the NCBI BLAST at MycoMap. MycoMap needs about 10 minutes before the new NCBI results can be imported.">
+                               title="Also rebuild the NCBI BLAST at MycoMap. The import runs as soon as the new NCBI results are ready, usually within a few minutes.">
                             <input type="checkbox" id="mycomap_rebuild_ncbi" class="w-4 h-4 text-journal-gold bg-gray-100 border-gray-300 rounded
                                           focus:ring-journal-gold dark:bg-journal-dark dark:border-gray-600">
                             <span class="font-medium">Also rebuild NCBI BLAST</span>
@@ -952,7 +952,7 @@
                     </div>
                     <p class="text-xs text-gray-500 dark:text-gray-400">
                         Local and NCBI hit counts are separate. With NCBI rebuild off, only the Local hits value is used.
-                        Local refresh takes a few seconds; an NCBI rebuild takes about 10 minutes, then the import runs.
+                        Local refresh takes a few seconds; an NCBI rebuild usually takes a few minutes, then the import runs.
                     </p>
                 </div>
 
@@ -4008,7 +4008,7 @@
         }
         showStatus(
             rebuildNcbi
-                ? `Refreshing MycoMap with up to ${requestedLocalHits} local hits and ${requestedNcbiHits} NCBI hits. The NCBI rebuild takes about 10 minutes before the import runs.`
+                ? `Refreshing MycoMap with up to ${requestedLocalHits} local hits and ${requestedNcbiHits} NCBI hits. The import runs as soon as the NCBI rebuild finishes, usually within a few minutes.`
                 : `Refreshing the MycoMap local BLAST for up to ${requestedLocalHits} hits before importing...`,
             'info'
         );
@@ -4064,7 +4064,7 @@
                 throw expectedError(statusData.error || 'MycoMap BLAST refresh failed');
             }
             // Alan 10/8/26 - Say which rebuild is still running. Both run at MycoMap in
-            // parallel; the local one is usually done in seconds, NCBI in about 10 minutes.
+            // parallel; the local one is usually done in seconds, NCBI usually within a few minutes.
             const progress = statusData.progress || {};
             if (rebuildNcbi && progress.ncbi === 'running' && progress.local && progress.local !== 'running') {
                 const minutes = Math.floor((Date.now() - startedAt) / 60000);
@@ -4073,8 +4073,8 @@
                     announcedLocalDone = true;
                     showStatus(
                         progress.local === 'done'
-                            ? 'MycoMap local BLAST rebuilt. Waiting for the NCBI rebuild (usually about 10 minutes); the import starts as soon as it finishes.'
-                            : 'MycoMap could not rebuild the local BLAST; saved local results will be used. Waiting for the NCBI rebuild (usually about 10 minutes)...',
+                            ? 'MycoMap local BLAST rebuilt. Waiting for the NCBI rebuild (usually a few minutes); the import starts as soon as it finishes.'
+                            : 'MycoMap could not rebuild the local BLAST; saved local results will be used. Waiting for the NCBI rebuild (usually a few minutes)...',
                         'info', 30000
                     );
                 }
@@ -5041,7 +5041,7 @@
     // Mycomap BLAST button for single observation: refreshes the observation's
     // existing Mycomap BLAST Results (local always, NCBI optionally) and adds
     // the resulting sequences to the queue. Runs as a background job because
-    // an NCBI rebuild takes about 10 minutes to become available at Mycomap.
+    // an NCBI rebuild usually takes a few minutes to become available at Mycomap.
     if (inaturalistMycomapBlastBtn) {
         inaturalistMycomapBlastBtn.addEventListener('click', async () => {
             if (!currentInaturalistResult || !currentInaturalistResult.mycomap_blast_url) {
@@ -5058,7 +5058,7 @@
             inaturalistMycomapBlastBtn.innerHTML = '<i class="fas fa-spinner fa-spin mr-2"></i> Refreshing...';
             showStatus(
                 rebuildNcbi
-                    ? 'Refreshing Mycomap BLAST results. Local results refresh right away; NCBI results take about 10 minutes.'
+                    ? 'Refreshing Mycomap BLAST results. Local results refresh right away; NCBI results usually take a few minutes.'
                     : 'Refreshing Mycomap local BLAST results...',
                 'info'
             );
@@ -5102,7 +5102,7 @@
                         throw expectedError(statusData.error || 'Mycomap BLAST refresh failed');
                     }
                     if (rebuildNcbi) {
-                        showStatus('Still waiting on the Mycomap NCBI BLAST rebuild (about 10 minutes total)...', 'info');
+                        showStatus('Still waiting on the Mycomap NCBI BLAST rebuild...', 'info');
                     }
                 }
 
@@ -5276,9 +5276,9 @@
             // Alan 7/14/26 - Explain automatic ITS-based Mycomap creation and one-minute NCBI polling before queue submission.
             showStatus(
                 autoCreateMycomapBlast
-                    ? 'Queueing a tree job to create Mycomap BLAST Results from DNA Barcode ITS, add the URL to iNaturalist, and check once a minute for NCBI results...'
+                    ? 'Queueing a tree job to create Mycomap BLAST Results from DNA Barcode ITS, add the URL to iNaturalist, and wait for the NCBI results (usually a minute or two)...'
                     : rebuildNcbiBlast
-                    ? `Queueing a tree job to refresh MycoMap local BLAST (${localBlastLimit} hits) and NCBI BLAST (${ncbiBlastLimit} hits). It will resume in about 10 minutes without blocking other tree jobs...`
+                    ? `Queueing a tree job to refresh MycoMap local BLAST (${localBlastLimit} hits) and NCBI BLAST (${ncbiBlastLimit} hits). It resumes as soon as the NCBI results are ready (usually a few minutes) without blocking other tree jobs...`
                     : `Queueing a tree job to refresh MycoMap local BLAST (${localBlastLimit} hits) in the background...`,
                 'info'
             );

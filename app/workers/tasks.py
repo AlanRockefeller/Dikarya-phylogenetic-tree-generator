@@ -983,9 +983,12 @@ def run_mycomap_blast_refresh_job(params: dict) -> dict:
     """
     from app.services.mycomap_service import (
         MycoMapRerunError,
-        get_mycomap_ncbi_rerun_wait_seconds,
+        get_mycomap_ncbi_rerun_max_checks,
         get_mycomap_org_rerun_poll_interval_seconds,
         get_mycomap_org_rerun_poll_max_attempts,
+        mycomap_ncbi_rerun_elapsed_seconds,
+        mycomap_ncbi_rerun_still_pending,
+        next_mycomap_ncbi_rerun_check_seconds,
         rerun_mycomap_result,
         resolve_mycomap_result_reference,
         validate_mycomap_rerun_limit,
@@ -1138,10 +1141,13 @@ def run_mycomap_blast_refresh_job(params: dict) -> dict:
                 return {"status": "error", "error": ncbi_error}
             try:
                 rerun_mycomap_result(reference, "ncbi", ncbi_limit)
-                wait_seconds = get_mycomap_ncbi_rerun_wait_seconds()
+                ncbi_wait = {"provider": "com", "result_id": blast_id,
+                             "ncbi_rerun_requested_at": time.time()}
+                wait_seconds = next_mycomap_ncbi_rerun_check_seconds(0)
                 if job:
                     job.meta["mycomap_refresh_stage"] = "waiting_for_ncbi"
                     job.meta["mycomap_refresh_warnings"] = warnings
+                    job.meta["mycomap_ncbi_rerun_wait"] = ncbi_wait
                     job.save_meta()
                 # The resumption RQ schedules here emits another job.started,
                 # which reads exactly like the restart of a failed attempt. Say
@@ -1152,11 +1158,31 @@ def run_mycomap_blast_refresh_job(params: dict) -> dict:
                     "reason=mycomap_ncbi_rerun resume_in_seconds=%s",
                     wait_seconds,
                 )
-                return Retry(max=1, interval=wait_seconds)
+                return Retry(max=get_mycomap_ncbi_rerun_max_checks(),
+                             interval=wait_seconds)
             except (MycoMapRerunError, OrgResultError) as exc:
                 warning = f"MycoMap NCBI BLAST could not be rebuilt; using saved results instead. {exc}"
                 logger.warning("%s blast_id=%s", warning, blast_id)
                 warnings.append(warning)
+
+    # Alan 11/17/26 - Check a queued MycoMap.com NCBI rebuild with a backoff
+    # instead of one fixed 10-minute wait (see MYCOMAP_NCBI_RERUN_MAX_WAIT_SECONDS).
+    # Once the budget is spent this falls through and imports what MycoMap has,
+    # as the fixed wait did. Jobs queued before this change have no wait record.
+    ncbi_wait = job.meta.get("mycomap_ncbi_rerun_wait") if (job and resuming) else None
+    if not org_provider and isinstance(ncbi_wait, dict):
+        if mycomap_ncbi_rerun_still_pending(ncbi_wait, url, blast_id=blast_id):
+            wait_seconds = next_mycomap_ncbi_rerun_check_seconds(
+                mycomap_ncbi_rerun_elapsed_seconds(ncbi_wait)
+            )
+            job.meta["mycomap_ncbi_rerun_wait"] = ncbi_wait
+            job.save_meta()
+            logger.info(
+                "event=job.deferred Waiting for MycoMap NCBI results "
+                "reason=mycomap_ncbi_rerun resume_in_seconds=%s check=%s",
+                wait_seconds, ncbi_wait.get("ncbi_rerun_checks"),
+            )
+            return Retry(max=get_mycomap_ncbi_rerun_max_checks(), interval=wait_seconds)
 
     # Alan 10/7/26 - The MycoMap panel refreshes first and then runs its normal
     # /api/mycomap import (filters, dedup, BLAST metrics), so gathering the
@@ -1559,13 +1585,15 @@ def run_phylo_job(job_params: dict) -> dict:
                         get_mycomap_bulk_throttle_max_wait_attempts,
                         get_mycomap_creation_discovery_max_attempts,
                         get_mycomap_creation_discovery_poll_interval_seconds,
-                        get_mycomap_ncbi_poll_interval_seconds,
+                        get_mycomap_ncbi_local_fallback_seconds,
                         get_mycomap_ncbi_poll_max_attempts,
                         get_mycomap_ncbi_queue_position,
-                        get_mycomap_ncbi_rerun_wait_seconds,
+                        get_mycomap_ncbi_rerun_max_checks,
                         get_mycomap_org_rerun_poll_interval_seconds,
                         get_mycomap_org_rerun_poll_max_attempts,
                         describe_mycomap_queue_position,
+                        mycomap_ncbi_rerun_elapsed_seconds,
+                        next_mycomap_ncbi_rerun_check_seconds,
                         record_mycomap_queue_position,
                     )
 
@@ -1580,11 +1608,25 @@ def run_phylo_job(job_params: dict) -> dict:
                         wait_seconds = get_mycomap_creation_discovery_poll_interval_seconds(
                             discovery_elapsed
                         )
+                    elif auto_created:
+                        # Alan 11/17/26 - Most auto-created BLASTs have NCBI
+                        # results within a minute, so poll on the same backoff
+                        # as a rebuild (15 s at first, then a quarter of the
+                        # time waited) instead of a flat minute, up to the
+                        # local-fallback time.
+                        ncbi_started = rerun_details.setdefault(
+                            "ncbi_poll_started_at", time.time()
+                        )
+                        wait_seconds = next_mycomap_ncbi_rerun_check_seconds(
+                            max(0.0, time.time() - float(ncbi_started)),
+                            budget_seconds=get_mycomap_ncbi_local_fallback_seconds(),
+                        )
                     else:
                         wait_seconds = (
-                            get_mycomap_ncbi_poll_interval_seconds() if auto_created
-                            else get_mycomap_org_rerun_poll_interval_seconds() if org_rerun
-                            else get_mycomap_ncbi_rerun_wait_seconds()
+                            get_mycomap_org_rerun_poll_interval_seconds() if org_rerun
+                            else next_mycomap_ncbi_rerun_check_seconds(
+                                mycomap_ncbi_rerun_elapsed_seconds(rerun_details)
+                            )
                         )
                     # A bulk job can wait for a creation slot before discovery
                     # or NCBI polling starts. Count that phase separately, with
@@ -1599,7 +1641,8 @@ def run_phylo_job(job_params: dict) -> dict:
                             get_mycomap_creation_discovery_max_attempts()
                             + get_mycomap_ncbi_poll_max_attempts()
                             if auto_created else
-                            get_mycomap_org_rerun_poll_max_attempts() if org_rerun else 1
+                            get_mycomap_org_rerun_poll_max_attempts() if org_rerun
+                            else get_mycomap_ncbi_rerun_max_checks()
                         )
                     # Alan 9/23/26 - RQ 2.6.1 only increments number_of_retries on
                     # the immediate-requeue path (Job._handle_retry_result); a
@@ -1628,7 +1671,12 @@ def run_phylo_job(job_params: dict) -> dict:
                     # A rerun deferral never polls, so it has no queue position of
                     # its own -- ask once here, since this message is the only thing
                     # telling the user how long the MycoMap wait is likely to be.
-                    if not auto_created and not creation_pending and (
+                    # A MycoMap.com rebuild that has already been checked on
+                    # resume (mycomap_ncbi_rerun_still_pending) recorded the
+                    # position then; asking again would double every poll.
+                    if not auto_created and not creation_pending and not (
+                        rerun_details.get("ncbi_rerun_checks")
+                    ) and (
                         not org_rerun or "ncbi" in (rerun_details.get("org_wait_sources") or [])
                     ):
                         rerun_details = record_mycomap_queue_position(
@@ -1652,8 +1700,16 @@ def run_phylo_job(job_params: dict) -> dict:
                             rerun_details, first=announced_position is None
                         )
                         rerun_details["ncbi_queue_position_announced"] = current_position
+                    # A MycoMap.com rebuild is polled with a backoff rather than
+                    # one fixed wait; announce it once, not on every check.
+                    announce_wait = (
+                        org_rerun or creation_pending
+                        or rerun_details.get("creation_throttled")
+                        or (auto_created
+                            and not int(rerun_details.get("ncbi_poll_attempt") or 0))
+                        or (not auto_created and wait_attempts == 1)
+                    )
                     if auto_created:
-                        poll_attempt = int(rerun_details.get("ncbi_poll_attempt") or 0)
                         if rerun_details.get("creation_throttled"):
                             waiting_message = (
                                 "Waiting for a MycoMap BLAST slot. Dikarya keeps "
@@ -1682,7 +1738,8 @@ def run_phylo_job(job_params: dict) -> dict:
                                 waiting_message = (
                                     "MycoMap BLAST was created from the selected Mushroom "
                                     "Observer ITS sequence. NCBI results are not ready yet; "
-                                    f"check {poll_attempt + 1} will run in one minute."
+                                    f"checking again in {wait_seconds} seconds, then less "
+                                    "often the longer it takes."
                                 )
                             else:
                                 url_note = (
@@ -1693,8 +1750,9 @@ def run_phylo_job(job_params: dict) -> dict:
                                 waiting_message = (
                                     "MycoMap BLAST was created from the observation's DNA "
                                     f"Barcode ITS and {url_note}. "
-                                    f"NCBI results are not ready yet; check {poll_attempt + 1} "
-                                    "will run in one minute."
+                                    "NCBI results are not ready yet; checking again in "
+                                    f"{wait_seconds} seconds, then less often the longer "
+                                    "it takes."
                                 )
                     elif org_rerun:
                         org_sources = " and ".join(
@@ -1708,11 +1766,12 @@ def run_phylo_job(job_params: dict) -> dict:
                         )
                     else:
                         waiting_message = (
-                            "MycoMap NCBI BLAST was queued. This tree will resume "
-                            f"in about {max(1, round(wait_seconds / 60))} minute"
-                            f"{'s' if max(1, round(wait_seconds / 60)) != 1 else ''}; "
-                            "other tree jobs can run while it waits."
+                            "MycoMap NCBI BLAST rebuild was queued. Most finish "
+                            "within a few minutes; this tree checks again in "
+                            f"{wait_seconds} seconds, then less often the longer it "
+                            "takes. Other tree jobs can run while it waits."
                         )
+
 
                     db_job = Job.query.get(job_id)
                     if db_job:
@@ -1755,7 +1814,8 @@ def run_phylo_job(job_params: dict) -> dict:
 
                     for warning in refresh_warnings:
                         publish_overview(job_id, warning, icon=STATE_FAILED)
-                    publish_overview(job_id, waiting_message)
+                    if announce_wait:
+                        publish_overview(job_id, waiting_message)
                     if queue_message:
                         publish_overview(job_id, queue_message)
                     publish_job_queued(job_id)

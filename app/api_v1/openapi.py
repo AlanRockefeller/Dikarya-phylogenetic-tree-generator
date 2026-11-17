@@ -1388,8 +1388,10 @@ def build_spec():
                         "refresh fails, the job uses the saved MycoMap results. "
                         "If `rebuild_ncbi_blast` is true for a single observation, "
                         "the job queues MycoMap's asynchronous NCBI rerun and is "
-                        "scheduled to resume about 10 minutes later without "
-                        "occupying the phylogeny worker."
+                        "checks MycoMap with a backoff (first after 15 seconds, at "
+                        "most every 2 minutes, up to 15 minutes) and resumes as "
+                        "soon as the results are ready, without occupying the "
+                        "phylogeny worker."
                     ),
                     "security": [{"bearerAuth": ["jobs:write"]}],
                     "requestBody": {

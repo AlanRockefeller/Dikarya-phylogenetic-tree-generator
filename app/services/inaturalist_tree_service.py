@@ -1646,6 +1646,10 @@ def _refresh_mycomap_blast_results(blast_id: str, *, rebuild_ncbi_blast: bool = 
         )
         result["ncbi"] = rerun_mycomap_result(reference, "ncbi", ncbi_limit)
         result["ncbi_status"] = "queued"
+        if reference["provider"] != "org":
+            # Starts the clock for mycomap_ncbi_rerun_still_pending()'s
+            # backing-off checks (MycoMap.org reruns have their own wait).
+            result["ncbi_rerun_requested_at"] = time.time()
     result["provider"] = reference["provider"]
     result["result_id"] = reference["result_id"]
     if reference["provider"] == "org":
@@ -2649,7 +2653,16 @@ def _poll_auto_created_mycomap_ncbi_results(
         return True, details
     details = record_mycomap_queue_position(details, queue_position)
 
-    elapsed_seconds = attempt * get_mycomap_ncbi_poll_interval_seconds()
+    # Alan 11/17/26 - The worker now polls on a backoff (15 s at first), so
+    # count elapsed time on the wall clock it started; jobs that began their
+    # NCBI wait before that keep the old one-minute-per-attempt estimate.
+    started = details.get("ncbi_poll_started_at")
+    try:
+        elapsed_seconds = (time.time() - float(started)) if started else None
+    except (TypeError, ValueError):
+        elapsed_seconds = None
+    if elapsed_seconds is None:
+        elapsed_seconds = attempt * get_mycomap_ncbi_poll_interval_seconds()
     fallback_seconds = get_mycomap_ncbi_local_fallback_seconds()
     deep_backlog = (
         queue_position is not None
@@ -2695,7 +2708,7 @@ def _poll_auto_created_mycomap_ncbi_results(
     if attempt >= max_attempts:
         raise InatTreeError(
             "MycoMap NCBI BLAST results were not available after "
-            f"{max_attempts} one-minute checks.",
+            f"{max_attempts} checks.",
             status=504,
         )
     return False, details
@@ -3426,6 +3439,16 @@ def prepare_inat_tree_job(observation_id: int, *, include_ncbi: bool = True,
                 details={"mycomap_unavailable": True} if exc.retryable and exc.status == 502 else None,
             ) from exc
         if still_pending:
+            return {
+                "status": "waiting_for_ncbi", "notes": _build_inat_job_title(observation_id, genus),
+                "inat_genus": genus, "mycomap_blast_url": mycomap_url,
+                "mycomap_rerun_details": mycomap_rerun_details,
+            }
+
+    if skip_mycomap_refresh and not org_reference:
+        from app.services.mycomap_service import mycomap_ncbi_rerun_still_pending
+        if mycomap_ncbi_rerun_still_pending(mycomap_rerun_details, mycomap_url,
+                                            blast_id=blast_id):
             return {
                 "status": "waiting_for_ncbi", "notes": _build_inat_job_title(observation_id, genus),
                 "inat_genus": genus, "mycomap_blast_url": mycomap_url,

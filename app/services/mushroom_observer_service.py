@@ -1061,6 +1061,15 @@ def prepare_tree_job(preparation: Dict[str, Any], *, defer_after_ncbi_rerun: boo
                     "mycomap_blast_url": notes_mycomap_url,
                     "mycomap_rerun_details": details}
 
+    if skip_mycomap_refresh:
+        from app.services.mycomap_service import mycomap_ncbi_rerun_still_pending
+        if mycomap_ncbi_rerun_still_pending(
+                details, mycomap_url, blast_id=details.get("created_blast_id")):
+            return {"status": "waiting_for_ncbi",
+                    "notes": _job_title(observation_id, preparation.get("consensus_name")),
+                    "mycomap_blast_url": mycomap_url,
+                    "mycomap_rerun_details": details}
+
     if details.get("auto_created"):
         blast_id = str(details.get("created_blast_id") or "")
         if not blast_id:
