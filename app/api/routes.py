@@ -5796,8 +5796,43 @@ def download_alignment_inspection(job_id):
     return response
 
 
+def _review_attempt_counts(response):
+    """Should this answer use up one of the requester's reviews?
+
+    A "wait and ask again" answer (503 with Retry-After: every slot is busy;
+    409: this tree's review is already running) costs nothing and the viewer
+    retries it on its own. Counted, those retries turned a short wait into the
+    4-per-minute 429 on 2026-11-18. The 120-per-hour ceiling below still counts
+    them, so a client looping on them is bounded.
+    """
+    return not (response.status_code in (409, 503)
+                and "Retry-After" in response.headers)
+
+
+def _review_rate_limit_response(request_limit):
+    """The per-requester review limit, as JSON the viewer can show.
+
+    Flask-Limiter's own 429 is a short HTML page, which the viewer could not
+    parse and reported as "Review failed: 429".
+    """
+    retry_after = max(1, int(request_limit.reset_at - time.time()))
+    wait = (f"{retry_after} seconds" if retry_after < 120
+            else f"{math.ceil(retry_after / 60)} minutes")
+    response = jsonify({
+        "status": "error",
+        "error": ("You have asked for several Claude reviews in a short time. "
+                  f"Try again in {wait}."),
+        "retry_after": retry_after,
+    })
+    response.status_code = 429
+    response.headers["Retry-After"] = str(retry_after)
+    return response
+
+
 @bp.route('/job/<job_id>/analysis/review', methods=['POST'])
-@limiter.limit("4 per minute; 40 per hour")
+@limiter.limit("4 per minute; 40 per hour", deduct_when=_review_attempt_counts,
+               on_breach=_review_rate_limit_response)
+@limiter.limit("120 per hour", on_breach=_review_rate_limit_response)
 def claude_review(job_id):
     """Have Claude assess this job's alignment and tree and report back.
 
@@ -5821,6 +5856,7 @@ def claude_review(job_id):
         return jsonify({"status": "error", "error": "Job not found"}), 404
 
     from app.services.tree_analysis_service import (
+        TreeAnalysisBusy,
         TreeAnalysisDailyLimit,
         TreeAnalysisError,
         TreeAnalysisInProgress,
@@ -5894,6 +5930,14 @@ def claude_review(job_id):
         response = jsonify({"status": "error", "error": str(exc)})
         response.headers["Retry-After"] = str(exc.retry_after_seconds)
         return response, 429
+    except TreeAnalysisBusy as exc:
+        # Every slot is in use. Retry-After is when the oldest running review
+        # should finish; the viewer waits that long and asks again by itself.
+        note_request_failure("claude_review_busy")
+        response = jsonify({"status": "error", "error": str(exc), "busy": True,
+                            "retry_after": exc.retry_after_seconds})
+        response.headers["Retry-After"] = str(exc.retry_after_seconds)
+        return response, 503
     except TreeAnalysisUnavailable as exc:
         # Out of capacity or misconfigured: a retry may well succeed, so this is
         # deliberately not the same status as a dataset we cannot review at all.

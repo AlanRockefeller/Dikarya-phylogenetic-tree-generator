@@ -45,6 +45,12 @@ IMMEDIATE_WARN_REASONS = frozenset({
 _PROBING_VERBS = frozenset({"PUT", "DELETE", "PATCH", "OPTIONS"})
 
 
+# 5xx answers that are capacity working as designed rather than a fault, logged
+# at WARNING. "claude_review_busy" is a 503 the tree viewer waits out and retries
+# by itself, so one user waiting for a review slot writes several of them.
+EXPECTED_SERVER_FAILURE_CODES = frozenset({"claude_review_busy"})
+
+
 def note_request_failure(code):
     """Attach a developer-defined reason code, never a user's input or message."""
     if has_request_context() and isinstance(code, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,79}", code):
@@ -546,7 +552,8 @@ def install_request_diagnostics(app):
         # inspect response bodies: errors can echo FASTA, labels or credentials,
         # and reading a streaming response here could consume a download/SSE.
         app.logger.log(
-            logging.ERROR if status >= 500 else logging.WARNING,
+            logging.ERROR if status >= 500 and code not in EXPECTED_SERVER_FAILURE_CODES
+            else logging.WARNING,
             "event=http.request_failed method=%s route=%s status=%s reason=%s "
             "duration_ms=%.1f request_bytes=%s",
             _safe_method(),

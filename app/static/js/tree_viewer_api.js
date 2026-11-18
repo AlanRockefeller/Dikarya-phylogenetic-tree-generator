@@ -315,6 +315,11 @@ const TreeEditActions = {
             const err = new Error(data.error || data.message || `Review failed: ${response.status}`);
             err.details = data;
             err.status = response.status;
+            // Alan 11/18/26 - Pass the server's Retry-After along: a 503 "every slot is busy"
+            // and a 409 "this review is already running" are waited out and retried by the
+            // viewer instead of being shown as failures.
+            const retryAfter = Number(response.headers.get('Retry-After'));
+            err.retryAfter = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : null;
             throw err;
         }
         return data;

@@ -468,6 +468,15 @@ The tree viewer's **Analyze with Claude** button posts to
   nginx's `proxy_read_timeout 300`. The timeout chain (wrapper 240s < subprocess
   260s < nginx 300s) and the Redis concurrency ceiling are load-bearing. Do not
   remove them or raise the timeout past nginx.
+- **A full ceiling answers 503 with `Retry-After`** (`TreeAnalysisBusy`: when the
+  oldest running review should finish, 10-60 s), and a duplicate answers 409
+  with one; the viewer waits either out and asks again by itself, with a
+  countdown, for up to 4 minutes. Those waits do not count against the
+  4-per-minute/40-per-hour limit (`deduct_when`), only against a 120-per-hour
+  ceiling, and the busy 503 logs at WARNING (`reason=claude_review_busy`, in
+  `EXPECTED_SERVER_FAILURE_CODES`), not ERROR. Every internal `/api/` rate-limit
+  breach answers JSON with `Retry-After` (`on_breach` in `app/extensions.py`);
+  Flask-Limiter's own HTML 429 surfaced as "Review failed: 429".
 
 ## Voucher Sync (`/voucher-sync`)
 
