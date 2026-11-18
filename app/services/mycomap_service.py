@@ -2406,15 +2406,121 @@ def refresh_mycomap_observation_records(references: list) -> dict:
 MYCOMAP_ORG_HOSTNAMES = ('mycomap.org', 'www.mycomap.org')
 
 
+# Characters a link picks up around it when it is copied out of prose, a chat
+# message or a spreadsheet cell. None of them can start or end a MycoMap
+# result URL.
+_MYCOMAP_URL_LEADING_JUNK = "\"'<([{`“‘"
+_MYCOMAP_URL_TRAILING_JUNK = "\"'>)]}`”’.,;:!?"
+_MYCOMAP_BARE_HOST_RE = re.compile(r'(?:www\.)?mycomap\.(?:org|com)/', re.IGNORECASE)
+# The MycoMap.org result pages Dikarya can import, with an optional trailing
+# slash. The last one is an observation's list of sequences, which
+# mycomap_org_service.resolve_result_id() narrows to its single sequence.
+_ORG_RESULT_PATH_RE = re.compile(
+    r'/(?:mycoblast/\d+|(?:admin/)?blast-results/\d{1,12}(?:/\d+)?)/?'
+)
+
+
+def normalize_mycomap_url(url: str) -> Tuple[str, List[str]]:
+    """Repair the ways a MycoMap result link arrives damaged; say which.
+
+    Returns ``(url, fixes)``. Every repair has exactly one reading, so it is
+    applied rather than refused (2026-11-18: a mycomap.org result link was
+    rejected four times for a ``?...``/``#...`` suffix its own page had put
+    there, while the path was exactly right):
+
+    * ``wrapping``  -- surrounding whitespace, quotation marks or brackets,
+      and trailing sentence punctuation
+    * ``scheme``    -- ``mycomap.org/...`` typed without ``https://``
+    * ``https``     -- a mycomap.org link given as ``http://``
+    * ``query`` / ``fragment`` -- dropped from a mycomap.org result page, whose
+      path alone names the result. Never from mycomap.com, whose older
+      ``index.php?...`` links carry the id in the query.
+
+    The host is not touched: hostname, credential and port checks still run on
+    the result, so nothing here can turn another site's URL into MycoMap's.
+    """
+    if not isinstance(url, str):
+        return "", []
+    fixes: List[str] = []
+    cleaned = url.strip()
+    while cleaned and (cleaned[0] in _MYCOMAP_URL_LEADING_JUNK
+                       or cleaned[-1] in _MYCOMAP_URL_TRAILING_JUNK):
+        cleaned = cleaned.lstrip(_MYCOMAP_URL_LEADING_JUNK).rstrip(_MYCOMAP_URL_TRAILING_JUNK).strip()
+    if cleaned != url.strip():
+        fixes.append("wrapping")
+    if _MYCOMAP_BARE_HOST_RE.match(cleaned):
+        cleaned = "https://" + cleaned
+        fixes.append("scheme")
+    try:
+        parsed = urllib.parse.urlsplit(cleaned)
+        host = (parsed.hostname or '').lower()
+        has_extras = bool(parsed.username or parsed.password or parsed.port)
+    except (ValueError, TypeError):
+        return cleaned, fixes
+    # Credentials or a port are left in place so validation still refuses them.
+    if (host not in MYCOMAP_ORG_HOSTNAMES or has_extras
+            or not _ORG_RESULT_PATH_RE.fullmatch(parsed.path or '')):
+        return cleaned, fixes
+    if parsed.scheme.lower() == 'http':
+        fixes.append("https")
+    elif parsed.scheme.lower() != 'https':
+        return cleaned, fixes
+    if parsed.query:
+        fixes.append("query")
+    if parsed.fragment:
+        fixes.append("fragment")
+    if {"https", "query", "fragment"}.intersection(fixes):
+        cleaned = urllib.parse.urlunsplit(("https", host, parsed.path, "", ""))
+    return cleaned, fixes
+
+
+def describe_mycomap_url_problem(url: str) -> Tuple[str, str]:
+    """Why a (normalized) URL is not an importable MycoMap result: (reason, message).
+
+    The reason is a fixed code for logs; the message is written for the user
+    and quotes nothing they typed beyond a MycoMap path.
+    """
+    examples = ("https://mycomap.org/mycoblast/<id> or "
+                "https://mycomap.org/blast-results/<observation>/<sequence>")
+    try:
+        parsed = urllib.parse.urlsplit(url or "")
+        host = (parsed.hostname or '').lower()
+    except (ValueError, TypeError):
+        parsed, host = None, ""
+    if not url:
+        return "empty", "Paste a MycoMap BLAST result link."
+    if not host:
+        return "not_a_url", f"That is not a link. Paste a MycoMap BLAST result link, such as {examples}."
+    if host not in MYCOMAP_ORG_HOSTNAMES and host not in ('mycomap.com', 'www.mycomap.com'):
+        return "wrong_host", (f"That link is not on MycoMap ({host}). Paste a MycoMap BLAST "
+                              f"result link, such as {examples}.")
+    if parsed.username or parsed.password or parsed.port:
+        return "credentials_or_port", f"That MycoMap link has extra parts Dikarya cannot use. Use a link such as {examples}."
+    if host in MYCOMAP_ORG_HOSTNAMES:
+        path = re.sub(r'\d+', '<n>', parsed.path or '/')[:80]
+        if re.fullmatch(r'/(?:admin/)?blast-results/0/?', parsed.path or ''):
+            return "observation_zero", ("That link has no observation or sequence number. Open the "
+                                        "sequence on MycoMap.org and paste the link of its BLAST results.")
+        return "org_unsupported_path", (f"Dikarya cannot import that MycoMap.org page ({path}). Open the "
+                                        f"sequence's BLAST results and paste that link, such as {examples}.")
+    return "com_unsupported_path", (
+        "That mycomap.com page is not a BLAST search. Use the URL of its BLAST Search page "
+        "(https://mycomap.com/genetics/blast-search/r...), or a MycoMap.org result link "
+        f"such as {examples}."
+    )
+
+
 def parse_mycomap_result_reference(url: str) -> Optional[dict]:
     """Identify a supported result URL without making a network request.
 
-    A reference keeps the supplied URL for provenance. An observation link's
-    sequence ID is resolved to its BLAST job through MycoMap.org metadata later.
+    A reference keeps the normalized URL (see normalize_mycomap_url) for
+    provenance. An observation link's sequence ID is resolved to its BLAST job
+    through MycoMap.org metadata later; so is an observation's list of
+    sequences (kind "observation"), when the observation has exactly one.
     """
     if not isinstance(url, str) or not url.strip():
         return None
-    url = url.strip()
+    url, _fixes = normalize_mycomap_url(url)
     try:
         parsed = urllib.parse.urlparse(url)
         host = (parsed.hostname or '').lower()
@@ -2430,6 +2536,7 @@ def parse_mycomap_result_reference(url: str) -> Optional[dict]:
         linked = re.fullmatch(
             r'/(?:admin/)?blast-results/(\d{1,12})/(\d+)', path
         )
+        observation = re.fullmatch(r'/(?:admin/)?blast-results/(\d{1,12})', path)
         if direct:
             return {"provider": "org", "kind": "mycoblast",
                     "result_id": direct.group(1), "url": url}
@@ -2437,6 +2544,11 @@ def parse_mycomap_result_reference(url: str) -> Optional[dict]:
             return {"provider": "org", "kind": "sequence",
                     "observation_id": linked.group(1),
                     "sequence_id": linked.group(2), "url": url}
+        # "0" stands for "no observation" in these paths, so it names nothing
+        # to look up without a sequence number.
+        if observation and observation.group(1).lstrip("0"):
+            return {"provider": "org", "kind": "observation",
+                    "observation_id": observation.group(1), "url": url}
         return None
     if host in ('mycomap.com', 'www.mycomap.com'):
         blast_id = validate_mycomap_url(url, quiet=True)
@@ -2456,8 +2568,12 @@ def fetch_mycomap_result_title(url: str, timeout: Optional[float] = None) -> str
     (default REQUEST_TIMEOUT) lets a caller inside a request budget pass what
     is left of it.
     """
-    if not parse_mycomap_result_reference(url):
+    reference = parse_mycomap_result_reference(url)
+    if not reference:
         return ""
+    # Fetch the normalized URL that was validated, never the raw input: the
+    # two differ when wrapping or a query string was removed.
+    url = reference["url"]
 
     request = urllib.request.Request(
         url,

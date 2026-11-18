@@ -148,6 +148,21 @@ def client_log():
     """Record sanitized client-side diagnostics that never include raw form data."""
     data = request.get_json(silent=True) or {}
     event = _client_log_value(data.get("event"), 60)
+    # Fixed reason codes from normalizeMycomapUrl() in the Tree Builder. Anything
+    # else is dropped rather than echoed into the log.
+    fixes = ",".join(
+        fix for fix in str(data.get("fixes") or "").split(",")[:8]
+        if fix in {"wrapping", "scheme", "https", "query", "fragment"}
+    ) or "-"
+    if event == "mycomap_url_normalized":
+        # A link the page repaired and then accepted: INFO, so it is counted
+        # without landing in errors.log.
+        logger.info(
+            "client_event=%s fixes=%s hostname=%s referrer_path=%s",
+            event, fixes, _client_log_value(data.get("hostname"), 120),
+            urlsplit(request.headers.get("Referer") or "").path[:200],
+        )
+        return jsonify({"status": "ok"})
     if event != "mycomap_url_rejected":
         return jsonify({"status": "ignored"})
 
@@ -161,7 +176,8 @@ def client_log():
 
     logger.warning(
         "client_event=%s reason=%s url_length=%s hostname=%s path_prefix=%s "
-        "has_r_id=%s starts_with_required_prefix=%s user_agent=%s referrer_path=%s",
+        "has_r_id=%s starts_with_required_prefix=%s has_query=%s has_fragment=%s "
+        "fixes=%s user_agent=%s referrer_path=%s",
         event,
         _client_log_value(data.get("reason"), 80),
         url_length,
@@ -169,6 +185,9 @@ def client_log():
         _client_log_value(data.get("path_prefix"), 120),
         bool(data.get("has_r_id")),
         bool(data.get("starts_with_required_prefix")),
+        bool(data.get("has_query")),
+        bool(data.get("has_fragment")),
+        fixes,
         _client_log_value(request.headers.get("User-Agent"), 200),
         urlsplit(request.headers.get("Referer") or "").path[:200],
     )
@@ -2005,6 +2024,19 @@ def _fill_missing_genbank_locations(sequences, deadline=None):
     return filled
 
 
+def _log_mycomap_url_rejection(url, reason):
+    """One WARNING per refused MycoMap link: the reason code, the host and the
+    path's shape with its numbers collapsed. Never the query or the full URL."""
+    try:
+        parts = urlsplit(url or "")
+        host = (parts.hostname or "-")[:80]
+        path_shape = re.sub(r"\d+", "<n>", parts.path or "/")[:80]
+    except ValueError:
+        host, path_shape = "-", "-"
+    logger.warning("event=mycomap.url_rejected reason=%s host=%s path_shape=%s",
+                   reason, host, path_shape)
+
+
 def gather_mycomap_sequences_for_queue(url, include_ncbi=True, include_local=True,
                                        filter_conflicting_local_fasta=False,
                                        allow_identical_sequences_different_locations=True,
@@ -2037,11 +2069,13 @@ def gather_mycomap_sequences_for_queue(url, include_ncbi=True, include_local=Tru
         }, 400)
 
     from app.services.mycomap_service import (
+        describe_mycomap_url_problem,
         fetch_mycomap_blast_metrics,
         _looks_unfinished,
         fetch_mycomap_fasta,
         get_mycomap_ncbi_queue_status,
         improve_mycomap_sequence_name,
+        normalize_mycomap_url,
         parse_mycomap_ncbi_fasta_header,
         prefer_local_mycomap_taxa,
         uniquify_mycomap_sequence_names,
@@ -2050,6 +2084,13 @@ def gather_mycomap_sequences_for_queue(url, include_ncbi=True, include_local=Tru
         validate_mycomap_url,
     )
     from app.services.fasta_utils import clean_dna_sequence
+
+    # Repair a link that arrived wrapped, without https:// or with a query or
+    # fragment its page added, instead of refusing it; every later step (and
+    # the provenance URL stored on the job) then sees the canonical form.
+    url, url_fixes = normalize_mycomap_url(url)
+    if url_fixes:
+        logger.info("event=mycomap.url_normalized fixes=%s", ",".join(url_fixes))
 
     filter_conflicting_local_fasta = coerce_bool(
         filter_conflicting_local_fasta, default=False
@@ -2129,10 +2170,9 @@ def gather_mycomap_sequences_for_queue(url, include_ncbi=True, include_local=Tru
 
     reference = parse_mycomap_result_reference(url)
     if not reference:
-        return None, ({
-            "status": "error",
-            "error": "Invalid MycoMap results URL. Use a mycomap.org result page or a legacy mycomap.com BLAST Search page.",
-        }, 400)
+        reason, message = describe_mycomap_url_problem(url)
+        _log_mycomap_url_rejection(url, reason)
+        return None, ({"status": "error", "error": message, "reason": reason}, 400)
     provider = reference["provider"]
     blast_id = reference.get("result_id")
     if provider == "org" and not blast_id:
@@ -2722,12 +2762,16 @@ def start_mycomap_blast_refresh():
     if not url:
         return jsonify({"status": "error", "error": "No URL provided"}), 400
 
-    from app.services.mycomap_service import parse_mycomap_result_reference
+    from app.services.mycomap_service import (
+        describe_mycomap_url_problem, normalize_mycomap_url, parse_mycomap_result_reference,
+    )
+    url, url_fixes = normalize_mycomap_url(url)
+    if url_fixes:
+        logger.info("event=mycomap.url_normalized fixes=%s", ",".join(url_fixes))
     if not parse_mycomap_result_reference(url):
-        return jsonify({
-            "status": "error",
-            "error": "Invalid MycoMap results URL.",
-        }), 400
+        reason, message = describe_mycomap_url_problem(url)
+        _log_mycomap_url_rejection(url, reason)
+        return jsonify({"status": "error", "error": message, "reason": reason}), 400
 
     rebuild_ncbi, rebuild_ncbi_valid = coerce_bool(data.get('rebuild_ncbi'), default=False)
     if not rebuild_ncbi_valid:

@@ -3846,17 +3846,71 @@
     updateMycomapRefreshOptions();
     checkMycomapState();
 
+    // Alan 11/18/26 - Mirror of normalize_mycomap_url() in app/services/mycomap_service.py.
+    // A MycoMap link is repaired rather than rejected when the repair has one reading:
+    // quotes, brackets or sentence punctuation around it, no https://, http:// on
+    // mycomap.org, or a ?query/#fragment on a mycomap.org result page (whose path alone
+    // names the result). On 2026-11-18 a user's correct link was refused four times for
+    // a suffix MycoMap.org's own page had added. mycomap.com keeps its query: its older
+    // index.php links carry the id there. Returns { url, fixes }.
+    const MYCOMAP_LEADING_JUNK = '"\'<([{`“‘';
+    const MYCOMAP_TRAILING_JUNK = '"\'>)]}`”’.,;:!?';
+    const MYCOMAP_ORG_RESULT_PATH_RE = /^\/(?:mycoblast\/\d+|(?:admin\/)?blast-results\/\d{1,12}(?:\/\d+)?)\/?$/;
+    function normalizeMycomapUrl(raw) {
+        const original = String(raw || '').trim();
+        let url = original;
+        const fixes = [];
+        while (url && (MYCOMAP_LEADING_JUNK.includes(url[0]) || MYCOMAP_TRAILING_JUNK.includes(url[url.length - 1]))) {
+            let start = 0;
+            let end = url.length;
+            while (start < end && MYCOMAP_LEADING_JUNK.includes(url[start])) start++;
+            while (end > start && MYCOMAP_TRAILING_JUNK.includes(url[end - 1])) end--;
+            url = url.slice(start, end).trim();
+        }
+        if (url !== original) fixes.push('wrapping');
+        if (/^(?:www\.)?mycomap\.(?:org|com)\//i.test(url)) {
+            url = 'https://' + url;
+            fixes.push('scheme');
+        }
+        let parsed;
+        try {
+            parsed = new URL(url);
+        } catch (err) {
+            return { url, fixes };
+        }
+        // Credentials or a port stay in place, so validation still refuses them.
+        if (!['mycomap.org', 'www.mycomap.org'].includes(parsed.hostname.toLowerCase())
+            || parsed.username || parsed.password || parsed.port
+            || !MYCOMAP_ORG_RESULT_PATH_RE.test(parsed.pathname)) {
+            return { url, fixes };
+        }
+        if (parsed.protocol === 'http:') fixes.push('https');
+        else if (parsed.protocol !== 'https:') return { url, fixes };
+        if (parsed.search) fixes.push('query');
+        if (parsed.hash) fixes.push('fragment');
+        if (fixes.some(fix => fix === 'https' || fix === 'query' || fix === 'fragment')) {
+            url = `https://${parsed.hostname}${parsed.pathname}`;
+        }
+        return { url, fixes };
+    }
+
     function isValidMycomapUrl(url) {
         if (!url) return false;
-        const trimmed = url.trim();
+        // Alan 11/18/26 - Judge the repaired link, so a fixable one lights up the
+        // import buttons instead of reading as invalid.
+        const trimmed = normalizeMycomapUrl(url).url;
         try {
             const parsed = new URL(trimmed);
             if (parsed.protocol === 'https:'
                 && ['mycomap.org', 'www.mycomap.org'].includes(parsed.hostname)
                 && !parsed.username && !parsed.password && !parsed.port
                 && !parsed.search && !parsed.hash) {
+                // Alan 11/18/26 - An observation's list of sequences (/blast-results/<n>) is
+                // accepted too: the server uses its sequence when there is exactly one, and
+                // lists the links to choose from when there are several.
                 return /^\/mycoblast\/\d+\/?$/.test(parsed.pathname)
-                    || /^\/(?:admin\/)?blast-results\/\d{1,12}\/\d+\/?$/.test(parsed.pathname);
+                    || /^\/(?:admin\/)?blast-results\/\d{1,12}\/\d+\/?$/.test(parsed.pathname)
+                    || /^\/(?:admin\/)?blast-results\/0*[1-9]\d{0,11}\/?$/.test(parsed.pathname);
             }
         } catch (err) {
             return false;
@@ -3931,38 +3985,101 @@
     // Alan 6/18/26 - Report sanitized client-side Mycomap URL rejections so support can diagnose inputs that never reach /api/mycomap.
     function getMycomapUrlDiagnostics(url) {
         const trimmed = (url || '').trim();
+        // Alan 11/18/26 - Diagnose the repaired link (what was actually judged), and give
+        // each failure its own reason: "bad_prefix" covered a wrong site, an unsupported
+        // MycoMap.org page and a good path refused for its ?query alike.
+        const normalized = normalizeMycomapUrl(trimmed);
         const startsWithRequiredPrefix = isValidMycomapUrl(trimmed);
-        const hasRId = /r\d+/.test(trimmed);
+        const hasRId = /r\d+/.test(normalized.url);
         let parsedUrl = null;
+        let rawUrl = null;
 
         try {
-            parsedUrl = new URL(trimmed);
+            parsedUrl = new URL(normalized.url);
         } catch (err) {
             try {
-                parsedUrl = new URL(`https://${trimmed}`);
+                parsedUrl = new URL(`https://${normalized.url}`);
             } catch (innerErr) {
                 parsedUrl = null;
             }
         }
+        try { rawUrl = new URL(trimmed); } catch (err) { rawUrl = parsedUrl; }
 
+        const hostname = parsedUrl ? parsedUrl.hostname.toLowerCase() : '';
+        const isOrg = ['mycomap.org', 'www.mycomap.org'].includes(hostname);
+        const isCom = ['mycomap.com', 'www.mycomap.com'].includes(hostname);
         let reason = 'unknown';
         if (!trimmed) {
             reason = 'empty';
-        } else if (!startsWithRequiredPrefix) {
-            reason = 'bad_prefix';
-        } else if (!hasRId && parsedUrl?.hostname?.endsWith('mycomap.com')) {
+        } else if (startsWithRequiredPrefix) {
+            reason = 'accepted';
+        } else if (!parsedUrl || !hostname.includes('.')) {
+            reason = 'not_a_url';
+        } else if (!isOrg && !isCom) {
+            reason = 'wrong_host';
+        } else if (parsedUrl.username || parsedUrl.password || parsedUrl.port) {
+            reason = 'credentials_or_port';
+        } else if (isOrg && /^\/(?:admin\/)?blast-results\/0+\/?$/.test(parsedUrl.pathname)) {
+            reason = 'observation_zero';
+        } else if (isOrg) {
+            reason = 'org_unsupported_path';
+        } else if (!hasRId) {
             reason = 'missing_r_id';
+        } else {
+            reason = 'com_unsupported_path';
         }
 
         return {
             event: 'mycomap_url_rejected',
             reason,
             url_length: trimmed.length,
-            hostname: parsedUrl ? parsedUrl.hostname : '',
+            hostname,
             path_prefix: parsedUrl ? parsedUrl.pathname.slice(0, 120) : '',
             has_r_id: hasRId,
-            starts_with_required_prefix: startsWithRequiredPrefix
+            starts_with_required_prefix: startsWithRequiredPrefix,
+            has_query: Boolean(rawUrl?.search),
+            has_fragment: Boolean(rawUrl?.hash),
+            fixes: normalized.fixes.join(',')
         };
+    }
+
+    // Alan 11/18/26 - What to tell the user for each rejection reason. Mirrors
+    // describe_mycomap_url_problem() in mycomap_service.py.
+    function mycomapUrlProblemMessage(diagnostics) {
+        const examples = 'https://mycomap.org/mycoblast/<id> or https://mycomap.org/blast-results/<observation>/<sequence>';
+        const pathShape = (diagnostics.path_prefix || '/').replace(/\d+/g, '<n>').slice(0, 80);
+        switch (diagnostics.reason) {
+            case 'not_a_url':
+                return `That is not a link. Paste a MycoMap BLAST result link, such as ${examples}.`;
+            case 'wrong_host':
+                return `That link is not on MycoMap (${diagnostics.hostname}). Paste a MycoMap BLAST result link, such as ${examples}.`;
+            case 'credentials_or_port':
+                return `That MycoMap link has extra parts Dikarya cannot use. Use a link such as ${examples}.`;
+            case 'observation_zero':
+                return 'That link has no observation or sequence number. Open the sequence on MycoMap.org and paste the link of its BLAST results.';
+            case 'org_unsupported_path':
+                return `Dikarya cannot import that MycoMap.org page (${pathShape}). Open the sequence's BLAST results and paste that link, such as ${examples}.`;
+            default:
+                return 'That mycomap.com page is not a BLAST search. Use the URL of its BLAST Search page (https://mycomap.com/genetics/blast-search/r...), a sequence record page from https://mycomap.com/genetics/sequences/, or a MycoMap.org result link such as ' + examples + '.';
+        }
+    }
+
+    // Alan 11/18/26 - Record each repair made to a pasted MycoMap link (reason codes and
+    // the host only), so the logs show which damaged forms keep arriving.
+    function logMycomapUrlNormalized(url, fixes) {
+        try {
+            const csrfToken = document.querySelector('meta[name="csrf-token"]')?.getAttribute('content') || '';
+            let hostname = '';
+            try { hostname = new URL(url).hostname; } catch (err) { /* recorded as empty */ }
+            fetch('/api/client-log', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrfToken },
+                body: JSON.stringify({ event: 'mycomap_url_normalized', fixes: fixes.join(','), hostname }),
+                keepalive: true
+            }).catch(() => {});
+        } catch (err) {
+            // Client-side diagnostics should never interrupt the import flow.
+        }
     }
 
     // Alan 6/18/26 - Fire-and-forget client diagnostics without logging the full typed URL.
@@ -4103,7 +4220,18 @@
 
     // Shared fetch logic returns true on success and false on error.
     async function doFetchMycomap() {
-        const url = mycomapUrlInput.value.trim();
+        // Alan 11/18/26 - Repair a damaged link (see normalizeMycomapUrl) and show the
+        // repaired form in the box, so what is imported and stored is what the user sees.
+        const rawUrl = mycomapUrlInput.value.trim();
+        const normalizedUrl = normalizeMycomapUrl(rawUrl);
+        const url = normalizedUrl.url;
+        if (url !== rawUrl) {
+            mycomapUrlInput.value = url;
+            checkMycomapState();
+        }
+        if (normalizedUrl.fixes.length && isValidMycomapUrl(url)) {
+            logMycomapUrlNormalized(url, normalizedUrl.fixes);
+        }
         const includeNcbi = mycomapNcbiCheckbox.checked;
         const includeLocal = mycomapLocalCheckbox.checked;
 
@@ -4133,14 +4261,10 @@
         }
 
         if (!isValidMycomapUrl(url)) {
-            logMycomapUrlRejection(url);
-            if (url.includes('mycomap.com')) {
-                showStatus('Invalid Mycomap URL. Please use the URL from the BLAST Search page (starts with https://mycomap.com/genetics/blast-search), or a sequence record page from https://mycomap.com/genetics/sequences/.', 'error');
-            } else if (url.includes('mycomap.org')) {
-                showStatus('Invalid MycoMap.org results URL. Use /mycoblast/<id> or /blast-results/<observation-id>/<sequence-id>.', 'error');
-            } else {
-                showStatus('Invalid MycoMap results URL. Use a mycomap.org result page or a legacy mycomap.com BLAST Search page.', 'error');
-            }
+            // Alan 11/18/26 - Diagnose the link as typed and say what is wrong with it
+            // specifically, instead of one "Invalid URL" for every kind of failure.
+            logMycomapUrlRejection(rawUrl);
+            showStatus(mycomapUrlProblemMessage(getMycomapUrlDiagnostics(rawUrl)), 'error', 10000);
             return false;
         }
 
@@ -6682,7 +6806,8 @@
     if (linkedMycomapUrl && !EDIT_JOB_ID && !CLONE_JOB_ID
         && (isValidMycomapUrl(linkedMycomapUrl) || isMycomapSequenceUrl(linkedMycomapUrl))) {
         window.openImportSection?.('mycomap');
-        mycomapUrlInput.value = linkedMycomapUrl;
+        // Alan 11/18/26 - Fill in the repaired link (see normalizeMycomapUrl).
+        mycomapUrlInput.value = normalizeMycomapUrl(linkedMycomapUrl).url;
         checkMycomapState();
         // Drop one_click from the address so a reload or Back cannot submit a
         // second job.

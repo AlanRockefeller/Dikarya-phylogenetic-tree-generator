@@ -433,10 +433,51 @@ def _json(path, *, deadline=None):
     return value
 
 
+def _single_observation_sequence(observation_id):
+    """The one sequence MycoMap.org holds for an observation-only link.
+
+    ``/blast-results/<n>`` lists an observation's sequences; the number is the
+    iNaturalist observation, else the Mushroom Observer one, so both are asked.
+    One sequence is unambiguous and is used. Several are listed back for the
+    user to choose from, with the link for each, rather than guessed at.
+    """
+    references = [f"inat:{observation_id}", f"mo:{observation_id}"]
+    by_reference = observation_rows(references)
+    rows, seen = [], set()
+    for reference in references:
+        for row in by_reference.get(reference) or []:
+            sequence_id = str(row.get("id") or "").strip()
+            if re.fullmatch(r"\d{1,12}", sequence_id) and sequence_id not in seen:
+                seen.add(sequence_id)
+                rows.append(row)
+    logger.info("event=mycomap_org.observation_link observation=%s sequences=%s",
+                observation_id, len(rows))
+    if not rows:
+        raise OrgResultError(
+            f"MycoMap.org has no sequences for observation {observation_id}. Check the "
+            "number, or open the sequence on MycoMap.org and paste the link of its "
+            "BLAST results.", 404, retryable=False)
+    if len(rows) > 1:
+        listed = []
+        for row in rows[:8]:
+            name = _clean_text(row.get("scientificName") or row.get("name") or "", 60)
+            listed.append(f"{ORG_SITE}/blast-results/{observation_id}/{row['id']}"
+                          + (f" ({name})" if name else ""))
+        more = f", and {len(rows) - 8} more" if len(rows) > 8 else ""
+        raise OrgResultError(
+            f"Observation {observation_id} has {len(rows)} sequences on MycoMap.org, so the "
+            "link needs to say which one. Paste one of these: "
+            + "; ".join(listed) + more + ".", 400, retryable=False)
+    return str(rows[0]["id"]).strip()
+
+
 def resolve_result_id(reference):
     """Resolve an org observation/sequence URL to a BLAST job ID."""
     if reference["kind"] == "mycoblast":
         return reference["result_id"]
+    if reference["kind"] == "observation":
+        reference["sequence_id"] = _single_observation_sequence(reference["observation_id"])
+        reference["kind"] = "sequence"
     sequence_id = reference["sequence_id"]
     metadata = _json(f"sequence-metadata/{sequence_id}")
     observation_id = reference["observation_id"]
@@ -444,7 +485,11 @@ def resolve_result_id(reference):
         str(metadata.get("inatObservationId") or ""),
         str(metadata.get("moObservationId") or ""),
     }
-    if observation_id not in linked_ids:
+    # MycoMap.org's own links put 0 where a sequence has no iNat or MO
+    # observation (admin_blast_url below), so 0 is a match only for those.
+    if not observation_id.lstrip("0") and not any(linked_ids):
+        pass
+    elif observation_id not in linked_ids:
         raise OrgResultError("That MycoMap sequence does not belong to the linked observation.", 404)
     link = str((metadata.get("blastMetadata") or {}).get("MM_Blast_Link") or "")
     match = _JOB_LINK.search(link)
