@@ -1759,9 +1759,20 @@ def get_mycomap_bulk_max_outstanding() -> int:
                     min_value=1, max_value=500)
 
 
-# One day of one-minute checks: how long a bulk job may wait for a slot, on
-# top of its discovery and NCBI polling budgets.
+# How many times a bulk job may ask for a slot and be refused, on top of its
+# discovery and NCBI polling budgets. The job at the head of the line asks
+# about once a minute, so for it this is still one day.
 MYCOMAP_BULK_THROTTLE_MAX_WAIT_ATTEMPTS = 24 * 60
+# Jobs waiting for a slot, scored by when each first asked. A job's rank is the
+# number of slots that open before its own, so it sleeps until then instead of
+# waking every minute to be refused: on 2026-11-16 one 33-tree batch logged 666
+# refusals in 53 minutes. The slot key above still decides who creates; this
+# only spaces out the asking, and a job that wakes early or late just asks again.
+_BULK_WAITERS_KEY = "dikarya:mycomap:bulk_waiters"
+MYCOMAP_BULK_WAITER_MAX_AGE_SECONDS = 24 * 60 * 60
+# Longest single sleep, so a wrong estimate (a job ahead that died, a slot
+# freed early) costs a job at the back of a long line this much at most.
+MYCOMAP_BULK_THROTTLE_MAX_SLEEP_SECONDS = 15 * 60
 
 
 def get_mycomap_bulk_throttle_max_wait_attempts() -> int:
@@ -1782,6 +1793,7 @@ def reserve_bulk_mycomap_creation(member: str) -> Tuple[bool, str]:
             _BULK_OUTSTANDING_KEY, "-inf", now - MYCOMAP_BULK_OUTSTANDING_MAX_AGE_SECONDS
         )
         if conn.zscore(_BULK_OUTSTANDING_KEY, member) is not None:
+            conn.zrem(_BULK_WAITERS_KEY, member)
             return True, "already_reserved"
         if conn.zcard(_BULK_OUTSTANDING_KEY) >= get_mycomap_bulk_max_outstanding():
             return False, "outstanding_limit"
@@ -1789,10 +1801,46 @@ def reserve_bulk_mycomap_creation(member: str) -> Tuple[bool, str]:
                         ex=MYCOMAP_BULK_MIN_CREATE_INTERVAL_SECONDS):
             return False, "rate_limit"
         conn.zadd(_BULK_OUTSTANDING_KEY, {member: now})
+        conn.zrem(_BULK_WAITERS_KEY, member)
         return True, "reserved"
     except Exception as exc:
         logger.info("MycoMap bulk throttle unavailable; not throttling: %s", exc)
         return True, "unthrottled"
+
+
+def bulk_mycomap_creation_wait_seconds(member: str) -> int:
+    """How long a bulk job refused a creation slot should sleep before asking again.
+
+    The time until the current slot expires plus one creation interval for each
+    job that has been waiting longer. Without Redis, one interval, as before.
+    """
+    interval = MYCOMAP_BULK_MIN_CREATE_INTERVAL_SECONDS
+    member = str(member or "").strip()
+    conn = _shared_redis() if member else None
+    if conn is None:
+        return interval
+    try:
+        now = time.time()
+        conn.zremrangebyscore(
+            _BULK_WAITERS_KEY, "-inf", now - MYCOMAP_BULK_WAITER_MAX_AGE_SECONDS
+        )
+        # nx: a job keeps the place it took the first time it was refused.
+        conn.zadd(_BULK_WAITERS_KEY, {member: now}, nx=True)
+        ahead = int(conn.zrank(_BULK_WAITERS_KEY, member) or 0)
+        # -2 (no slot held) and -1 (no expiry) both mean nothing to wait out.
+        slot_left = max(0, int(conn.ttl(_BULK_CREATE_SLOT_KEY) or 0))
+        if conn.zcard(_BULK_OUTSTANDING_KEY) >= get_mycomap_bulk_max_outstanding():
+            # No slot until a running search reports back, which nothing here
+            # can time; one interval each, in line.
+            slot_left = interval
+        # Two seconds' margin per place: each job ahead takes its slot a moment
+        # after waking, and a job that wakes just before the slot expires is
+        # refused and has to ask twice.
+        wait = slot_left + ahead * (interval + 2) + 1
+        return max(5, min(MYCOMAP_BULK_THROTTLE_MAX_SLEEP_SECONDS, wait))
+    except Exception as exc:
+        logger.info("MycoMap bulk throttle wait unavailable; one interval: %s", exc)
+        return interval
 
 
 def release_bulk_mycomap_creation(member: str) -> None:
@@ -1803,6 +1851,7 @@ def release_bulk_mycomap_creation(member: str) -> None:
         return
     try:
         conn.zrem(_BULK_OUTSTANDING_KEY, member)
+        conn.zrem(_BULK_WAITERS_KEY, member)
     except Exception as exc:
         logger.info("MycoMap bulk throttle release failed: %s", exc)
 

@@ -2252,6 +2252,7 @@ def _create_mycomap_blast_from_observation(observation: Dict[str, Any],
     from app.services.fasta_utils import clean_dna_sequence
     from app.services.mycomap_service import (
         advance_mycomap_creation_discovery,
+        bulk_mycomap_creation_wait_seconds,
         MycoMapCreateError,
         create_mycomap_blast,
         find_mycomap_blast_by_known_id,
@@ -2389,9 +2390,11 @@ def _create_mycomap_blast_from_observation(observation: Dict[str, Any],
         if throttle:
             allowed, reason = reserve_bulk_mycomap_creation(job_title)
             if not allowed:
+                throttle_wait_seconds = bulk_mycomap_creation_wait_seconds(job_title)
                 logger.info(
-                    "event=mycomap.bulk_creation_throttled observation=%s reason=%s",
-                    observation_id, reason,
+                    "event=mycomap.bulk_creation_throttled observation=%s reason=%s "
+                    "wait_seconds=%s",
+                    observation_id, reason, throttle_wait_seconds,
                 )
                 return {
                     "local_limit": mycomap_local_limit,
@@ -2403,6 +2406,7 @@ def _create_mycomap_blast_from_observation(observation: Dict[str, Any],
                     "creation_pending": True,
                     "creation_throttled": True,
                     "creation_throttle_reason": reason,
+                    "creation_throttle_wait_seconds": throttle_wait_seconds,
                     "creation_attempts": creation_attempts,
                     "creation_discovery_attempt": 0,
                     "creation_discovery_elapsed_seconds": 0,

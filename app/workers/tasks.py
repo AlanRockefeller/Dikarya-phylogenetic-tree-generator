@@ -1635,6 +1635,17 @@ def run_phylo_job(job_params: dict) -> dict:
                     if throttle_wait:
                         wait_counter_key = "mycomap_throttle_waits"
                         max_retry_attempts = get_mycomap_bulk_throttle_max_wait_attempts()
+                        # Sleep until this job's turn in the line for a slot
+                        # (bulk_mycomap_creation_wait_seconds), not one flat
+                        # minute: a batch's jobs all woke every minute and all
+                        # but one were refused again.
+                        try:
+                            wait_seconds = max(5, int(
+                                rerun_details.get("creation_throttle_wait_seconds")
+                                or wait_seconds
+                            ))
+                        except (TypeError, ValueError):
+                            pass
                     else:
                         wait_counter_key = "mycomap_wait_attempts"
                         max_retry_attempts = (
