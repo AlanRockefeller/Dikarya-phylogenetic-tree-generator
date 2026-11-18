@@ -60,6 +60,8 @@ class JobStatusClient {
             overviewFeed: document.getElementById('overview-feed'),
             terminalContent: document.getElementById('terminal-content'),
             viewTreeBtn: document.getElementById('view-tree-btn'),
+            // Alan 11/18/26 - Second View button, inside the current-step card at the top of the page.
+            viewTreeTopBtn: document.getElementById('view-tree-top-btn'),
             errorPanel: document.getElementById('error-panel'),
         };
 
@@ -935,6 +937,12 @@ class JobStatusClient {
         card.className = 'current-step-card completed';
         this.elements.currentStepName.textContent = 'Pipeline Complete';
         this.elements.currentStepDetail.textContent = 'Ready to view results';
+        // Alan 11/18/26 - A visitor returning to a finished job is not redirected, and the
+        // View button sits at the foot of the page, far below the fold on a phone (one
+        // visitor reopened this page twice and never reached the tree). Offer it in this
+        // card too, and open the card even when the job's step details have expired.
+        card.style.display = 'block';
+        if (this.elements.viewTreeTopBtn) this.elements.viewTreeTopBtn.style.display = '';
 
         // Enable View Tree button
         const btn = this.elements.viewTreeBtn;

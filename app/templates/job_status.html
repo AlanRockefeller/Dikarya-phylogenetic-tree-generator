@@ -499,6 +499,15 @@
                 <p id="current-step-detail" class="text-gray-600 dark:text-gray-300 text-sm skeleton">Initializing...
                 </p>
                 <p id="current-step-time" class="text-xs text-gray-400 mt-2 font-mono"></p>
+                <!-- Shown by job_status.js once the job is complete. The main View button
+                     is at the foot of the page, below the fold on a phone, and a visitor
+                     returning to a finished job is not redirected to the viewer.
+                     Hidden with an inline style: .btn-primary's display rule is
+                     id-scoped and would beat Tailwind's .hidden. -->
+                <a id="view-tree-top-btn" href="{{ url_for('main.job_viewer', job_id=job_id) }}"
+                    class="btn-primary mt-4" style="display: none;">
+                    <i class="fas fa-tree"></i> View Phylogenetic Tree
+                </a>
             </div>
 
             <!-- Error Panel -->
@@ -563,13 +572,16 @@
 
             <!-- Left Column: Overview Feed -->
             <div class="lg:col-span-1">
-                <div class="dk-card p-4 sticky top-24">
+                <!-- On lg the card is sized by the grid row (h-0 + min-h-full), not by its
+                     own content, so the feed fills down to the bottom of the action buttons
+                     in the right column and scrolls instead of growing the row. -->
+                <div class="dk-card p-4 sticky top-24 flex flex-col lg:h-0 lg:min-h-full">
                     <h3
                         class="text-sm font-semibold text-gray-500 dark:text-gray-400 uppercase tracking-wider mb-4 border-b border-gray-100 dark:border-journal-dark pb-2">
                         Activity Feed
                     </h3>
                     <div id="overview-feed"
-                        class="space-y-3 max-h-[300px] overflow-y-auto pr-2 custom-scrollbar text-sm">
+                        class="space-y-3 max-h-[300px] lg:max-h-none lg:flex-1 lg:min-h-0 overflow-y-auto pr-2 custom-scrollbar text-sm">
                         <div class="overview-item overview-placeholder flex gap-3 text-gray-600 dark:text-gray-300">
                             <span class="overview-icon text-blue-600 dark:text-blue-400">⋯</span>
                             <span class="overview-message">Waiting for job to start...</span>
@@ -764,7 +776,7 @@
 {% endblock %}
 
 {% block scripts %}
-<script src="{{ url_for('static', filename='js/job_status.js') }}?v=21"></script>
+<script src="{{ url_for('static', filename='js/job_status.js') }}?v=22"></script>
 <script>
     // Downloads dropdown. The completed job's downloads are its primary output, so
     // they must be reachable with a mouse, a keyboard and a finger alike.
