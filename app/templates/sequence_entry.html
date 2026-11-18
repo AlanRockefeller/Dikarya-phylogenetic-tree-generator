@@ -3505,8 +3505,19 @@
 
             const added = addSequences(fetched);
             const skipped = Array.isArray(data.skipped) ? data.skipped.length : 0;
-            const skippedNote = skipped ? ` ${skipped} accession${skipped !== 1 ? 's' : ''} skipped.` : '';
-            showStatus(`Added ${added} GenBank sequence${added !== 1 ? 's' : ''} to queue.${skippedNote}${locationNote}`, skipped ? 'info' : 'success');
+            let skippedNote = skipped ? ` ${skipped} accession${skipped !== 1 ? 's' : ''} skipped.` : '';
+            // Alan 11/18/26 - Name the accessions NCBI could not find, and suggest the
+            // RefSeq spelling for one typed without its underscore (NR153255 -> NR_153255);
+            // "1 accession skipped" left a user to build the tree without it.
+            const notFound = (data.skipped || []).filter(item => item && item.reason === 'not_found');
+            if (notFound.length) {
+                const named = notFound.slice(0, 10).map(item => item.suggestion
+                    ? `${item.accession} (did you mean ${item.suggestion}?)` : item.accession);
+                skippedNote += ` Not found: ${named.join(', ')}${notFound.length > 10 ? ', …' : ''}.`;
+            }
+            // Alan 11/18/26 - A not-found accession is a warning that stays up long enough to read.
+            showStatus(`Added ${added} GenBank sequence${added !== 1 ? 's' : ''} to queue.${skippedNote}${locationNote}`,
+                notFound.length ? 'warning' : (skipped ? 'info' : 'success'), notFound.length ? 12000 : 5000);
 
             sequenceTextInput.value = '';
         } catch (e) {

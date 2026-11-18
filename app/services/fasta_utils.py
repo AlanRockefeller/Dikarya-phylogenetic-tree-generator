@@ -827,6 +827,27 @@ def is_genbank_accession(text: str) -> bool:
     return True
 
 
+# RefSeq nucleotide prefixes. A RefSeq accession always has an underscore after
+# its two letters (NR_153255). Typed without it, "NR153255" still fits the
+# INSDC 2+6 shape, goes to NCBI as written and comes back not found; on
+# 2026-11-18 a user built the tree without that type sequence instead.
+_REFSEQ_WITHOUT_UNDERSCORE_RE = re.compile(
+    r'^(N[CGMRTWZ]|X[MR])(\d{6,9})(\.\d+)?$', re.IGNORECASE
+)
+
+
+def refseq_underscore_suggestion(accession: str):
+    """``NR153255`` -> ``NR_153255``; None for anything that is not that typo.
+
+    Only a suggestion for an accession that did not resolve or did not parse:
+    a two-letter accession that NCBI does hold is never second-guessed.
+    """
+    match = _REFSEQ_WITHOUT_UNDERSCORE_RE.match((accession or "").strip())
+    if not match:
+        return None
+    return f"{match.group(1).upper()}_{match.group(2)}{match.group(3) or ''}"
+
+
 def is_insdc_master_accession(text: str) -> bool:
     """True for a WGS/TSA/TLS project (master) accession, which has no sequence.
 

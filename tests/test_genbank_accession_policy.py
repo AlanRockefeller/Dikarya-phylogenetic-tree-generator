@@ -345,3 +345,35 @@ class AccessionTokenParsingTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RefSeqUnderscoreHintTests(unittest.TestCase):
+    """2026-11-18: "NR153255" fits the INSDC 2+6 shape, so it went to NCBI as
+    typed, came back not found, and the user built the tree without it."""
+
+    def test_the_underscore_is_suggested_for_refseq_prefixes_only(self):
+        from app.services.fasta_utils import refseq_underscore_suggestion
+        self.assertEqual(refseq_underscore_suggestion("NR153255"), "NR_153255")
+        self.assertEqual(refseq_underscore_suggestion("nm001234567.1"), "NM_001234567.1")
+        for accession in ("NR_153255", "MK386835", "AP012345", "OR807397", ""):
+            self.assertIsNone(refseq_underscore_suggestion(accession), accession)
+
+    def test_a_not_found_refseq_typo_carries_its_suggestion(self):
+        with mock.patch(
+            "app.services.blast_service.fetch_fasta_for_accessions", return_value=""
+        ):
+            _sequences, skipped = routes._fetch_genbank_sequences_for_queue(
+                ["NR153255", "OR807397"]
+            )
+        by_accession = {entry["accession"]: entry for entry in skipped}
+        self.assertEqual(by_accession["NR153255"]["suggestion"], "NR_153255")
+        self.assertNotIn("suggestion", by_accession["OR807397"])
+        message = routes._genbank_not_found_error(skipped)
+        self.assertIn("NR153255", message)
+        self.assertIn("Did you mean NR_153255?", message)
+
+    def test_an_unparseable_refseq_typo_is_explained_too(self):
+        # 2 letters + 9 digits is no INSDC shape, so it never reaches NCBI.
+        message = routes._invalid_accession_error(["NM001234567"])
+        self.assertIn("Did you mean NM_001234567?", message)
+        self.assertNotIn("Did you mean", routes._invalid_accession_error(["hello"]))

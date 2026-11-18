@@ -27,6 +27,7 @@ from app.services.fasta_utils import (
     check_fasta_size_limits,
     is_genbank_accession,
     is_insdc_master_accession,
+    refseq_underscore_suggestion,
 )
 from app.services.tree_parameter_validation import (
     normalize_inherited_iqtree_ufboot_count,
@@ -1132,6 +1133,36 @@ def _parse_genbank_accession_tokens(value):
     return accessions, invalid
 
 
+def _refseq_underscore_hint(accessions):
+    """" Did you mean NR_153255?" for RefSeq accessions typed without their
+    underscore, or "" when none of ``accessions`` is that typo."""
+    suggestions = [suggestion for suggestion in
+                   (refseq_underscore_suggestion(accession) for accession in accessions)
+                   if suggestion]
+    if not suggestions:
+        return ""
+    return (f" Did you mean {', '.join(suggestions[:10])}? RefSeq accessions have an "
+            "underscore after the two letters.")
+
+
+def _invalid_accession_error(invalid):
+    return (f"Invalid GenBank accession(s): {', '.join(invalid[:10])}."
+            + _refseq_underscore_hint(invalid[:10]))
+
+
+def _genbank_not_found_error(skipped):
+    """Name the accessions NCBI did not resolve (and any RefSeq typo among
+    them), or None when nothing was skipped as not found."""
+    missing = [item["accession"] for item in skipped or []
+               if item.get("reason") == "not_found"]
+    if not missing:
+        return None
+    shown = ", ".join(missing[:10])
+    if len(missing) > 10:
+        shown += f" and {len(missing) - 10} more"
+    return f"NCBI has no sequence for {shown}." + _refseq_underscore_hint(missing[:10])
+
+
 def _master_accession_error(accessions):
     """A user-facing rejection when a WGS/TSA/TLS *project* accession was entered.
 
@@ -1583,11 +1614,15 @@ def _fetch_genbank_sequences_for_queue(accessions, max_sequence_bp=MAX_CUSTOM_GE
             # here rather than in the length/empty branches above. Name it for
             # what it is; "not_found" would send the user looking for a typo in
             # an accession that exists.
-            skipped.append({
+            item = {
                 "accession": accession,
                 "reason": "master_record" if is_insdc_master_accession(accession)
                 else "not_found"
-            })
+            }
+            suggestion = refseq_underscore_suggestion(accession)
+            if item["reason"] == "not_found" and suggestion:
+                item["suggestion"] = suggestion
+            skipped.append(item)
 
     return sequences, skipped
 
@@ -1844,7 +1879,7 @@ def fetch_genbank_accessions():
     if invalid:
         return jsonify({
             "status": "error",
-            "error": f"Invalid GenBank accession(s): {', '.join(invalid[:10])}"
+            "error": _invalid_accession_error(invalid)
         }), 400
 
     if not accessions:
@@ -1879,7 +1914,8 @@ def fetch_genbank_accessions():
 
             return jsonify({
                 "status": "error",
-                "error": "No GenBank sequences found for the provided accession(s).",
+                "error": (_genbank_not_found_error(skipped)
+                          or "No GenBank sequences found for the provided accession(s)."),
                 "skipped": skipped,
                 "max_sequence_bp": MAX_CUSTOM_GENBANK_SEQUENCE_BP
             }), 404
@@ -6722,7 +6758,7 @@ def add_sequences_to_job(job_id):
             if invalid:
                 return jsonify({
                     "status": "error",
-                    "error": f"Invalid GenBank accession(s): {', '.join(invalid[:10])}"
+                    "error": _invalid_accession_error(invalid)
                 }), 400
             
             master_error = _master_accession_error(accessions)
@@ -6770,7 +6806,9 @@ def add_sequences_to_job(job_id):
                     "error": "No sequences were added because all fetched GenBank records exceeded the size limit.",
                     "skipped": skipped
                 }), 400
-            return jsonify({"status": "error", "error": "No valid sequences found in input"}), 400
+            not_found = _genbank_not_found_error(skipped) if is_accession_input else None
+            return jsonify({"status": "error", "error": not_found or "No valid sequences found in input",
+                            **({"skipped": skipped} if not_found else {})}), 400
 
         # The create-job path already applies these shared per-record, total-base
         # and record-count ceilings. Adding to an existing tree writes straight
