@@ -207,3 +207,46 @@ def test_dna_on_a_header_line_past_the_issue_cap_is_still_seen():
     result = analyze_dna_fasta(raw)
     assert result["issue_count"] > 100
     assert "no_dna_sequences" not in [issue["code"] for issue in result["issues"]]
+
+
+# ---------------------------------------------------------------------------
+# Formatting with one reading is fixed for the user (2026-11-18: an alignment
+# with one header pasted onto the end of a sequence line was rejected)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("raw,expected,kind", [
+    (">one\nAC--GT>KC207895.1 Omphalina discorosea voucher LE262964\nTT--AA\n",
+     ">one\nAC--GT\n>KC207895.1 Omphalina discorosea voucher LE262964\nTT--AA\n", "glued_header"),
+    ('">one\nACGT\n>two\nTTTT"', ">one\nACGT\n>two\nTTTT", "spreadsheet_quotes"),
+    ("specimen.name\nACGTNN\n>second\nTTTT\n", ">specimen.name\nACGTNN\n>second\nTTTT\n",
+     "first_header_marker"),
+])
+def test_unambiguous_formatting_is_repaired_without_asking(raw, expected, kind):
+    repair = inputs.apply_unambiguous_fasta_repairs(raw)
+    assert repair["sequence"].rstrip("\n") == expected.rstrip("\n")
+    assert kind in repair["kinds"] and repair["summary"]
+    assert analyze_dna_fasta(repair["sequence"])["valid"]
+
+
+@pytest.mark.parametrize("raw", [
+    ">one\n1 ACGT 4\n",          # dropping tokens: still a preview
+    ">one\nACGT!\n", ">one\nACGT\n>empty\n", "prose\n>one\nACGT\n",
+    ">one\nACGT>ACGT\n",         # the text after '>' could be DNA or a name
+    "HFS>HFSONT74_ITS\nACGT\n",  # text before the '>' is not DNA
+])
+def test_anything_that_guesses_or_drops_is_not_applied_automatically(raw):
+    assert inputs.apply_unambiguous_fasta_repairs(raw) is None
+
+
+def test_checker_returns_the_automatic_repair_and_archives_nothing(archive):
+    from app.api import routes
+    app = Flask(__name__)
+    raw = ">one\nACGT>two\nTTTT\n"
+    with app.test_request_context("/api/fasta/check", method="POST", json={"sequence": raw}):
+        response = undecorated(routes.check_fasta_input)()
+    result = response.get_json()
+    # "valid" still describes the text as sent, for pages that predate the field.
+    assert result["valid"] is False
+    assert result["auto_repair"]["sequence"] == ">one\nACGT\n>two\nTTTT\n"
+    assert result["diagnostic_id"] is None
+    assert not archive.exists() or not snapshots(archive)

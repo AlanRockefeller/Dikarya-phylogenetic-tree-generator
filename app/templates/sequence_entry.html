@@ -3429,7 +3429,7 @@
             return;
         }
 
-        const sequences = parseFasta(text);
+        let sequences = parseFasta(text);
         const accessions = sequences.length ? [] : parseGenBankAccessions(text);
 
         if (sequences.length > 0 || accessions.length === 0) {
@@ -3442,7 +3442,14 @@
                     showStatus('The pasted text changed while checking. Click Add again to check the new text.', 'info');
                     return;
                 }
-                if (!checked.valid) {
+                // Alan 11/18/26 - Formatting with one reading (a header pasted onto the end of
+                // a sequence line, spreadsheet quotes, ...) is fixed by the server rather than
+                // sent back for the user to repair; add the repaired records and say so.
+                let autoRepairNote = '';
+                if (!checked.valid && checked.auto_repair?.sequence) {
+                    sequences = parseFasta(checked.auto_repair.sequence);
+                    autoRepairNote = ` Fixed the formatting: ${(checked.auto_repair.summary || []).join('; ')}.`;
+                } else if (!checked.valid) {
                     showStatus(checked.issues[0].message, 'error');
                     showFastaRepair(checked, text, 'paste');
                     return;
@@ -3458,7 +3465,9 @@
                     return;
                 }
                 const added = addSequences(sequences);
-                showStatus(`Added ${added} sequence${added !== 1 ? 's' : ''} to queue.${locationNote}`, 'success');
+                // Alan 11/18/26 - Mention an automatic formatting fix, and leave it up long enough to read.
+                showStatus(`Added ${added} sequence${added !== 1 ? 's' : ''} to queue.${autoRepairNote}${locationNote}`,
+                    'success', autoRepairNote ? 10000 : 5000);
                 sequenceTextInput.value = '';
             } catch (error) {
                 showStatus('FASTA check failed: ' + error.message, 'error');
@@ -3562,14 +3571,21 @@
             showStatus('Checking FASTA file...', 'info');
             const checked = await checkFastaText(text, 'upload', file.name);
             if (generation !== uploadFastaGeneration) return;
-            if (!checked.valid) {
+            // Alan 11/18/26 - Use the server's automatic formatting fix when there is one
+            // (see the paste flow); only what still needs a decision opens the repair dialog.
+            let autoRepairNote = '';
+            if (!checked.valid && checked.auto_repair?.sequence) {
+                uploadFastaText = checked.auto_repair.sequence;
+                autoRepairNote = ` Fixed the formatting: ${(checked.auto_repair.summary || []).join('; ')}.`;
+            } else if (!checked.valid) {
                 showStatus(checked.issues[0].message, 'error');
                 showFastaRepair(checked, text, 'upload', generation);
                 return;
             }
-            fileSequences = parseFasta(text);
+            fileSequences = parseFasta(uploadFastaText);
 
-            showStatus(`File ready: ${fileSequences.length} sequence${fileSequences.length !== 1 ? 's' : ''} found. Click Add to queue.`, 'info');
+            showStatus(`File ready: ${fileSequences.length} sequence${fileSequences.length !== 1 ? 's' : ''} found.${autoRepairNote} Click Add to queue.`,
+                'info', autoRepairNote ? 10000 : 5000);
 
             // Show the file add action once a valid FASTA file has been parsed.
             addBtn.classList.remove('hidden');
@@ -3617,6 +3633,13 @@
 
     function showFastaRepair(checked, original, source, generation = null) {
         const dialog = document.getElementById('fasta-repair-dialog');
+        // Alan 11/18/26 - When the server's automatic repairs alone make the input valid,
+        // show those as the repair (the same preview and Apply) rather than the broader
+        // proposal, which may also hold changes that need a decision.
+        if (!checked.valid && checked.auto_repair?.sequence) {
+            checked = { ...checked, repair: { sequence: checked.auto_repair.sequence,
+                changes: checked.auto_repair.changes, valid: true, issues: [] } };
+        }
         fastaRepairProposal = { checked, original, source, generation };
         const summary = checked.valid
             ? `Valid FASTA: ${checked.record_count} record(s), ${checked.total_bases.toLocaleString()} bases.`

@@ -248,32 +248,41 @@ def _repair_header_text_on_sequence_lines(text):
     return "\n".join(out), changes
 
 
-def propose_fasta_repair(text):
-    """Offer formatting edits without guessing, deleting or substituting bases.
+def _unambiguous_repairs(text, *, automatic=False):
+    """The formatting repairs that have exactly one reading.
 
-    Line numbers are removed only as separate numeric tokens on a line whose
-    remaining tokens are entirely valid DNA. Every proposal needs user approval.
-    Unknown punctuation and empty records remain visible as errors.
+    Returns ``(candidate, changes, kinds)``: the byte-order mark, line endings,
+    spreadsheet quotation marks and a missing '>' on a first header that is
+    followed only by DNA. None of them removes or changes a base, and none
+    decides where one record ends and the next begins. propose_fasta_repair()
+    starts from these; apply_unambiguous_fasta_repairs() applies them (with the
+    glued-header split) without asking.
+
+    ``automatic`` leaves out one case the preview still offers: a first line
+    that holds a '>' of its own (``HFS>HFSONT74_ITS``). Marking it would make
+    a name with a '>' in it, where the user more likely meant the text before
+    the '>' to go -- a guess, so it stays for the user to apply.
     """
     changes = []
+    kinds = []
     candidate = text
     if candidate.startswith("\ufeff"):
         candidate = candidate[1:]
         changes.append("Remove the UTF-8 byte-order mark before the first header.")
+        kinds.append("bom")
     if "\r" in candidate:
         candidate = candidate.replace("\r\n", "\n").replace("\r", "\n")
         changes.append("Normalize line endings.")
+        kinds.append("line_endings")
     # Before the header repairs below: they read '">name' as a first header
     # missing its '>' or as stray text before one, and fixed that line alone.
     # The mark at the end of the sequence above stayed, so the proposal was
     # still invalid and could not be applied.
     candidate, quote_changes = _repair_spreadsheet_quotes(candidate)
     changes.extend(quote_changes)
+    if quote_changes:
+        kinds.append("spreadsheet_quotes")
 
-    lines = []
-    numbered_lines = []
-    empty_headers = []
-    record_number = 0
     raw_lines = candidate.splitlines()
     nonempty = [i for i, line in enumerate(raw_lines) if line.strip()]
     if len(nonempty) > 1:
@@ -287,13 +296,93 @@ def propose_fasta_repair(text):
             following.append(line)
         # Only suggest the marker when the entire following block is DNA.
         # A DNA-looking first line could itself be sequence, so never rename it.
-        if (not header.startswith(">") and not all(c.upper() in VALID_DNA_SYMBOLS for c in re.sub(r"\s+", "", header))
+        if (not header.startswith(">") and not (automatic and ">" in header)
+                and not all(c.upper() in VALID_DNA_SYMBOLS for c in re.sub(r"\s+", "", header))
                 and following and all(c.upper() in VALID_DNA_SYMBOLS for c in "".join("".join(following).split()))):
             raw_lines[first] = ">" + header
             changes.append(f"Add the missing '>' before the first header on line {first + 1}.")
+            kinds.append("first_header_marker")
             candidate = "\n".join(raw_lines)
+    return candidate, changes, kinds
+
+
+def _split_glued_headers(text):
+    """Move a '>' header pasted onto the end of a sequence line onto its own line.
+
+    Only where the text before the '>' is DNA and the text after it is not: a
+    '>' is never a base, so there is one reading. 2026-11-18: a 327-record
+    alignment lost one line break (``...------>KC207895.1 Omphalina ...``)
+    and was rejected until the user applied the repair by hand.
+    """
+    out = []
+    changes = []
+    for number, raw in enumerate(text.split("\n"), 1):
+        line = raw.strip()
+        if line and not line.startswith(">") and ">" in line:
+            prefix, rest = (part.strip() for part in line.split(">", 1))
+            if prefix and rest and _is_dna(prefix) and not _is_dna(rest):
+                out.extend([prefix, ">" + rest])
+                changes.append(
+                    f"Line {number}: move the header '>{_shorten(rest)}' onto its "
+                    "own line; it was pasted onto the end of a sequence line.")
+                continue
+        out.append(raw)
+    return "\n".join(out), changes
+
+
+# How the browser describes each automatic repair, as "Fixed the formatting: ...".
+_AUTO_REPAIR_SUMMARY = {
+    "bom": "removed a byte-order mark",
+    "line_endings": "normalized line endings",
+    "spreadsheet_quotes": "removed the quotation marks a spreadsheet added around copied cells",
+    "first_header_marker": "added the missing '>' before the first header",
+}
+
+
+def apply_unambiguous_fasta_repairs(text):
+    """Repair what has one reading, without asking, when that alone suffices.
+
+    Returns ``{"sequence", "changes", "summary", "kinds", "record_count",
+    "total_bases"}`` when these repairs make ``text`` valid FASTA, else None
+    (the caller then offers the full preview as before). Nothing here removes
+    or changes a base or guesses at a name: anything that does stays in
+    propose_fasta_repair()'s preview, which needs the user's Apply.
+    """
+    candidate, changes, kinds = _unambiguous_repairs(text, automatic=True)
+    candidate, glued = _split_glued_headers(candidate)
+    changes.extend(glued)
+    if glued:
+        kinds.append("glued_header")
+    if not kinds:
+        return None
+    analysis = analyze_dna_fasta(candidate)
+    if not analysis["valid"]:
+        return None
+    summary = [_AUTO_REPAIR_SUMMARY[kind] for kind in kinds if kind in _AUTO_REPAIR_SUMMARY]
+    if glued:
+        summary.append(
+            "moved a header that was pasted onto the end of a sequence line onto its own line"
+            if len(glued) == 1 else
+            f"moved {len(glued)} headers that were pasted onto the ends of sequence lines "
+            "onto their own lines")
+    return {"sequence": candidate, "changes": changes, "summary": summary, "kinds": kinds,
+            "record_count": analysis["record_count"], "total_bases": analysis["total_bases"]}
+
+
+def propose_fasta_repair(text):
+    """Offer formatting edits without guessing, deleting or substituting bases.
+
+    Line numbers are removed only as separate numeric tokens on a line whose
+    remaining tokens are entirely valid DNA. Every proposal needs user approval.
+    Unknown punctuation and empty records remain visible as errors.
+    """
+    candidate, changes, _kinds = _unambiguous_repairs(text)
     candidate, header_changes = _repair_header_text_on_sequence_lines(candidate)
     changes.extend(header_changes)
+    lines = []
+    numbered_lines = []
+    empty_headers = []
+    record_number = 0
     existing_headers = {line.strip()[1:].strip().split()[0]
                         for line in candidate.splitlines()
                         if line.strip().startswith(">") and line.strip()[1:].strip()}

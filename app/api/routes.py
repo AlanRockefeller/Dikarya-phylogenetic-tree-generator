@@ -67,7 +67,9 @@ CLIENT_LOG_MAX_STR = 120
 def check_fasta_input():
     """Validate before queueing and offer an explicit formatting preview."""
     from app.services.fasta_utils import analyze_dna_fasta
-    from app.services.fasta_input_service import record_fasta_rejection, propose_fasta_repair
+    from app.services.fasta_input_service import (
+        apply_unambiguous_fasta_repairs, record_fasta_rejection, propose_fasta_repair,
+    )
     data = request.get_json(silent=True)
     if not isinstance(data, dict) or not isinstance(data.get("sequence"), str):
         return jsonify({"error": "Provide FASTA text in the sequence field."}), 400
@@ -77,19 +79,34 @@ def check_fasta_input():
     analysis = analyze_dna_fasta(text)
     accessions, invalid = _parse_genbank_accession_tokens(text)
     is_accession_list = bool(accessions) and not invalid
-    diagnostic = None
-    # An accession list is valid input here (the dialog offers to fetch it),
-    # not a rejected FASTA, so it gets no WARNING and no archive.
-    if not analysis["valid"] and not is_accession_list:
-        diagnostic = record_fasta_rejection(text, analysis, source=source, filename=filename)
     # analyze_dna_fasta stops before its per-character scan on oversized input;
     # the repair proposal's line scans would not, so skip it there too.
     oversized = any(issue.get("code") in _FASTA_SIZE_ISSUE_CODES
                     for issue in analysis["issues"])
+    # Formatting with exactly one reading (a header pasted onto the end of a
+    # sequence line, spreadsheet quotation marks, ...) is fixed for the user
+    # when that alone makes the input valid; "valid" still describes the text
+    # as sent, so a page from before this change shows its preview as before.
+    auto_repair = None
+    if not analysis["valid"] and not is_accession_list and not oversized:
+        auto_repair = apply_unambiguous_fasta_repairs(text)
+    diagnostic = None
+    # An accession list is valid input here (the dialog offers to fetch it),
+    # not a rejected FASTA, so it gets no WARNING and no archive. Neither does
+    # input the automatic repairs made valid: nothing was refused.
+    if auto_repair:
+        logger.info(
+            "event=fasta.auto_repaired source=%s kinds=%s changes=%s records=%s bases=%s",
+            source, ",".join(auto_repair["kinds"]), len(auto_repair["changes"]),
+            auto_repair["record_count"], auto_repair["total_bases"],
+        )
+    elif not analysis["valid"] and not is_accession_list:
+        diagnostic = record_fasta_rejection(text, analysis, source=source, filename=filename)
     return jsonify({**analysis, "diagnostic_id": diagnostic,
                     "input_kind": "accessions" if is_accession_list else "fasta",
                     "accession_count": len(accessions) if not invalid else 0,
-                    "repair": None if oversized else propose_fasta_repair(text)})
+                    "repair": None if oversized else propose_fasta_repair(text),
+                    "auto_repair": auto_repair})
 
 
 # The issue codes analyze_dna_fasta() reports for check_fasta_size_limits().

@@ -1282,7 +1282,15 @@ truncated. No credentials or authorization/cookie headers are captured.
 the validation error. Tests isolate these archives in `tests/conftest.py`.
 
 The Tree Builder calls `/api/fasta/check` before adding pasted/uploaded FASTA.
-Its formatting repair is a preview requiring an explicit Apply action. Never
+Formatting with exactly one reading is fixed for the user:
+`apply_unambiguous_fasta_repairs()` (a header pasted onto the end of a sequence
+line, spreadsheet quotation marks, a missing `>` on a first header followed only
+by DNA, a byte-order mark, line endings) runs when the input is invalid, and if
+that alone makes it valid the response carries `auto_repair` and the page adds
+the repaired records and says what it changed (`event=fasta.auto_repaired`, no
+rejection archive). `valid` still describes the text as sent. Everything else
+-- dropping line-number tokens or stray text, guessing where a name starts,
+naming empty headers -- stays a preview requiring an explicit Apply. Never
 silently drop empty records, replace unknown bases, or remove punctuation to
 make an invalid sequence pass. Both submission APIs validate before dedup can
 discard a malformed record. Keep these checks on `analyze_dna_fasta()` in
