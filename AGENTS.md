@@ -1297,6 +1297,12 @@ so "who hit this error, on which job?" is a grep rather than a correlation
 exercise against `access.log` plus a database query. Lines logged outside a
 request (worker startup, CLI) carry no context suffix.
 
+The suffix also carries `release=git:<sha>`, resolved once when the process
+starts. `release=git:<sha>-dirty` means a Python file under `app/` was newer
+than that commit at that moment (`_source_edited_since_commit()` in
+`log_context.py`, by mtime): the process is running uncommitted edits on top of
+`<sha>`, so do not read its behaviour off that commit alone.
+
 **`DEGRADED` marks work that completed with less than was requested** — a tree
 built without its NCBI references, rooting that could not be reapplied, subprocess
 limits that could not be applied. These previously looked like success in the

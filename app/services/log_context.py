@@ -42,6 +42,28 @@ def _read_git_head(git_dir: Path) -> str:
     return head
 
 
+def _source_edited_since_commit(base_dir: Path) -> bool:
+    """Is any Python file under app/ newer than the last move of HEAD?
+
+    The release names a commit, but a process runs the working tree. Workers
+    restarted five seconds before commit 39b0a93 ran that commit's code and
+    stamped every line with the commit before it. Compared by mtime because the
+    service account cannot run git on a repository it does not own: a commit
+    rewrites the branch's ref file and a checkout rewrites HEAD, so a source
+    file modified after both is not what the commit holds. It can be wrong the
+    other way only (a file restored to its committed content still reads as
+    edited). Once per process, like the release itself.
+    """
+    git_dir = base_dir / ".git"
+    head_file = git_dir / "HEAD"
+    committed_at = head_file.stat().st_mtime
+    head = head_file.read_text().strip()
+    if head.startswith("ref: "):
+        committed_at = max(committed_at, (git_dir / head[5:]).stat().st_mtime)
+    return any(path.stat().st_mtime > committed_at
+               for path in (base_dir / "app").rglob("*.py"))
+
+
 def _resolve_release(base_dir) -> str:
     configured = (
         os.environ.get("DIKARYA_RELEASE")
@@ -53,7 +75,13 @@ def _resolve_release(base_dir) -> str:
     try:
         head = _read_git_head(Path(base_dir) / ".git")
         if head:
-            return f"git:{head[:12]}"
+            try:
+                edited = _source_edited_since_commit(Path(base_dir))
+            except OSError:
+                edited = False
+            # "-dirty" as in `git describe --dirty`: this commit plus
+            # uncommitted edits to the code the process loaded.
+            return f"git:{head[:12]}" + ("-dirty" if edited else "")
     except OSError:
         pass
     return "unknown"
