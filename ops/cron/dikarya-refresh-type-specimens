@@ -15,16 +15,17 @@
 #              refuses a snapshot >10% smaller than the last one
 #   - genbank  asks NCBI about RefSeq NR_ and type-labelled accessions in jobs
 #              from the last 8 days that neither source knows yet
-#   - curation asks MycoMap.org's genbank-curation endpoint about every
-#              accession in jobs from the last 8 days (~14,000, ~140 requests)
-#              and records the types curators flagged there; paced 30 s apart
-#              because MycoMap.org rate-limits the endpoint (~75 minutes)
 # Exits 1 if a pass failed; the previous data stays in place.
 #
+# The script's third pass, curation (MycoMap.org's genbank-curation flag for
+# every accession in recent jobs), is not run here since 2026-11-18: it took
+# two hours of paced requests to newly mark 50 tips. Run it by hand with
+# `--passes curation --since-days 8` if it is ever wanted.
+#
 # DIKARYA_ENV_FILE points at ~/.dikarya/redis.env (REDIS_URL with the Redis
-# password, written by ops/deploy/2026-11-11-redis-auth-nginx-buffers.sh), so
-# the curation pass honours the MycoMap.org rate-limit pause the live site
-# records in Redis. A missing file is ignored and the pause check fails open.
+# password, written by ops/deploy/2026-11-11-redis-auth-nginx-buffers.sh). Only
+# the curation pass needs it, to honour the MycoMap.org rate-limit pause the
+# live site records in Redis. A missing file is ignored.
 
 SHELL=/bin/bash
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin

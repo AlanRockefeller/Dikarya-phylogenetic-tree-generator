@@ -754,8 +754,8 @@ When a new CLI version is published:
   minutes per key, one running at a time with up to 20 waiting (past that a
   429 with `Retry-After: 5`). `curated_genbank_rows()` sends
   `MYCOMAP_ORG_API_KEY` in `X-API-Key` whenever
-  the process has it (web and worker units do; the `tree` user's cron does
-  not, so the weekly pass stays anonymous and paced), and a marked answer
+  the process has it (web and worker units do; the refresh script run as
+  `tree` does not, so its `curation` pass stays anonymous and paced), and a marked answer
   carries `X-MycoMap-Rate-Limit: raised` (the PR text says `exempt`; that was
   changed before merge). `event=mycomap_org.genbank_curation_raised` /
   `_not_raised` log when that header appears or disappears. A 401 (invalid key) or 403
@@ -775,8 +775,12 @@ When a new CLI version is published:
   (`genbank_type_material.jsonl`, appended by `_parse_genbank_xml()` on every
   GenBank fetch and backfilled by the same script) and MycoMap.org's curation
   flag (`isType` from `genbank-curation`, `mycomap_curation_types.jsonl`,
-  appended by `curated_genbank_rows()` on every curation lookup and re-asked
-  for the last 8 days' jobs by the script's `curation` pass). The third source
+  appended by `curated_genbank_rows()` on every curation lookup). The script's
+  `curation` pass, which re-asks about every accession in recent jobs, has not
+  been part of the weekly run since 2026-11-18 (25,000 lookups over two hours
+  newly marked 50 tips); it runs only with `--passes curation`. So a job whose
+  sequences came through the MycoMap.com import, which makes no curation
+  lookup, gets its marks from the other two sources only. The third source
   exists because a type a curator designates on MycoMap.org (`typeBasis:
   "manual"`) never reaches the type list -- job cewq held seven of them, none
   marked. Only a positive flag with a basis in `TRUSTED_CURATION_BASES`
