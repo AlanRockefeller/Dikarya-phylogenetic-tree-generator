@@ -2749,11 +2749,27 @@ def run_phylo_job(job_params: dict) -> dict:
                             "Posted Phylogenetic Tree link to iNaturalist observation.",
                             icon=STATE_DONE,
                         )
-                    else:
+                    elif (inat_result.get("status") == "skipped"
+                          and inat_result.get("skipped_reason")):
+                        # A deliberate skip (the observation already has a tree
+                        # link, or the user asked to keep it) used to be
+                        # announced as a failed update.
                         publish_overview(
                             job_id,
-                            "Tree built; iNaturalist update did not succeed "
-                            "(tree is still available).",
+                            "Tree built. The observation's existing Phylogenetic "
+                            "Tree link on iNaturalist was left unchanged.",
+                            icon=STATE_DONE,
+                        )
+                    else:
+                        # Say why when iNaturalist gave a reason (an observer
+                        # who accepts no fields from others, a rate limit).
+                        inat_reason = str(inat_result.get("user_message") or "").strip()
+                        publish_overview(
+                            job_id,
+                            "Tree built, but its link could not be added to the "
+                            "iNaturalist observation. "
+                            + (f"{inat_reason} " if inat_reason else "")
+                            + "The tree is still available.",
                             icon=STATE_FAILED,
                         )
             except Exception as _inat_err:

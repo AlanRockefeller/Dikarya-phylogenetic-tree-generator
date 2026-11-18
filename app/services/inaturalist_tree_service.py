@@ -383,6 +383,52 @@ class InatDeadlineExceeded(InatTreeError):
         super().__init__(message, status=504, details=details)
 
 
+# iNaturalist's words when an observer's account settings keep everyone else
+# from adding observation fields to their observations.
+_INAT_FIELDS_REFUSED_TEXT = "does not accept fields from others"
+INAT_FIELDS_REFUSED_CODE = "inat_fields_refused"
+
+
+def _inat_fields_refused_error() -> InatTreeError:
+    return InatTreeError(
+        "This observation's owner does not accept observation fields from other "
+        "people (an iNaturalist account setting), so only they can add the link.",
+        status=400, failure_code=INAT_FIELDS_REFUSED_CODE,
+    )
+
+
+def _inat_error_text(http_error) -> str:
+    """iNaturalist's own explanation from an error response body, or "".
+
+    Its errors arrive as ``{"error": "..."}``, ``{"error": {"original":
+    {"error": "..."}}}`` or ``{"error": {"original": {"errors": ["..."]}}}``.
+    Bounded and reduced to one printable line: it is shown to users and logged.
+    """
+    try:
+        body = json.loads(http_error.read().decode("utf-8", "replace") or "{}")
+    except Exception:
+        return ""
+    found: List[str] = []
+
+    def collect(node, depth=0):
+        if depth > 5 or len(found) >= 3:
+            return
+        if isinstance(node, str):
+            if node.strip() and node.strip() not in found:
+                found.append(node.strip())
+        elif isinstance(node, list):
+            for item in node:
+                collect(item, depth + 1)
+        elif isinstance(node, dict):
+            for key in ("errors", "error", "original", "message"):
+                if key in node:
+                    collect(node[key], depth + 1)
+
+    collect(body)
+    text = " ".join("; ".join(found).split())
+    return "".join(ch for ch in text if ch.isprintable())[:200]
+
+
 def remaining_seconds(deadline: Optional[float]) -> Optional[float]:
     """Seconds left before a monotonic ``deadline``; ``None`` when unbounded.
 
@@ -703,7 +749,12 @@ def _http_request(url: str, *, method: str = "GET", body: Optional[Dict[str, Any
                     time.sleep(delay)
                     waited += delay
                     continue
-            logger.warning("iNat %s %s failed: HTTP %s", method, url, e.code)
+            # A 4xx carries iNaturalist's reason ("Observation user does not
+            # accept fields from others"); without it the user and the log only
+            # ever saw a bare status number.
+            detail = _inat_error_text(e) if 400 <= e.code < 500 and e.code != 429 else ""
+            logger.warning("iNat %s %s failed: HTTP %s%s", method, url, e.code,
+                           f" ({detail})" if detail else "")
             if e.code == 429:
                 _start_inat_cooldown()
                 raise InatTreeError(
@@ -721,8 +772,11 @@ def _http_request(url: str, *, method: str = "GET", body: Optional[Dict[str, Any
                     f"your data -- please try again shortly.",
                     status=502,
                 )
+            if _INAT_FIELDS_REFUSED_TEXT in detail.lower():
+                raise _inat_fields_refused_error()
             raise InatTreeError(
-                f"iNaturalist API returned HTTP {e.code}.",
+                f"iNaturalist API returned HTTP {e.code}"
+                + (f": {detail.rstrip('.')}." if detail else "."),
                 status=400,
             )
         except urllib.error.URLError as e:
@@ -1430,6 +1484,11 @@ def extract_observation_field_value(observation: Dict[str, Any], field_name: str
 _LOOKUP_CACHE_KEY = "dikarya:inat:lookup:{}"
 FIELD_ID_CACHE_SECONDS = 30 * 24 * 60 * 60
 TAXON_GENUS_CACHE_SECONDS = 24 * 60 * 60
+# An observation whose owner refused a field write, with the account setting
+# ("observer" or "curators") it was refused under. The setting is re-read from
+# iNaturalist before every write, so this only has to outlast one job.
+_FIELDS_REFUSED_KEY = "fields_refused:{}"
+FIELDS_REFUSED_CACHE_SECONDS = 7 * 24 * 60 * 60
 
 
 def _cached_lookup(name: str) -> Optional[str]:
@@ -1493,6 +1552,17 @@ def set_observation_field_value(observation_id: int, field_name: str, value: str
     from app.services.inaturalist_oauth_service import get_api_jwt
     jwt = get_api_jwt()
     obs = fetch_observation(observation_id)
+    # A job writes twice (the MycoMap URL, then the tree link). When the first
+    # was refused because of the observer's account setting, the second would
+    # be too; skip it for as long as the observation still reports the setting
+    # it was refused under.
+    fields_by = str(
+        ((obs.get("user") or {}).get("preferences") or {})
+        .get("prefers_observation_fields_by") or ""
+    )
+    refused_key = _FIELDS_REFUSED_KEY.format(int(observation_id))
+    if fields_by and _cached_lookup(refused_key) == fields_by:
+        raise _inat_fields_refused_error()
     existing = find_observation_field_value_record(obs, field_name)
     field_id = (
         int(existing.get('observation_field', {}).get('id'))
@@ -1511,13 +1581,21 @@ def set_observation_field_value(observation_id: int, field_name: str, value: str
     _forget_reused_observation(observation_id)
     if existing and existing.get('uuid'):
         url = f"{INAT_API_BASE}/observation_field_values/{existing['uuid']}"
-        return _http_request(url, method='PUT', body=body, bearer=jwt) or {}
+        method = 'PUT'
     elif existing and existing.get('id'):
         url = f"{INAT_API_BASE}/observation_field_values/{existing['id']}"
-        return _http_request(url, method='PUT', body=body, bearer=jwt) or {}
+        method = 'PUT'
     else:
         url = f"{INAT_API_BASE}/observation_field_values"
-        return _http_request(url, method='POST', body=body, bearer=jwt) or {}
+        method = 'POST'
+    try:
+        return _http_request(url, method=method, body=body, bearer=jwt) or {}
+    except InatTreeError as exc:
+        # Remembered only under a setting other than "anyone", so a refusal
+        # iNaturalist's own data does not explain is always tried again.
+        if exc.failure_code == INAT_FIELDS_REFUSED_CODE and fields_by not in ("", "anyone"):
+            _store_lookup(refused_key, fields_by, FIELDS_REFUSED_CACHE_SECONDS)
+        raise
 
 
 # ---------------------------------------------------------------------------
@@ -4184,6 +4262,9 @@ def post_completed_tree_to_inaturalist(job_id: str, metrics: Dict[str, Any]) -> 
     except InatTreeError as e:
         out["status"] = "failed"
         out["error"] = str(e)[:300]
+        # An InatTreeError's text is written for the user; the other errors
+        # above and below are internal and stay out of the activity feed.
+        out["user_message"] = out["error"]
         logger.warning("iNat write failed for job %s: %s", job_id, out["error"])
         return out
     except Exception as e:  # pragma: no cover - defensive
