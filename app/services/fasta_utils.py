@@ -483,6 +483,28 @@ def _dna_length_at_end_of_header(header: str) -> int:
     return length
 
 
+# Quotation marks a spreadsheet (or a word processor's "smart quotes") leaves
+# around a pasted cell. A cell that holds several lines is copied as
+# "line 1<newline>line 2", so the first line gains a mark before its '>' and
+# the last one a mark after its final base.
+QUOTE_CHARACTERS = frozenset("\"'\u201c\u201d\u2018\u2019")
+_QUOTE_STRIP = "".join(sorted(QUOTE_CHARACTERS))
+
+
+def quoted_header_text(line: str) -> str:
+    """The header behind quotation marks ('">name' -> 'name'), or None.
+
+    ``line`` is one stripped input line. Only a line that starts with a
+    quotation mark and then '>' qualifies; a quoted DNA row is not a header.
+    """
+    if not line or line[0] not in QUOTE_CHARACTERS:
+        return None
+    rest = line.lstrip(_QUOTE_STRIP).lstrip()
+    if not rest.startswith(">"):
+        return None
+    return rest[1:].strip()
+
+
 def analyze_dna_fasta(fasta_text: str) -> dict:
     """Inspect original text without dropping records, preambles or symbols.
 
@@ -506,8 +528,24 @@ def analyze_dna_fasta(fasta_text: str) -> dict:
         line = raw_line.strip()
         if not line:
             continue
+        quoted_header = quoted_header_text(line)
         if line.startswith(">"):
             current = {"header": line[1:].strip(), "line": line_number, "rows": []}
+            records.append(current)
+        elif quoted_header is not None:
+            # Read as the header it plainly is, so its text is not scanned as
+            # DNA of the record above (which reported twenty "invalid symbols"
+            # against the wrong record and sent the user off to edit names).
+            shown = line if len(line) <= 40 else line[:39] + "\u2026"
+            issue("quoted_header",
+                  f"Line {line_number} has a quotation mark before its '>' "
+                  f"({shown}), so it is not a valid FASTA header. Spreadsheets add "
+                  "quotation marks around a copied cell that holds more than one "
+                  "line. Remove the quotation mark at the start of this line, and "
+                  "any at the end of the sequence lines.",
+                  line=line_number, column=len(raw_line) - len(raw_line.lstrip()) + 1,
+                  record_name=quoted_header)
+            current = {"header": quoted_header, "line": line_number, "rows": []}
             records.append(current)
         elif current is not None:
             current["rows"].append((line_number, raw_line))
@@ -595,6 +633,10 @@ def analyze_dna_fasta(fasta_text: str) -> dict:
                 hint = (f"Line {first['line']} looks like part of a FASTA header, not "
                         f"DNA: '{header_text}'. A header must start with '>' on its own "
                         "line; if this text was pasted by accident, delete it.")
+            elif invalid <= QUOTE_CHARACTERS:
+                hint = ("A quotation mark is not part of a sequence; spreadsheets add "
+                        "them around a copied cell that holds more than one line. "
+                        "Remove it.")
             else:
                 hint = "Check for copied labels, line numbers or punctuation."
             issue("invalid_symbols", f"FASTA record '{header[:100] or index}' contains "

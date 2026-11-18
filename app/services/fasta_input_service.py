@@ -10,7 +10,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from app.services.fasta_utils import (
-    FastaValidationError, VALID_DNA_SYMBOLS, analyze_dna_fasta, validate_dna_fasta,
+    FastaValidationError, QUOTE_CHARACTERS, VALID_DNA_SYMBOLS, analyze_dna_fasta,
+    quoted_header_text, validate_dna_fasta,
 )
 from app.services.log_context import _current_context
 
@@ -117,6 +118,48 @@ def _header_containing(headers, text):
     return None
 
 
+def _repair_spreadsheet_quotes(text):
+    """Propose removing the quotation marks a spreadsheet puts around a cell.
+
+    A cell that holds several lines is copied as ``"line 1<newline>line 2"``,
+    so a pasted FASTA gains a mark before a '>' and another after the last base
+    (2026-11-17: ``...AACTTAA"`` followed by ``">A_9_4_3|...``, rejected twice
+    while the user shortened his record names instead). Only marks at the ends
+    of a line go, and only where what is left is a header or pure DNA; a mark
+    inside a name or a sequence stays for the user to judge.
+    """
+    quotes = "".join(QUOTE_CHARACTERS)
+    out = []
+    fixed_lines = []
+    for number, raw in enumerate(text.split("\n"), 1):
+        line = raw.strip()
+        if not line or line.strip(quotes) == line:
+            out.append(raw)
+            continue
+        header = quoted_header_text(line)
+        if header is not None:
+            # '">name"' is a one-line cell: its closing mark goes too, unless
+            # the name holds marks of its own.
+            if header[-1:] in QUOTE_CHARACTERS and not QUOTE_CHARACTERS.intersection(header[:-1]):
+                header = header[:-1].rstrip()
+            out.append(">" + header)
+        elif not line.strip(quotes).strip():
+            # A mark alone on its line: the cell ended with a line break.
+            out.append("")
+        elif not line.startswith(">") and _is_dna(line.strip(quotes)):
+            out.append(line.strip(quotes).strip())
+        else:
+            out.append(raw)
+            continue
+        fixed_lines.append(number)
+    if not fixed_lines:
+        return text, []
+    return "\n".join(out), [
+        "Remove the quotation marks a spreadsheet added around copied cells, on line(s): "
+        + ", ".join(map(str, fixed_lines)) + "."
+    ]
+
+
 def _repair_header_text_on_sequence_lines(text):
     """Propose fixes for header text that lost its '>' or its line break.
 
@@ -220,6 +263,12 @@ def propose_fasta_repair(text):
     if "\r" in candidate:
         candidate = candidate.replace("\r\n", "\n").replace("\r", "\n")
         changes.append("Normalize line endings.")
+    # Before the header repairs below: they read '">name' as a first header
+    # missing its '>' or as stray text before one, and fixed that line alone.
+    # The mark at the end of the sequence above stayed, so the proposal was
+    # still invalid and could not be applied.
+    candidate, quote_changes = _repair_spreadsheet_quotes(candidate)
+    changes.extend(quote_changes)
 
     lines = []
     numbered_lines = []
