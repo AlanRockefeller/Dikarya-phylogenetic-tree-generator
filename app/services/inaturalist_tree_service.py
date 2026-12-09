@@ -1495,7 +1495,8 @@ def preview_inaturalist_tree_input(raw_input: str,
                 org_choices = _mycomap_org_choice_payload(org_sequences)
         has_org = bool(org_url)
         needs_org_choice = bool(org_choices)
-        can_recreate_tree = bool(has_tree and (has_mycomap or has_its or has_org))
+        can_recreate_tree = bool(has_tree and (has_mycomap or has_its or has_org
+                                               or needs_org_choice))
         if can_recreate_tree:
             message = (
                 f"Found observation {observation_id}. It already has a "
@@ -1503,6 +1504,11 @@ def preview_inaturalist_tree_input(raw_input: str,
                 "to build a new tree and replace the field's current URL, or "
                 "Keep existing URL to leave the field alone."
             )
+            if needs_org_choice:
+                message += (
+                    f" MycoMap.org has {len(org_sequences)} sequences for it; "
+                    "choose the one to build the tree from."
+                )
         elif has_tree:
             message = (
                 f"Found observation {observation_id}. It already has a "

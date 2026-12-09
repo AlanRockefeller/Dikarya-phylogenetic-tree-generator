@@ -21,7 +21,7 @@ path, so a honeytoken still answers "an ordinary 404".
 import logging
 import random
 
-from flask import g, jsonify, render_template, request
+from flask import current_app, g, jsonify, request
 from werkzeug.exceptions import InternalServerError, NotFound, ServiceUnavailable
 
 from app.services.error_responses import (
@@ -132,8 +132,11 @@ def _respond(kind, *, api_message, api_code, headers=None):
         return f"{status} {page['code_label']}\n", status, {
             **headers, "Content-Type": "text/plain; charset=utf-8"}
     try:
-        html = render_template(
-            "errors/error.html", kind=kind, request_id=request_id,
+        # Rendered straight from the Jinja environment, not render_template():
+        # that runs the app's context processors, and the What's New badge
+        # processor queries PostgreSQL -- on every 404, and while it is down.
+        html = current_app.jinja_env.get_template("errors/error.html").render(
+            kind=kind, request_id=request_id,
             retry_after=DATABASE_RETRY_AFTER_SECONDS, **page,
         )
     except Exception:

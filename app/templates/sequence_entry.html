@@ -5351,10 +5351,18 @@
             const keepChosen = Boolean(
                 canRecreateTree && inaturalistKeepTreeUrlRadio?.checked
             );
-            inaturalistTreeBtn.disabled = !(replaceChosen || keepChosen);
+            // Several MycoMap.org sequences: a rebuild also needs one chosen.
+            const orgChoiceMissing = Boolean(
+                currentInaturalistTreePreview.needs_mycomap_org_choice &&
+                !selectedInaturalistMycomapOrgSequenceId
+            );
+            inaturalistTreeBtn.disabled = !(replaceChosen || keepChosen) || orgChoiceMissing;
             if (!canRecreateTree) {
                 inaturalistTreeBtn.innerHTML =
                     '<i class="fas fa-tree mr-2"></i> Tree Cannot Be Re-created';
+            } else if (orgChoiceMissing) {
+                inaturalistTreeBtn.innerHTML =
+                    '<i class="fas fa-tree mr-2"></i> Choose a MycoMap.org Sequence';
             } else if (keepChosen) {
                 inaturalistTreeBtn.innerHTML =
                     '<i class="fas fa-tree mr-2"></i> Build New Tree (Keep Existing URL)';
