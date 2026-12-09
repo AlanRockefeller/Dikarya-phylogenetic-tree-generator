@@ -1722,3 +1722,10 @@ def test_sanitizers_stay_linear_on_scheme_like_runs():
         sanitize_log_text(text)
         sanitize_telemetry_text(text)
         assert time.monotonic() - started < 1.5
+
+
+def test_telemetry_redacts_quoted_credential_longer_than_the_limit():
+    from app.services.log_context import sanitize_telemetry_text
+
+    out = sanitize_telemetry_text('{"password": "' + "leakme" * 100 + '"}', 500)
+    assert "leakme" not in out

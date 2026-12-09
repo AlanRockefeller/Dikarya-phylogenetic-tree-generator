@@ -575,6 +575,41 @@ _UUID_LIKE_RE = re.compile(r"(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4
 # Anything after ? or # in a URL or absolute path is caller-supplied and may hold
 # OAuth codes, session state, or search text.
 _URL_QUERY_RE = re.compile(r"(?P<base>(?:[A-Za-z][\w+.-]*://|/)[^\s?#]*)[?#]\S*")
+_SCHEME_CHAR_RE = re.compile(r"[\w+.-]")
+_TOKEN_RE = re.compile(r"\S+")
+
+
+def _redact_token_query(match) -> str:
+    r"""One token's worth of _URL_QUERY_RE.sub(r"\g<base>?<redacted>"), in linear time.
+
+    The regex retried from every "/" and every letter of a scheme-like run, so
+    a token with no "?" or "#" ("a://a://...", "a/a/a/...") cost quadratic
+    time. Within one whitespace-free token its leftmost match starts at the
+    first "/" -- or, when that "/" ends a "scheme://", at the first letter of
+    the scheme -- and redacts from the first "?" or "#" after that start to
+    the end of the token, which is what this does directly.
+    """
+    token = match.group(0)
+    if "?" not in token and "#" not in token:
+        return token
+    slash = token.find("/")
+    if slash < 0:
+        return token
+    start = slash
+    if token.startswith("://", slash - 1):
+        run = slash - 1
+        while run > 0 and _SCHEME_CHAR_RE.match(token[run - 1]):
+            run -= 1
+        letter = next(
+            (i for i in range(run, slash - 1) if token[i].isascii() and token[i].isalpha()),
+            None,
+        )
+        if letter is not None:
+            start = letter
+    marks = [i for i in (token.find("?", start), token.find("#", start)) if i >= 0]
+    if not marks:
+        return token
+    return token[:min(marks)] + "?<redacted>"
 _JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}(?:\.[A-Za-z0-9_-]*)?")
 _OPAQUE_TOKEN_RE = re.compile(r"(?<![\w./-])[A-Za-z0-9_-]{32,}(?![\w./-])")
 _CREDENTIAL_KEYS = (
@@ -674,14 +709,9 @@ def sanitize_telemetry_text(value, max_length: int = TELEMETRY_MAX_LENGTH) -> st
     bug. What does not: query strings, credentials, and nucleotide runs.
     """
     text = "" if value is None else str(value)
-    # Only max_length characters survive, so cut the rest before the regexes:
-    # _URL_QUERY_RE rescans from every "/" in a run with no "?", and a 16 KiB
-    # body of "a://a://..." held a request thread for seconds. The margin keeps
-    # text that redaction shortens from pulling unredacted text into view.
-    text = text[:max(0, max_length) * 2]
     text = _CONTROL_RE.sub("", text)
     text = _WHITESPACE_RE.sub(" ", text)
-    text = _URL_QUERY_RE.sub(r"\g<base>?<redacted>", text)
+    text = _TOKEN_RE.sub(_redact_token_query, text)
     text = _JWT_RE.sub("<redacted-jwt>", text)
     text = _decode_safe_percent_escapes(text)
     for pattern, replacement in _CREDENTIAL_RES:
