@@ -1397,8 +1397,15 @@ def build_spec():
                         "available then and proceeds without waiting for the "
                         "refreshed NCBI results. For a MycoMap.org result it "
                         "checks at a fixed interval (15 seconds by default) for "
-                        "up to two hours, and the job fails if the rerun has not "
-                        "finished by then."
+                        "a configured number of checks (nominally two hours of "
+                        "polling; queue delays can stretch it), and the job "
+                        "fails if the rerun has not finished by then. An "
+                        "observation with only a DNA barcode and no reusable "
+                        "MycoMap.com search gets a newly created search "
+                        "instead of a rerun, which does not use that 15-minute "
+                        "budget: it falls back to local (MycoBLAST) results "
+                        "after 10 minutes by default, or sooner when "
+                        "MycoMap's NCBI queue is deeply backed up."
                     ),
                     "security": [{"bearerAuth": ["jobs:write"]}],
                     "requestBody": {
@@ -1427,8 +1434,9 @@ def build_spec():
                                         "background MycoMap NCBI BLAST rerun. For "
                                         "MycoMap.com the task first checks it after "
                                         "15 seconds and then backs off; for MycoMap.org "
-                                        "it checks at a fixed interval for up to two "
-                                        "hours, then fails the job. Username and "
+                                        "it checks at a fixed interval for a configured "
+                                        "number of checks (nominally two hours), then "
+                                        "fails the job. Username and "
                                         "project batch jobs reject this."
                                     ),
                                 },

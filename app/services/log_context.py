@@ -614,7 +614,11 @@ _CREDENTIAL_RES = (
     ), r"\1=<redacted>"),
     # URL userinfo ("postgresql://user:secret@host/db"). The userinfo cannot
     # contain "/", "?" or "#", so an "@" later in a path or query never matches.
-    (re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^\s/?#@\"<>]+@"), r"\1<redacted>@"),
+    # The lookbehind lets a scheme start only at the beginning of a run of
+    # scheme characters: with "\b" it restarted after every "-", and 32 KiB
+    # of "a-a-a-..." took seconds to scan.
+    (re.compile(r"(?i)(?<![a-z0-9+.-])([a-z][a-z0-9+.-]*://)[^\s/?#@\"<>]+@"),
+     r"\1<redacted>@"),
 )
 TELEMETRY_MAX_LENGTH = 2000
 

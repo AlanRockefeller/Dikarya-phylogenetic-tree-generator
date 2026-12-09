@@ -3062,7 +3062,8 @@ def root_on_labeled_outgroup(job_dir: Path, tree_json: Dict) -> Optional[Dict]:
         "rejected_count": 0,
         "root_clade": {"rooted_on": "labeled_outgroup", "tip_count": len(tips)},
     }
-    logger.info("Rooted on the labelled outgroup: %s", ", ".join(tips))
+    from app.services.log_context import sanitize_log_text
+    logger.info("Rooted on the labelled outgroup: %s", sanitize_log_text(", ".join(tips)))
     return trial
 
 
