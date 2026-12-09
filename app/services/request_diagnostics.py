@@ -131,6 +131,22 @@ def _quoted(value, max_length):
     return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
+def _redacted_query(query_string):
+    """The query string with every credential-named parameter's value
+    redacted. Names are percent-decoded first, so ``pass%77ord=`` is caught."""
+    from urllib.parse import parse_qsl
+
+    from app.services.log_context import is_credential_name
+
+    if not query_string:
+        return ""
+    pairs = parse_qsl(query_string, keep_blank_values=True)
+    return "&".join(
+        f"{name}=<redacted>" if is_credential_name(name) else f"{name}={value}"
+        for name, value in pairs
+    )
+
+
 def _response_error_message(response):
     """The ``error``/``message`` a JSON error response carries, or None.
 
@@ -615,7 +631,7 @@ def install_request_diagnostics(app):
             request.url_rule.rule if request.url_rule is not None else "<unmatched>",
             status, code, duration_ms, request.content_length,
             _quoted(request.path, 300),
-            _quoted(request.query_string.decode("utf-8", "replace"), 500),
+            _quoted(_redacted_query(request.query_string.decode("utf-8", "replace")), 500),
             _quoted(_response_error_message(response), 1000),
         )
         return response

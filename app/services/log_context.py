@@ -577,19 +577,39 @@ _UUID_LIKE_RE = re.compile(r"(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4
 _URL_QUERY_RE = re.compile(r"(?P<base>(?:[A-Za-z][\w+.-]*://|/)[^\s?#]*)[?#]\S*")
 _JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}(?:\.[A-Za-z0-9_-]*)?")
 _OPAQUE_TOKEN_RE = re.compile(r"(?<![\w./-])[A-Za-z0-9_-]{32,}(?![\w./-])")
+_CREDENTIAL_KEYS = (
+    r"code|state|token|access[_-]?token|refresh[_-]?token|id[_-]?token|"
+    r"auth|authorization|api[_-]?key|apikey|client[_-]?secret|secret|"
+    r"password|passwd|pwd|session|sessionid|sid|signature|sig"
+)
+_CREDENTIAL_KEY_RE = re.compile(rf"(?i)(?:{_CREDENTIAL_KEYS})")
+
+
+def is_credential_name(name) -> bool:
+    """True when a parameter/field name is one whose value is a secret."""
+    return bool(_CREDENTIAL_KEY_RE.fullmatch(str(name or "").strip()))
+
+
 _CREDENTIAL_RES = (
+    # JSON/repr style: '"password": "hunter 2"' or "'api_key': 'x'". The key may
+    # be quoted, and a quoted value is consumed whole, spaces included.
+    (re.compile(
+        rf"""(?i)(["']?)\b({_CREDENTIAL_KEYS}|cookies?)\1\s*[=:]\s*"""
+        r"""(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')"""
+    ), r"\2=<redacted>"),
+    (re.compile(
+        rf"""(?i)(["'])\b({_CREDENTIAL_KEYS})\1\s*[=:]\s*[^\s&;,'"<>]+"""
+    ), r"\2=<redacted>"),
     # "Authorization: Bearer <token>" -- the optional scheme word has to be
     # consumed too, or only the word "Bearer" is redacted and the token stays.
     (re.compile(r"(?i)\bauthorization\s*[:=]\s*(?:[A-Za-z][\w-]*\s+)?[^\s,;'\"]+"),
      "authorization=<redacted>"),
     # "Cookie: a=1; b=2". Bounded to the cookie pairs: an unbounded ".*" here
     # swallowed the whole rest of the stack trace and destroyed the diagnostics.
-    (re.compile(r"(?i)\bcookies?\s*[:=]\s*[^\s,'\"]+(?:;\s*[^\s,'\"]+)*"), "cookie=<redacted>"),
+    (re.compile(r"(?i)\bcookies?\s*[:=]\s*[^\s,;'\"]+(?:;\s*[^\s,;'\"]+)*"), "cookie=<redacted>"),
     (re.compile(r"(?i)\b(bearer|basic|token)\s+[A-Za-z0-9._~+/=-]{4,}"), r"\1 <redacted>"),
     (re.compile(
-        r"(?i)\b(code|state|token|access[_-]?token|refresh[_-]?token|id[_-]?token|"
-        r"auth|authorization|api[_-]?key|apikey|client[_-]?secret|secret|"
-        r"password|passwd|pwd|session|sessionid|sid|signature|sig)"
+        rf"(?i)\b({_CREDENTIAL_KEYS})"
         r"\s*[=:]\s*[^\s&;,'\"<>]+"
     ), r"\1=<redacted>"),
 )

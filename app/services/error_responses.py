@@ -64,7 +64,11 @@ def is_database_unavailable(exc):
         module = type(item).__module__ or ""
         if not module.startswith(("psycopg2", "psycopg", "sqlalchemy")):
             continue
-        if _UNAVAILABLE_RE.search(str(item)):
+        # A SQLAlchemy wrapper's str() appends the SQL and its parameters,
+        # which can hold submitted text; match only the driver's own message.
+        orig = getattr(item, "orig", None)
+        message = str(orig) if orig is not None else str(item)
+        if _UNAVAILABLE_RE.search(message):
             return True
     return False
 

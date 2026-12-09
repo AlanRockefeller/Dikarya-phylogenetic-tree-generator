@@ -189,7 +189,9 @@ def _submit_or_resume(submit):
     state = context[1] if context else {}
     if state.get("rid"):
         age = time.time() - float(state.get("created_at") or 0)
-        if age > STALE_BLAST_RID_SECONDS:
+        # A RID NCBI already called READY stays resumable until its results
+        # are fetched and cached; only a search still WAITING goes stale.
+        if age > STALE_BLAST_RID_SECONDS and not state.get("ready"):
             logger.info("event=blast.rid_abandoned rid=%s age_s=%d", state["rid"], age)
             state.clear()
     if state.get("rid"):
@@ -758,6 +760,9 @@ def _poll_blast(rid: str, rtoe: int, config: Config, logger,
                 raise BlastSearchUnavailable("The saved NCBI search has expired. Try again to start a new search.")
                 
             if "Status=READY" in content:
+                if context and not context[1].get("ready"):
+                    context[1]["ready"] = True
+                    _write_pending(context)
                 if "ThereAreHits=yes" in content:
                     logger.info("BLAST Status: READY with hits.")
                 else:

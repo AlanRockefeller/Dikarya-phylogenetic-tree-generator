@@ -40,7 +40,8 @@ scripts/dikarya_log_digest.py turns those into its "Type specimens" section.
     .venv/bin/python scripts/dikarya_refresh_type_specimens.py --dry-run
     .venv/bin/python scripts/dikarya_refresh_type_specimens.py
     .venv/bin/python scripts/dikarya_refresh_type_specimens.py --passes genbank --since-days 8
-    .venv/bin/python scripts/dikarya_refresh_type_specimens.py --passes curation --since-days 8
+    # curation checks MycoMap.org's Redis pause key, which needs the password:
+    DIKARYA_ENV_FILE=$HOME/.dikarya/redis.env .venv/bin/python scripts/dikarya_refresh_type_specimens.py --passes curation --since-days 8
 
 API notes, including why the paging sorts by accession and sends a User-Agent,
 are in mycomap.org.type.specimen.api.txt at the repository root.

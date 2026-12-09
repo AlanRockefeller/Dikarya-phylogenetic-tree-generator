@@ -1476,7 +1476,10 @@ def preview_inaturalist_tree_input(raw_input: str,
         observation_id = int(parsed["observation_id"])
         observation = fetch_observation(observation_id)
         has_mycomap = _has_nonempty_field(observation, MYCOMAP_BLAST_FIELD_NAME)
-        has_its = bool((observation_barcode_value(observation) or "").strip())
+        from app.services.fasta_utils import clean_dna_sequence
+        # The same test submission applies: an ITS field holding no usable
+        # DNA must not hide the MycoMap.org sequence choice.
+        has_its = bool(clean_dna_sequence(observation_barcode_value(observation) or ""))
         tree_url = (
             extract_observation_field_value(
                 observation, PHYLOGENETIC_TREE_FIELD_NAME
@@ -3607,8 +3610,9 @@ def prepare_inat_tree_job(observation_id: int, *, include_ncbi: bool = True,
         # An earlier pass switched to MycoMap.org while mycomap.com was down;
         # finish against the search that pass actually started.
         mycomap_url = org_fallback["org_url"]
+    from app.services.fasta_utils import clean_dna_sequence as _clean_dna
     if (not mycomap_url
-            and not (observation_barcode_value(observation) or "").strip()):
+            and not _clean_dna(observation_barcode_value(observation) or "")):
         # No DNA field on iNaturalist: use MycoMap.org's sequence -- the one
         # the user chose in the preview, or the only one it holds.
         org_sequences = _mycomap_org_sequences_for_observation(observation_id)

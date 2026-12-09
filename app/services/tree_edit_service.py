@@ -3020,9 +3020,26 @@ def root_on_labeled_outgroup(job_dir: Path, tree_json: Dict) -> Optional[Dict]:
                 tips = [tips[0]]
         _group_outgroup_at_root(tree, set(tips))
         _split_root_branch(tree)
+    except Exception as exc:
+        logger.warning("Rooting on the labelled outgroup failed for %s: %s", job_dir, exc)
+        return None
+    # A failed write must not leave a rerooted Newick beside the old NEXUS and
+    # an unchanged tree state: put back whatever was there before.
+    written = [job_dir / "tree" / name for name in ("tree_pruned.newick", "tree_pruned.nexus")]
+    before = {path: (path.read_bytes() if path.is_file() else None) for path in written}
+    try:
         trial = _write_rerooted_tree(job_dir, trial, tree, tips[0])
     except Exception as exc:
         logger.warning("Rooting on the labelled outgroup failed for %s: %s", job_dir, exc)
+        for path, content in before.items():
+            try:
+                if content is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    path.write_bytes(content)
+            except OSError as restore_exc:
+                logger.warning("Could not restore %s after a failed reroot: %s",
+                               path, restore_exc)
         return None
 
     trial["root_mode"] = "auto"

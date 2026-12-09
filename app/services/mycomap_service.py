@@ -565,9 +565,17 @@ def validate_mycomap_rerun_limit(value, result_type: str = "local") -> Tuple[int
 
 
 def get_mycomap_ncbi_rerun_max_wait_seconds() -> int:
-    """Return how long to keep checking an NCBI rebuild before importing anyway."""
+    """Return how long to keep checking an NCBI rebuild before importing anyway.
+
+    MYCOMAP_NCBI_RERUN_WAIT_SECONDS (the old fixed wait) is honoured only
+    when the new variable is unset.
+    """
+    name = "MYCOMAP_NCBI_RERUN_MAX_WAIT_SECONDS"
+    if os.environ.get(name) in (None, "") and os.environ.get(
+            "MYCOMAP_NCBI_RERUN_WAIT_SECONDS") not in (None, ""):
+        name = "MYCOMAP_NCBI_RERUN_WAIT_SECONDS"
     return _env_int(
-        "MYCOMAP_NCBI_RERUN_MAX_WAIT_SECONDS",
+        name,
         MYCOMAP_NCBI_RERUN_MAX_WAIT_SECONDS,
         min_value=60,
         max_value=3600,
@@ -645,6 +653,11 @@ def mycomap_ncbi_rerun_still_pending(details: Optional[dict],
         # MycoMap did not answer at all. Waiting another step is cheap and
         # bounded by the budget; importing now could take stale NCBI hits.
         pending = True
+    if pending and (mycomap_ncbi_rerun_elapsed_seconds(details)
+                    >= get_mycomap_ncbi_rerun_max_wait_seconds()):
+        # The status read itself can outlast the budget; the queue position
+        # above is kept so the caller still sees the last observed place.
+        pending = False
     logger.info(
         "event=mycomap.ncbi_rerun_check blast_id=%s pending=%s status=%s "
         "queue_position=%s elapsed_seconds=%.0f check=%s",
@@ -2486,11 +2499,16 @@ def normalize_mycomap_url(url: str) -> Tuple[str, List[str]]:
     if not isinstance(url, str):
         return "", []
     fixes: List[str] = []
-    cleaned = url.strip()
-    while cleaned and (cleaned[0] in _MYCOMAP_URL_LEADING_JUNK
-                       or cleaned[-1] in _MYCOMAP_URL_TRAILING_JUNK):
-        cleaned = cleaned.lstrip(_MYCOMAP_URL_LEADING_JUNK).rstrip(_MYCOMAP_URL_TRAILING_JUNK).strip()
-    if cleaned != url.strip():
+    text = url.strip()
+    # One scan from each end (wrappers and whitespace interleave, e.g. '" <x> "'),
+    # then a single slice: stripping in a loop copied the string per layer.
+    start, end = 0, len(text)
+    while start < end and (text[start] in _MYCOMAP_URL_LEADING_JUNK or text[start].isspace()):
+        start += 1
+    while end > start and (text[end - 1] in _MYCOMAP_URL_TRAILING_JUNK or text[end - 1].isspace()):
+        end -= 1
+    cleaned = text[start:end]
+    if cleaned != text:
         fixes.append("wrapping")
     if _MYCOMAP_BARE_HOST_RE.match(cleaned):
         cleaned = "https://" + cleaned
@@ -2531,6 +2549,12 @@ def describe_mycomap_url_problem(url: str) -> Tuple[str, str]:
         host = (parsed.hostname or '').lower()
     except (ValueError, TypeError):
         parsed, host = None, ""
+    has_extras = False
+    if parsed is not None:
+        try:
+            has_extras = bool(parsed.username or parsed.password or parsed.port)
+        except ValueError:  # a port that is not a number in range
+            has_extras = True
     if not url:
         return "empty", "Paste a MycoMap BLAST result link."
     if not host:
@@ -2538,7 +2562,7 @@ def describe_mycomap_url_problem(url: str) -> Tuple[str, str]:
     if host not in MYCOMAP_ORG_HOSTNAMES and host not in ('mycomap.com', 'www.mycomap.com'):
         return "wrong_host", (f"That link is not on MycoMap ({host}). Paste a MycoMap BLAST "
                               f"result link, such as {examples}.")
-    if parsed.username or parsed.password or parsed.port:
+    if has_extras:
         return "credentials_or_port", f"That MycoMap link has extra parts Dikarya cannot use. Use a link such as {examples}."
     if host in MYCOMAP_ORG_HOSTNAMES:
         path = re.sub(r'\d+', '<n>', parsed.path or '/')[:80]
@@ -2592,13 +2616,14 @@ def parse_mycomap_result_reference(url: str) -> Optional[dict]:
                     "result_id": direct.group(1), "url": url}
         if linked:
             return {"provider": "org", "kind": "sequence",
-                    "observation_id": linked.group(1),
-                    "sequence_id": linked.group(2), "url": url}
+                    "observation_id": str(int(linked.group(1))),
+                    "sequence_id": str(int(linked.group(2))), "url": url}
         # "0" stands for "no observation" in these paths, so it names nothing
         # to look up without a sequence number.
         if observation and observation.group(1).lstrip("0"):
+            # Canonical number: /blast-results/00042 is observation 42.
             return {"provider": "org", "kind": "observation",
-                    "observation_id": observation.group(1), "url": url}
+                    "observation_id": str(int(observation.group(1))), "url": url}
         return None
     if host in ('mycomap.com', 'www.mycomap.com'):
         blast_id = validate_mycomap_url(url, quiet=True)

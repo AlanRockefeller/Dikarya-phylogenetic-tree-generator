@@ -413,6 +413,17 @@ def test_release_is_resolved_once_per_process(clean_logging):
 # Telemetry privacy
 # ---------------------------------------------------------------------------
 
+def test_log_sanitizer_redacts_quoted_credentials():
+    from app.services.log_context import sanitize_log_text
+
+    for raw in ('{"password": "hunter 2"}', "{'api_key': 'abc def'}",
+                '"token": hunter2', 'password="hunter 2"', "Cookie: a=hunter2; b=hunter2"):
+        cleaned = sanitize_log_text(raw)
+        assert "hunter" not in cleaned and "abc def" not in cleaned, cleaned
+        assert "<redacted>" in cleaned
+    assert sanitize_log_text('{"q": "Amanita"}') == '{"q": "Amanita"}'
+
+
 def test_telemetry_sanitizer_removes_credentials_queries_and_sequences():
     from app.services.log_context import sanitize_telemetry_text
 
@@ -609,8 +620,9 @@ def test_failed_requests_log_message_and_query_but_not_credentials(tmp_path, cle
     app = _make_app(tmp_path)
     capture = _Capture()
     logging.getLogger().addHandler(capture)
-    message = 'Tip "Amanita sp. 1"\nis not in the tree'
     secret = "private-token-value"
+    message = ('Tip "Amanita sp. 1"\nis not in the tree '
+               f'{{"password": "{secret} two"}}')
     body_text = "request-body-text"
 
     @app.route("/diagnostic/<job_id>", methods=["POST"])
@@ -618,7 +630,8 @@ def test_failed_requests_log_message_and_query_but_not_credentials(tmp_path, cle
         return jsonify(error=message), status
 
     response = app.test_client().post(
-        f"/diagnostic/{JOB_A}?q=Amanita&token={secret}", json={"sequence": body_text},
+        f"/diagnostic/{JOB_A}?q=Amanita&token={secret}&pass%77ord={secret}",
+        json={"sequence": body_text},
         headers={"Authorization": f"Bearer {secret}"},
     )
     assert response.status_code == status
@@ -631,7 +644,7 @@ def test_failed_requests_log_message_and_query_but_not_credentials(tmp_path, cle
     assert f"route=/diagnostic/<job_id> status={status}" in line
     assert "duration_ms=" in line
     # One line: the newline is folded, the quote escaped.
-    assert 'error="Tip \\"Amanita sp. 1\\" is not in the tree"' in line
+    assert 'error="Tip \\"Amanita sp. 1\\" is not in the tree {password=<redacted>}"' in line
     assert "q=Amanita" in line
     assert "token=<redacted>" in line
     assert secret not in capture.text

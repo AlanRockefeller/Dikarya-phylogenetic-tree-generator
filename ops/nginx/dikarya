@@ -19,8 +19,11 @@
 # "502 Bad Gateway" while Gunicorn is restarting or too slow. The files are
 # app/static/errors/unavailable.{html,json}; the page polls /health and reloads
 # itself. Only `location /` uses it: the SSE stream and /labels (a separate app)
-# keep nginx's defaults. The status stays 502/504.
+# keep nginx's defaults. The status stays 502/504. /api/v1/ gets its documented
+# {"error": {...}} envelope (unavailable_v1.json); the rest of /api/ the flat one
+# the Tree Builder reads. Regexes are tried in order, so v1 must come first.
 map $uri $dikarya_unavailable_page {
+    ~^/api/v1/  /__dikarya_unavailable_v1.json;
     ~^/api/  /__dikarya_unavailable.json;
     default  /__dikarya_unavailable.html;
 }
@@ -202,6 +205,12 @@ server {
     location = /__dikarya_unavailable.json {
         internal;
         alias /var/www/dikarya/app/static/errors/unavailable.json;
+        default_type application/json;
+    }
+
+    location = /__dikarya_unavailable_v1.json {
+        internal;
+        alias /var/www/dikarya/app/static/errors/unavailable_v1.json;
         default_type application/json;
     }
 

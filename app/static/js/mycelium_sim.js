@@ -229,12 +229,13 @@
     function addSpore(x, y, mt) {
         if (S.spores.length >= 24) {
             note('This slide has enough spores. Start a new slide to inoculate again.');
-            return;
+            return false;
         }
         var colony = { id: S.colonies.length, mt: mt, x: x, y: y };
         S.colonies.push(colony);
         S.spores.push({ x: x, y: y, colony: colony, t: 0, germ: false, rot: rand(0, Math.PI) });
         S.quiet = 0;
+        return true;
     }
 
     function germinate(sp) {
@@ -1207,6 +1208,7 @@
         addSpore(a.x, a.y, 0);
         addSpore(b.x, b.y, 1);
         S.seen = {};
+        hudAt = -1;  // S.time restarted at 0; the old stamp would freeze the HUD
     }
 
     function newSlide() {
@@ -1239,8 +1241,9 @@
         if (S.time - hudAt > 0.25 || ui.paused) { updateHud(); hudAt = S.time; }
     }
 
-    var last = 0, running = false, visibleOnScreen = true;
+    var last = 0, running = false, visibleOnScreen = true, rafId = 0;
     function loop(now) {
+        rafId = 0;
         if (!running) return;
         var dt = last ? Math.min(0.05, (now - last) / 1000) : 1 / 60;
         last = now;
@@ -1250,14 +1253,22 @@
         }
         frame(dt);
         if (ui.paused) { running = false; return; }
-        requestAnimationFrame(loop);
+        rafId = requestAnimationFrame(loop);
+    }
+
+    // A hidden tab holds its pending frame and runs it on return; cancel it so
+    // start() never leaves two loops running.
+    function stop() {
+        running = false;
+        if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
     }
 
     function start() {
         if (running || ui.paused || !visibleOnScreen || document.hidden) return;
         running = true;
         last = 0;
-        requestAnimationFrame(loop);
+        if (rafId) cancelAnimationFrame(rafId);
+        rafId = requestAnimationFrame(loop);
     }
 
     function redraw() { if (!running) { track.cx = track.cx || view.w / 2; frame(1 / 60); } }
@@ -1318,8 +1329,9 @@
         if (e.key !== 'Enter' && e.key !== ' ') return;
         e.preventDefault();
         ui.interactedAt = performance.now();
-        addSpore(rand(0.12, 0.88) * view.w, rand(0.15, 0.85) * view.h, ui.type);
-        note('Inoculated an ' + TYPE_NAMES[ui.type] + ' spore.');
+        if (addSpore(rand(0.12, 0.88) * view.w, rand(0.15, 0.85) * view.h, ui.type)) {
+            note('Inoculated an ' + TYPE_NAMES[ui.type] + ' spore.');
+        }
         redraw();
     });
 
@@ -1394,11 +1406,11 @@
     if (window.IntersectionObserver) {
         new IntersectionObserver(function (entries) {
             visibleOnScreen = entries[0].isIntersecting;
-            if (visibleOnScreen) start(); else running = false;
+            if (visibleOnScreen) start(); else stop();
         }).observe(stage);
     }
     document.addEventListener('visibilitychange', function () {
-        if (document.hidden) running = false; else start();
+        if (document.hidden) stop(); else start();
     });
     start();
 })();

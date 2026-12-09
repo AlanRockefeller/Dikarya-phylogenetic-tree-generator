@@ -46,7 +46,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from app.services.api_diagnostics import diagnostic_urlopen
-from app.services.subprocess_utils import run_command
+from app.services.subprocess_utils import EXIT_CODE_JOB_TIMEOUT, run_command
 
 logger = logging.getLogger(__name__)
 
@@ -178,13 +178,13 @@ def project_index(*, force: bool = False) -> List[dict]:
                 pass
         try:
             body = _api_get("projects/all")
-        except ProjectSearchError:
+        except ProjectSearchError as exc:
             # A stale list still resolves names correctly for every project
-            # that existed an hour ago.
+            # that existed an hour ago. Without one, the API's own error.
             try:
                 return json.loads(path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
-                raise
+                raise exc from None
         projects = [
             {"id": int(row["id"]), "name": str(row.get("name") or "").strip()}
             for row in (body or {}).get("results") or []
@@ -418,7 +418,7 @@ def _fetch_genbank_entries(accessions: Dict[str, str], skipped: dict) -> List[di
                        len(accessions), type(exc).__name__)
         skipped["genbank_unavailable"] += len(accessions)
         return []
-    entries, found = [], set()
+    entries, found, returned = [], set(), set()
     header, chunks = None, []
 
     def flush():
@@ -428,11 +428,18 @@ def _fetch_genbank_entries(accessions: Dict[str, str], skipped: dict) -> List[di
         bases = _clean_bases("".join(chunks))
         base = accession.split(".")[0].upper()
         found.add(base)
+        # Keyed by the full accession.version: two versions of one record are
+        # distinct subjects, and a duplicate seqid fails makeblastdb outright.
+        # The same record returned twice (asked for bare and versioned) is
+        # kept once.
+        if accession.upper() in returned:
+            return
+        returned.add(accession.upper())
         if not (MIN_DB_SEQUENCE_BP <= len(bases) <= MAX_DB_SEQUENCE_BP):
             skipped["too_long" if len(bases) > MAX_DB_SEQUENCE_BP else "too_short"] += 1
             return
         entries.append({
-            "key": f"g{base}", "name": accession, "organism": description.strip(),
+            "key": "g" + re.sub(r"[^A-Z0-9_]", "_", accession.upper()), "name": accession, "organism": description.strip(),
             # No location: MycoMap stores GenBank countries as two-letter
             # stubs ("Sw", "Fr"), and NCBI's header already names the country.
             "taxon": "", "location": "", "sequence": bases,
@@ -475,11 +482,18 @@ def _build_project_db(project_id: int, project_dir: Path, deadline: float) -> di
         for entry in entries:
             handle.write(f">p{project_id}_{entry['key']}\n{entry['sequence']}\n")
     if entries:
+        remaining = deadline - time.monotonic()
+        if remaining < 1:
+            shutil.rmtree(build_dir, ignore_errors=True)
+            raise TimeoutError
         code, _out, err = run_command(
             ["makeblastdb", "-in", str(fasta_path), "-dbtype", "nucl",
              "-out", str(build_dir / "db"), "-parse_seqids"],
-            timeout=BLASTN_TIMEOUT_SECONDS,
+            timeout=int(min(BLASTN_TIMEOUT_SECONDS, remaining)),
         )
+        if code == EXIT_CODE_JOB_TIMEOUT:
+            shutil.rmtree(build_dir, ignore_errors=True)
+            raise TimeoutError
         if code != 0:
             logger.error("event=mycomap_project.makeblastdb_failed project=%s code=%s err=%s",
                          project_id, code, (err or "")[-300:])
@@ -574,7 +588,11 @@ def search_projects(query_sequence: str, project_ids: List[int], *,
         raise ProjectSearchError(
             f"Search at most {MAX_PROJECTS_PER_SEARCH} MycoMap projects at a time.",
             400, retryable=False)
-    deadline = time.monotonic() + max(30, time_budget - BLASTN_TIMEOUT_SECONDS / 2)
+    # One budget for the whole search: downloads and makeblastdb must finish
+    # by ``deadline``, leaving the rest of ``overall`` for blastn.
+    started = time.monotonic()
+    overall = started + time_budget
+    deadline = min(overall, started + max(30, time_budget - BLASTN_TIMEOUT_SECONDS / 2))
     builds, warnings = [], []
     for project_id in project_ids:
         meta, stale = ensure_project_db(project_id, deadline=deadline)
@@ -608,6 +626,11 @@ def search_projects(query_sequence: str, project_ids: List[int], *,
     if not db_paths:
         return result
 
+    blast_seconds = min(BLASTN_TIMEOUT_SECONDS, overall - time.monotonic())
+    if blast_seconds < 5:
+        raise ProjectSearchError(
+            "Preparing the MycoMap projects used up the time for this search. "
+            "Please try again; the downloaded projects are kept.", 504)
     with tempfile.TemporaryDirectory(prefix="mmproj-") as tmp:
         query_path = Path(tmp) / "query.fasta"
         query_path.write_text(f">query\n{query_sequence}\n", encoding="utf-8")
@@ -616,8 +639,11 @@ def search_projects(query_sequence: str, project_ids: List[int], *,
              "-outfmt", _OUTFMT, "-max_hsps", "1",
              "-max_target_seqs", str(max(500, max_sequences * 5)),
              "-evalue", "1e-10", "-num_threads", "1"],
-            timeout=BLASTN_TIMEOUT_SECONDS,
+            timeout=int(blast_seconds),
         )
+    if code == EXIT_CODE_JOB_TIMEOUT:
+        raise ProjectSearchError("The BLAST search of the MycoMap projects took too "
+                                 "long. Please try again.", 504)
     if code != 0:
         logger.error("event=mycomap_project.blastn_failed code=%s err=%s",
                      code, (err or "")[-300:])

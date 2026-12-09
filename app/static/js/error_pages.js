@@ -12,12 +12,14 @@
     'use strict';
 
     document.querySelectorAll('[data-copy]').forEach(function (button) {
+        var idleLabel = button.textContent;
+        var resetTimer = null;
         button.addEventListener('click', function () {
             var text = button.getAttribute('data-copy') || '';
             var done = function () {
-                var before = button.textContent;
                 button.textContent = 'Copied';
-                setTimeout(function () { button.textContent = before; }, 1500);
+                clearTimeout(resetTimer);
+                resetTimer = setTimeout(function () { button.textContent = idleLabel; }, 1500);
             };
             if (navigator.clipboard && navigator.clipboard.writeText) {
                 navigator.clipboard.writeText(text).then(done, function () {});
@@ -25,8 +27,17 @@
         });
     });
 
+    // Reload as a GET of the same address. location.reload() would repeat the
+    // request that failed, and when that was a form POST the browser resubmits
+    // it, which can create the same thing twice. A URL with a fragment needs
+    // reload(): replace() to the same URL is only a scroll to the fragment.
+    function reloadSafely() {
+        if (window.location.hash) window.location.reload();
+        else window.location.replace(window.location.href);
+    }
+
     document.querySelectorAll('[data-reload]').forEach(function (button) {
-        button.addEventListener('click', function () { window.location.reload(); });
+        button.addEventListener('click', reloadSafely);
     });
 
     var body = document.body;
@@ -67,7 +78,7 @@
                 clearTimeout(timeout);
                 if (response.ok) {
                     say('<span class="ep-dot" aria-hidden="true"></span>Back up. Reloading…');
-                    window.location.reload();
+                    reloadSafely();
                     return;
                 }
                 retryOrStop();

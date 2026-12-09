@@ -637,7 +637,7 @@ def detect_non_fasta_format(text: str):
     if head[0] in "{[":
         try:
             json.loads(text)
-        except ValueError:
+        except (ValueError, RecursionError):  # '[[[[...' nests past the stack
             pass
         else:
             return found("json")

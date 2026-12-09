@@ -21,7 +21,7 @@
     <link rel="icon" type="image/png" href="/static/favicon.ico/favicon-96x96.png" sizes="96x96">
     <link rel="stylesheet" href="/static/vendor/display-fonts.css">
     <link rel="stylesheet" href="/static/vendor/journal-fonts.css">
-    <link rel="stylesheet" href="/static/css/error_pages.css?v=4">
+    <link rel="stylesheet" href="/static/css/error_pages.css?v=5">
 </head>
 <body{% if kind == 'not_found' %} class="ep-404"{% endif %}{% if kind == 'unavailable' %} data-wait-for-health="1" data-retry-after="{{ retry_after or 20 }}"{% endif %}>
     <header class="ep-top">
@@ -131,7 +131,7 @@
     </main>
 
     <footer class="ep-foot">Dikarya · fungal phylogenetics</footer>
-    <script src="/static/js/error_pages.js?v=2"></script>
-    {% if kind == 'not_found' %}<script src="/static/js/mycelium_sim.js?v=1"></script>{% endif %}
+    <script src="/static/js/error_pages.js?v=3"></script>
+    {% if kind == 'not_found' %}<script src="/static/js/mycelium_sim.js?v=2"></script>{% endif %}
 </body>
 </html>

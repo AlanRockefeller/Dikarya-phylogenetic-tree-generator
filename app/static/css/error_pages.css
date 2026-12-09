@@ -246,6 +246,8 @@ body {
     .ep-art *, .ep-status .ep-dot { animation: none !important; }
     .ep-art .draw { stroke-dasharray: none; stroke-dashoffset: 0; }
     .ep-art .pop { transform: none; }
+    .myco-ticker { transition: none !important; }
+    .myco-ticker.is-fresh { animation: none !important; }
 }
 
 @media (max-width: 520px) {

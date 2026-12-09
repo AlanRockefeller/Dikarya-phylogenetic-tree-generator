@@ -100,6 +100,14 @@ def test_only_an_unreachable_database_counts(message, expected):
     assert is_database_unavailable(exc) is expected
 
 
+def test_outage_words_in_the_parameters_do_not_count():
+    exc = OperationalError(
+        "SELECT %(q)s", {"q": "Connection refused"},
+        psycopg2.OperationalError("canceling statement due to statement timeout"),
+    )
+    assert is_database_unavailable(exc) is False
+
+
 def test_an_unrelated_error_is_not_a_database_outage():
     assert not is_database_unavailable(RuntimeError("Connection refused"))
 

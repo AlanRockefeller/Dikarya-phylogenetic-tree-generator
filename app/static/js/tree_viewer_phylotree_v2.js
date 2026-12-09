@@ -3776,10 +3776,12 @@
             // record ("MycoMap#df-...") has no public page, so it is left unlinked.
             // Alan 12/3/26 - A tip whose label needed no cleanup has no __original_name; its own
             // name is the saved one (MycoMap#266947 in job d73m was left unlinked).
+            // The resolver gets the saved name as-is (as the tip menu sends it); only the
+            // prefix test ignores MAFFT's _R_ marker.
             const original = String(node?.data?.__original_name || node?.__original_name
-                || node?.data?.name || '').replace(/^_R_/, '');
+                || node?.data?.name || '');
             const mycomapId = text.match(/^MycoMap#([0-9]+)\b/);
-            if (mycomapId && original.startsWith('MycoMap#') && window.JOB_ID
+            if (mycomapId && original.replace(/^_R_/, '').startsWith('MycoMap#') && window.JOB_ID
                 && !links.some(link => link.start < mycomapId[0].length)) {
                 links.unshift({
                     start: 0,
@@ -5075,6 +5077,14 @@
 
                 // Only intercept Left Click without modifiers (simple select)
                 const isSimpleClick = event.button === 0 && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey;
+
+                // Ctrl/Cmd-click on a record link is the browser's open-in-new-tab, not a
+                // selection: keep it from phylotree's label handler and the node handler.
+                if (!isSimpleClick && (event.ctrlKey || event.metaKey)
+                    && target?.closest?.('a.tip-record-link')) {
+                    event.stopPropagation();
+                    return;
+                }
 
                 if (!isSimpleClick) return; // Let phylotree handle shift+click, etc.
 

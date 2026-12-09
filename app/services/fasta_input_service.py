@@ -296,7 +296,12 @@ def _unambiguous_repairs(text, *, automatic=False):
             following.append(line)
         # Only suggest the marker when the entire following block is DNA.
         # A DNA-looking first line could itself be sequence, so never rename it.
+        # Automatically only with positive evidence of a name: a letter that
+        # is no nucleotide code. 'ACGT*ACGT' is a DNA row with a stray mark,
+        # not a header, and stays in the preview.
         if (not header.startswith(">") and not (automatic and ">" in header)
+                and not (automatic and not any(
+                    c.isalpha() and c.upper() not in VALID_DNA_SYMBOLS for c in header))
                 and not all(c.upper() in VALID_DNA_SYMBOLS for c in re.sub(r"\s+", "", header))
                 and following and all(c.upper() in VALID_DNA_SYMBOLS for c in "".join("".join(following).split()))):
             raw_lines[first] = ">" + header
@@ -343,6 +348,14 @@ SEQUENCE_ON_HEADER_MIN_BASES = 30
 def _split_sequence_from_header_lines(text, *, automatic=False):
     """Move DNA pasted onto the end of a header line onto the line below it."""
     lines = text.split("\n")
+    # Index of the next nonempty line after each line, in one backward pass,
+    # rather than slicing the tail once per header.
+    next_nonempty = [None] * len(lines)
+    following = None
+    for index in range(len(lines) - 1, -1, -1):
+        next_nonempty[index] = following
+        if lines[index].strip():
+            following = index
     out = []
     changes = []
     for index, raw in enumerate(lines):
@@ -350,7 +363,7 @@ def _split_sequence_from_header_lines(text, *, automatic=False):
         if not line.startswith(">"):
             out.append(raw)
             continue
-        later = next((l.strip() for l in lines[index + 1:] if l.strip()), None)
+        later = lines[next_nonempty[index]].strip() if next_nonempty[index] is not None else None
         if later is not None and not later.startswith(">"):
             out.append(raw)  # the record already has sequence lines
             continue

@@ -1216,7 +1216,7 @@
                     <div>
                         <label for="mycomap_blast_max_sequences"
                             class="block text-sm font-medium text-gray-700 dark:text-gray-200 mb-2">
-                            Max Results (each source)
+                            Max Results (<span id="mycomap_blast_max_sequences_scope">each source</span>)
                         </label>
                         <select id="mycomap_blast_max_sequences"
                             class="w-full px-4 py-3 border border-gray-300 dark:border-journal-dark rounded-lg
@@ -2411,15 +2411,17 @@
             if (resp.status !== 503) return resp;
             let data = null;
             try { data = await resp.clone().json(); } catch (err) { return resp; }
-            if (data?.code !== 'database_unavailable' || Date.now() - started > JOB_SUBMIT_DB_WAIT_LIMIT_MS) {
-                return resp;
-            }
+            if (data?.code !== 'database_unavailable') return resp;
             const wait = Math.min(60, Math.max(5,
                 Number(resp.headers.get('Retry-After')) || Number(data.retry_after) || 20));
+            // The wait must fit in what is left of the 4 minutes; otherwise report this 503.
+            if (Date.now() - started + wait * 1000 > JOB_SUBMIT_DB_WAIT_LIMIT_MS) return resp;
             for (let left = wait; left > 0; left--) {
                 showStatus(`Dikarya's database is restarting. Your sequences are safe on this page; submitting again in ${left} s…`, 'info', 0);
                 await new Promise(resolve => setTimeout(resolve, 1000));
             }
+            // A suspended tab can stretch the countdown far past its length.
+            if (Date.now() - started > JOB_SUBMIT_DB_WAIT_LIMIT_MS) return resp;
             showStatus('Submitting again…', 'info', 0);
         }
     }
@@ -2979,6 +2981,8 @@
         // Alan 6/26/26 - Clear import diagnostics when the queue they describe is cleared.
         importFilterDetails = {};
         selectedQueueOutgroup = '';
+        // A MycoMap BLAST's deferred NCBI hits must not refill the cleared queue.
+        mycomapNcbiCollection++;
         updateQueueDisplay();
     }
 
@@ -3361,6 +3365,9 @@
 
     mycomapProjectsInput?.addEventListener('input', () => {
         clearTimeout(mycomapProjectCheckTimer);
+        // A lookup still running for the old text must not confirm it.
+        mycomapProjectCheckSeq++;
+        setMycomapProjectsStatus(MYCOMAP_PROJECTS_HELP);
         mycomapProjectCheckTimer = setTimeout(checkMycomapProjects, 700);
         updateBlastButtonState();
     });
@@ -3410,6 +3417,11 @@
             const isValid = pasteBlastQuery(config.input.value, source) !== null;
             updateSequenceInputMeta(config.input.id);
             const projectSearch = source === 'mycomap_blast' && mycomapProjectEntries().length > 0;
+            // A project search caps the combined hits of all listed projects, not each one.
+            if (source === 'mycomap_blast') {
+                const scope = document.getElementById('mycomap_blast_max_sequences_scope');
+                if (scope) scope.textContent = projectSearch ? 'all selected projects' : 'each source';
+            }
             const available = source !== 'mycomap_blast' || mycomapSearchAvailable || projectSearch;
             config.button.disabled = blastRunning || !isValid || !available;
             updateButtonVisuals(config.button, isValid && !blastRunning && available);
@@ -3585,9 +3597,12 @@
         let target = null;
         if (queryRecord) {
             const wanted = String(queryRecord.sequence || '').replace(/\s+/g, '').toUpperCase();
-            target = sequenceQueue.find(seq => seq.name === queryRecord.name)
-                || sequenceQueue.find(seq =>
-                    String(seq.sequence || '').replace(/\s+/g, '').toUpperCase() === wanted);
+            const sameSequence = seq => String(seq.sequence || '').replace(/\s+/g, '').toUpperCase() === wanted;
+            // A queued record can share the name but not the sequence; dedup may also
+            // have kept the query under another record's name.
+            target = sequenceQueue.find(seq => seq.name === queryRecord.name && sameSequence(seq))
+                || sequenceQueue.find(sameSequence)
+                || sequenceQueue.find(seq => seq.name === queryRecord.name);
         } else if (pasted && !pasted.startsWith('>') && isGenBankAccession(pasted)) {
             const bare = acc => String(acc || '').toUpperCase().replace(/\.\d+$/, '');
             const accession = bare(pasted);
@@ -4293,21 +4308,28 @@
     let mycomapHitCountsUrl = '';
     let mycomapHitCountsPromise = null;
     let mycomapHitCountsTimer = null;
+    const mycomapHitCountsEdited = new Set();
+    [mycomapRefreshLocalLimitInput, mycomapRefreshNcbiLimitInput].forEach(input =>
+        input?.addEventListener('input', () => mycomapHitCountsEdited.add(input)));
     function prefillMycomapHitCounts(url) {
         if (!url || url === mycomapHitCountsUrl) return mycomapHitCountsPromise;
         mycomapHitCountsUrl = url;
+        mycomapHitCountsEdited.clear();
         const csrfToken = document.querySelector('meta[name="csrf-token"]')?.getAttribute('content') || '';
         mycomapHitCountsPromise = fetch('/api/mycomap/hit-counts', {
             method: 'POST',
             headers: {'Content-Type': 'application/json', 'X-CSRFToken': csrfToken},
             body: JSON.stringify({url})
         }).then(resp => resp.ok ? resp.json() : null).then(data => {
-            if (url !== mycomapHitCountsUrl) return;
+            // The box may hold another link by now, even one that starts no lookup.
+            if (url !== mycomapHitCountsUrl
+                || url !== normalizeMycomapUrl(mycomapUrlInput.value.trim()).url) return;
             const counts = (data && data.counts) || {};
             const parts = [];
             const apply = (input, value, label) => {
                 const n = parseInt(value, 10);
-                if (!input || !Number.isFinite(n) || n < 1) return;
+                // A count the user typed while the lookup ran is theirs to keep.
+                if (!input || mycomapHitCountsEdited.has(input) || !Number.isFinite(n) || n < 1) return;
                 input.value = String(Math.min(500, n));
                 parts.push(`${input.value} ${label}`);
             };
@@ -4325,6 +4347,16 @@
     function scheduleMycomapHitCounts() {
         clearTimeout(mycomapHitCountsTimer);
         const url = normalizeMycomapUrl(mycomapUrlInput.value.trim()).url;
+        if (url !== mycomapHitCountsUrl) {
+            // A note about the previous link no longer describes the boxes; forget
+            // its lookup so returning to it asks again.
+            mycomapHitCountsUrl = '';
+            mycomapHitCountsPromise = null;
+            if (mycomapRefreshCountsNote) {
+                mycomapRefreshCountsNote.hidden = true;
+                mycomapRefreshCountsNote.textContent = '';
+            }
+        }
         if (!isValidMycomapUrl(url) || isMycomapSequenceUrl(url)) return;
         mycomapHitCountsTimer = setTimeout(() => prefillMycomapHitCounts(url), 500);
     }
@@ -4362,6 +4394,14 @@
     // reaches normalizeMycomapUrl(), and reading a const before its declaration
     // throws, which stopped the rest of this script (2026-11-19, iPhone Safari).
     checkMycomapState();
+    // The URL parser drops a scheme's default port (https://mycomap.org:443/ reads as
+    // port ''), but the server refuses any explicit port, so read it off the authority.
+    function mycomapUrlHasExplicitPort(url) {
+        const authority = /^[a-z][a-z0-9+.-]*:\/\/([^\/?#]*)/i.exec(String(url || ''));
+        if (!authority) return false;
+        const host = authority[1].slice(authority[1].lastIndexOf('@') + 1).replace(/^\[[^\]]*\]/, '');
+        return /:\d+$/.test(host);
+    }
     function normalizeMycomapUrl(raw) {
         const original = String(raw || '').trim();
         let url = original;
@@ -4386,7 +4426,7 @@
         }
         // Credentials or a port stay in place, so validation still refuses them.
         if (!['mycomap.org', 'www.mycomap.org'].includes(parsed.hostname.toLowerCase())
-            || parsed.username || parsed.password || parsed.port
+            || parsed.username || parsed.password || parsed.port || mycomapUrlHasExplicitPort(url)
             || !MYCOMAP_ORG_RESULT_PATH_RE.test(parsed.pathname)) {
             return { url, fixes };
         }
@@ -4410,13 +4450,15 @@
             if (parsed.protocol === 'https:'
                 && ['mycomap.org', 'www.mycomap.org'].includes(parsed.hostname)
                 && !parsed.username && !parsed.password && !parsed.port
+                && !mycomapUrlHasExplicitPort(trimmed)
                 && !parsed.search && !parsed.hash) {
                 // Alan 11/18/26 - An observation's list of sequences (/blast-results/<n>) is
                 // accepted too: the server uses its sequence when there is exactly one, and
                 // lists the links to choose from when there are several.
                 return /^\/mycoblast\/\d+\/?$/.test(parsed.pathname)
                     || /^\/(?:admin\/)?blast-results\/\d{1,12}\/\d+\/?$/.test(parsed.pathname)
-                    || /^\/(?:admin\/)?blast-results\/0*[1-9]\d{0,11}\/?$/.test(parsed.pathname);
+                    // 1-12 digits in all, not all zeros (parse_mycomap_result_reference).
+                    || /^\/(?:admin\/)?blast-results\/(?=\d{1,12}\/?$)\d*[1-9]\d*\/?$/.test(parsed.pathname);
             }
         } catch (err) {
             return false;
@@ -4450,6 +4492,7 @@
             if (['mycomap.org', 'www.mycomap.org'].includes(repaired.hostname.toLowerCase())) {
                 return repaired.protocol === 'https:'
                     && !repaired.username && !repaired.password && !repaired.port
+                    && !mycomapUrlHasExplicitPort(normalizeMycomapUrl(trimmed).url)
                     && !repaired.search && !repaired.hash
                     && /^\/sequences\/0*[1-9]\d{0,11}\/?$/.test(repaired.pathname);
             }
@@ -4631,9 +4674,12 @@
     // Throws on failure; a rerun MycoMap declined comes back as a warning and the import
     // proceeds on the saved results.
     async function refreshMycomapBlastBeforeImport(url) {
-        if (mycomapHitCountsPromise && url === mycomapHitCountsUrl) {
-            // A fetch clicked right after pasting must not race the prefill.
-            await Promise.race([mycomapHitCountsPromise, new Promise(r => setTimeout(r, 8000))]);
+        // A fetch clicked right after pasting must not race the prefill, including
+        // one clicked before the debounce started it: start or reuse it here.
+        clearTimeout(mycomapHitCountsTimer);
+        const hitCounts = prefillMycomapHitCounts(url);
+        if (hitCounts) {
+            await Promise.race([hitCounts, new Promise(r => setTimeout(r, 8000))]);
         }
         mycomapRefreshStopRequested = false;
         if (mycomapRefreshStopBtn) {
@@ -4714,6 +4760,8 @@
             } catch (_) {
                 continue;  // a suspended tab or a network blip; the job keeps running
             }
+            // Stop pressed during the status read: stop here, leave the rerun running.
+            if (mycomapRefreshStopRequested) throw mycomapRefreshStoppedError();
             if (statusData.status === 'finished') {
                 const result = statusData.result || {};
                 if (result.status === 'error') {
@@ -4910,12 +4958,15 @@
     }
 
     fetchMycomapBtn.addEventListener('click', async () => {
+        // One import at a time: both buttons share the refresh's Stop flag.
         fetchMycomapBtn.disabled = true;
+        mycomapQuickTreeBtn.disabled = true;
         fetchMycomapBtn.innerHTML = '<i class="fas fa-spinner fa-spin mr-2"></i> Fetching...';
         mycomapBusyButton = fetchMycomapBtn;
         await doFetchMycomap();
         mycomapBusyButton = null;
         fetchMycomapBtn.disabled = false;
+        mycomapQuickTreeBtn.disabled = false;
         fetchMycomapBtn.innerHTML = '<i class="fas fa-download mr-2"></i> Fetch sequences only';
     });
 

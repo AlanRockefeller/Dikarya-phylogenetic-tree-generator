@@ -1387,11 +1387,14 @@ def build_spec():
                         "with a default of 50 hits. If that automatic local "
                         "refresh fails, the job uses the saved MycoMap results. "
                         "If `rebuild_ncbi_blast` is true for a single observation, "
-                        "the job queues MycoMap's asynchronous NCBI rerun and is "
+                        "the job queues MycoMap's asynchronous NCBI rerun, then "
                         "checks MycoMap with a backoff (first after 15 seconds, at "
-                        "most every 2 minutes, up to 15 minutes) and resumes as "
-                        "soon as the results are ready, without occupying the "
-                        "phylogeny worker."
+                        "most every 2 minutes) and resumes as soon as the results "
+                        "are ready, without occupying the phylogeny worker. The "
+                        "wait budget is configurable and defaults to 15 minutes; "
+                        "if MycoMap is still pending when it expires, the job "
+                        "imports the results available then and proceeds without "
+                        "waiting for the refreshed NCBI results."
                     ),
                     "security": [{"bearerAuth": ["jobs:write"]}],
                     "requestBody": {
@@ -1417,9 +1420,9 @@ def build_spec():
                                     "default": False,
                                     "description": (
                                         "For single-observation jobs, queue a "
-                                        "background MycoMap NCBI BLAST rerun, then "
-                                        "schedule the tree to resume about 10 "
-                                        "minutes later. Username and project batch jobs "
+                                        "background MycoMap NCBI BLAST rerun; the "
+                                        "task first checks it after 15 seconds and "
+                                        "then backs off. Username and project batch jobs "
                                         "reject this."
                                     ),
                                 },

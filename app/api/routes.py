@@ -205,7 +205,7 @@ def client_log():
         logger.info(
             "client_event=%s fixes=%s hostname=%s referrer_path=%s",
             event, fixes, _client_log_value(data.get("hostname"), 120),
-            urlsplit(request.headers.get("Referer") or "").path[:200],
+            sanitize_log_text(urlsplit(request.headers.get("Referer") or "").path, 200),
         )
         return jsonify({"status": "ok"})
     if event != "mycomap_url_rejected":
@@ -234,7 +234,7 @@ def client_log():
         bool(data.get("has_fragment")),
         fixes,
         _client_log_value(request.headers.get("User-Agent"), 200),
-        urlsplit(request.headers.get("Referer") or "").path[:200],
+        sanitize_log_text(urlsplit(request.headers.get("Referer") or "").path, 200),
     )
     return jsonify({"status": "ok"})
 
@@ -1808,6 +1808,12 @@ def _run_mycomap_project_blast_request(data):
                                 "error": f"GenBank accession {query} could not be fetched."}), 400
             sequence = fetched[0]["sequence"]
         else:
+            # As MycoMap BLAST does: two records would be cleaned into one
+            # chimeric query rather than refused.
+            if sum(line.lstrip().startswith(">") for line in query.splitlines()) > 1:
+                return jsonify({"status": "error", "error": (
+                    "MycoMap project BLAST searches one sequence at a time; "
+                    "paste a single FASTA record.")}), 400
             sequence = clean_dna_sequence(query, min_length=50)
         if not sequence or not 50 <= len(sequence) <= 20000:
             return jsonify({"status": "error", "error": (
@@ -2285,8 +2291,8 @@ def _log_mycomap_url_rejection(url, reason):
     path's shape with its numbers collapsed. Never the query or the full URL."""
     try:
         parts = urlsplit(url or "")
-        host = (parts.hostname or "-")[:80]
-        path_shape = re.sub(r"\d+", "<n>", parts.path or "/")[:80]
+        host = sanitize_log_text(parts.hostname or "-", 80)
+        path_shape = sanitize_log_text(re.sub(r"\d+", "<n>", parts.path or "/"), 80)
     except ValueError:
         host, path_shape = "-", "-"
     logger.warning("event=mycomap.url_rejected reason=%s host=%s path_shape=%s",

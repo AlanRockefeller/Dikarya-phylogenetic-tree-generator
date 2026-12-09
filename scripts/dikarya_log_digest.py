@@ -1242,7 +1242,7 @@ NGINX_LOG_DIR = Path("/var/log/nginx")
 NGINX_READ_LIMIT = 200000
 
 
-def read_nginx_logs_directly(kind, cutoff, limit=NGINX_READ_LIMIT):
+def read_nginx_logs_directly(kind, cutoff, limit=NGINX_READ_LIMIT, read_errors=None):
     """Read nginx's own logs without the sudo wrapper, filtered as it filters.
 
     nginx's logrotate creates them 0644, so they need no privilege -- and sudo
@@ -1254,6 +1254,9 @@ def read_nginx_logs_directly(kind, cutoff, limit=NGINX_READ_LIMIT):
     Unlike the wrapper it skips rotations that ended before the window (all but
     the one just before it, which keeps the partial-coverage check honest):
     reading 14 days of image-host traffic in Python takes minutes.
+
+    A rotation that cannot be read (or is truncated) is skipped and, when
+    ``read_errors`` is a list, named there, so the caller can report the gap.
     """
     def generation(path):
         suffix = path.name[len(f"{kind}.log"):].lstrip(".").removesuffix(".gz")
@@ -1281,7 +1284,9 @@ def read_nginx_logs_directly(kind, cutoff, limit=NGINX_READ_LIMIT):
                             lines.append(line.rstrip("\n"))
                     elif "server: dikarya.us," in line:
                         lines.append(line.rstrip("\n"))
-        except (OSError, EOFError):
+        except (OSError, EOFError) as exc:
+            if read_errors is not None:
+                read_errors.append(f"{path.name}:{type(exc).__name__}")
             continue
     return list(lines) if read_any else None
 
@@ -1320,6 +1325,7 @@ def analyze_nginx(cutoff, until):
     for kind in ("access", "error"):
         scoped = True
         partial_fallback = False
+        read_errors = []
         source = "wrapper"
         try:
             try:
@@ -1334,7 +1340,7 @@ def analyze_nginx(cutoff, until):
                 wrapper_failure = f"wrapper {type(exc).__name__}"
             if wrapper_failure:
                 # sudo cannot run in a sandbox; the files themselves are 0644.
-                lines = read_nginx_logs_directly(kind, cutoff)
+                lines = read_nginx_logs_directly(kind, cutoff, read_errors=read_errors)
                 if lines is None:
                     coverage.append(f"{kind}: unavailable ({wrapper_failure}; not readable directly either); "
                                     "proxy/static failures are not covered")
@@ -1425,8 +1431,10 @@ def analyze_nginx(cutoff, until):
         boundary = f"{oldest}..{newest}" if oldest else "empty"
         detail = (f"{kind}: range={boundary} in-window-app={observed} scoped={'yes' if scoped else 'no'}"
                   f" source={source}")
-        if oldest is None or oldest > cutoff or partial_fallback:
+        if oldest is None or oldest > cutoff or partial_fallback or read_errors:
             detail += " WARNING partial historical coverage"
+        if read_errors:
+            detail += f" unreadable={','.join(read_errors)}"
         if kind == "access" and newest is not None and newest < until - NGINX_ACCESS_STALE_AFTER:
             detail += " WARNING stale access history; recent proxy failures may be missing"
         if malformed_requests:

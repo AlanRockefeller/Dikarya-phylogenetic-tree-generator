@@ -233,6 +233,7 @@ def test_unambiguous_formatting_is_repaired_without_asking(raw, expected, kind):
     ">one\nACGT!\n", ">one\nACGT\n>empty\n", "prose\n>one\nACGT\n",
     ">one\nACGT>ACGT\n",         # the text after '>' could be DNA or a name
     "HFS>HFSONT74_ITS\nACGT\n",  # text before the '>' is not DNA
+    "ACGT*ACGT\nACGTNN\n",       # a DNA row with a stray mark is not a name
 ])
 def test_anything_that_guesses_or_drops_is_not_applied_automatically(raw):
     assert inputs.apply_unambiguous_fasta_repairs(raw) is None

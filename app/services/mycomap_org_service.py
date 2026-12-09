@@ -707,7 +707,11 @@ def search_from_query(query, *, min_identity=90.0, max_sequences=50,
         ncbi_running = include_ncbi and str(ncbi.get("status") or "").lower() in _SEARCH_RUNNING_STATES
         if local_done and (not ncbi_running or time.monotonic() >= ncbi_wait_until):
             break
-        time.sleep(min(SEARCH_POLL_INTERVAL_SECONDS, remaining()))
+        pause = min(SEARCH_POLL_INTERVAL_SECONDS, remaining())
+        if local_done:
+            # Waiting only on NCBI now: never sleep past its cutoff.
+            pause = min(pause, max(0.0, ncbi_wait_until - time.monotonic()))
+        time.sleep(pause)
 
     result = fetch_results(result_id, include_ncbi=include_ncbi, include_local=True,
                            time_budget=remaining())
@@ -1713,7 +1717,10 @@ def fetch_results(result_id, *, include_ncbi=True, include_local=True,
     result = {"sequences": [], "ncbi_count": 0, "local_count": 0,
               "errors": [], "failed_sources": [], "pending_sources": [],
               "ncbi_queue_position": None, "metrics_by_key": {}}
-    for source in ("ncbi", "local"):
+    # Local first: its hits are what a search must return, and the NCBI half
+    # (XML, full GenBank records, curation) must not spend the budget they
+    # need. The output keeps NCBI hits first, as before.
+    for source in ("local", "ncbi"):
         if not (include_ncbi if source == "ncbi" else include_local):
             continue
         source_status = record.get(source) or {}
@@ -1829,4 +1836,5 @@ def fetch_results(result_id, *, include_ncbi=True, include_local=True,
         logger.info("event=import.source_summary operation=mycomap_org source=%s expected=%s fetched=%s omitted=%s",
                     source, len(hits), result[f"{source}_count"],
                     max(0, len(hits) - result[f"{source}_count"]))
+    result["sequences"].sort(key=lambda sequence: sequence["hit_source"] != "ncbi")
     return result

@@ -711,11 +711,20 @@ def dosage_test():
         abort(404)
 
 
+def _dosage_service_or_404():
+    """app/dosage is deployed separately (gitignored); a checkout without it
+    answers 404 here, as /test does without its template, rather than a 500."""
+    try:
+        from app.dosage import service as dosage_service
+    except ImportError:
+        abort(404)
+    return dosage_service
+
+
 @bp.route('/test/data')
 def dosage_test_data():
     """Every measurement behind the estimator, as one readable table."""
-    from app.dosage import service as dosage_service
-
+    dosage_service = _dosage_service_or_404()
     try:
         data = dosage_service.all_measurements()
     except dosage_service.DosageDataUnavailable:
@@ -730,8 +739,7 @@ def dosage_test_data_embed():
     It opens in its own tab, so it keeps the default X-Frame-Options: DENY;
     /test/embed stays the only page that may be framed.
     """
-    from app.dosage import service as dosage_service
-
+    dosage_service = _dosage_service_or_404()
     try:
         data = dosage_service.all_measurements()
     except dosage_service.DosageDataUnavailable:

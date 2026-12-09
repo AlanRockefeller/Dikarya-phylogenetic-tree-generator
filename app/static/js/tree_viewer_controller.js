@@ -318,6 +318,9 @@ document.addEventListener('DOMContentLoaded', async () => {
     // Alan 11/18/26 - The review run currently waiting to retry, so closing the modal can
     // cancel its countdown: { cancelled, wake }.
     let claudeReviewRun = null;
+    // generated_at of the review last shown, so a Re-run that finds a review already
+    // running can tell that review's result from the saved one it is replacing.
+    let claudeReviewShownGeneratedAt = null;
 
     function escapeHtml(value) {
         return String(value ?? '')
@@ -722,10 +725,23 @@ document.addEventListener('DOMContentLoaded', async () => {
         claudeReviewRun = run;
         const giveUpAt = Date.now() + CLAUDE_REVIEW_MAX_WAIT_MS;
         let askForRefresh = refresh;
+        // Set when a Re-run is answered "already running": the cache still holds the
+        // review being replaced until that run lands, so that one is not the answer.
+        let staleGeneratedAt = null;
         try {
             for (;;) {
                 try {
                     const payload = await TreeEditActions.claudeReview(window.JOB_ID, { refresh: askForRefresh });
+                    if (staleGeneratedAt !== null && payload?.cached
+                        && payload.generated_at === staleGeneratedAt
+                        && !run.cancelled && Date.now() + 15000 <= giveUpAt) {
+                        renderClaudeReviewWaiting('Review already running',
+                            'A review of this tree is already running; its result will appear here.', 15);
+                        if (!await waitForClaudeReviewRetry(run, 15)) return;
+                        renderClaudeReviewLoading();
+                        continue;
+                    }
+                    claudeReviewShownGeneratedAt = payload?.generated_at ?? null;
                     renderClaudeReview(payload);
                     return;
                 } catch (error) {
@@ -748,6 +764,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                             waitSeconds);
                         // The running review will have cached the same result, so the
                         // retry reads it rather than forcing a second review.
+                        if (askForRefresh) staleGeneratedAt = claudeReviewShownGeneratedAt;
                         askForRefresh = false;
                     }
                     if (!await waitForClaudeReviewRetry(run, waitSeconds)) return;
