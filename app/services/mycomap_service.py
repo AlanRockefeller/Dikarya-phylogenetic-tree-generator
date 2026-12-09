@@ -81,7 +81,22 @@ _MYCOMAP_HISTORY_CACHE_KEY = "dikarya:mycomap:blast_history:member:{}:limit:100"
 # for everyone for this long instead. Redis-backed; without Redis it fails open.
 MYCOMAP_HISTORY_BACKOFF_SECONDS = 300
 _HISTORY_BACKOFF_KEY = "dikarya:mycomap:history_backoff"
-MYCOMAP_NCBI_RERUN_WAIT_SECONDS = 600
+# Alan 11/17/26 - An NCBI rebuild of an existing MycoMap.com BLAST used to be
+# one fixed 10-minute wait. MycoMap now answers ~90% of NCBI searches from a
+# local copy of the database, and over 2026-10-20..11-17 every rebuild was
+# already complete at that single 10-minute check except one (xd2b, ~70 min,
+# stuck at queue position 1); 70 newly created BLASTs measured on the
+# one-minute poll had NCBI results by the first check (~60 s) and nearly all of
+# the rest by 3-4 minutes. So check soon and often while an answer is likely
+# and back off as the wait grows: the next check comes after a quarter of the
+# time already waited (min 15 s, max 2 min), which keeps the extra wait to at
+# most ~25% while costing ~17 status reads over the full 15-minute budget.
+# After the budget the job proceeds exactly as the fixed wait did -- a still-
+# queued NCBI search builds from local hits and is rechecked hourly.
+MYCOMAP_NCBI_RERUN_MAX_WAIT_SECONDS = 15 * 60
+MYCOMAP_NCBI_RERUN_MIN_CHECK_SECONDS = 15
+MYCOMAP_NCBI_RERUN_MAX_CHECK_SECONDS = 120
+MYCOMAP_NCBI_RERUN_BACKOFF_FRACTION = 0.25
 MYCOMAP_NCBI_POLL_INTERVAL_SECONDS = 60
 MYCOMAP_NCBI_POLL_MAX_ATTEMPTS = 120
 MYCOMAP_NCBI_LOCAL_FALLBACK_SECONDS = 600
@@ -115,6 +130,35 @@ _IUPAC_COMPLEMENT = str.maketrans(
 
 class MycoMapRerunError(Exception):
     """Raised when the MycoMap BLAST rerun API cannot start or complete."""
+
+
+# Alan 11/30/26 - Statuses that mean mycomap.com itself did not answer, as
+# opposed to answering "no": Cloudflare's 52x origin errors (522 = MycoMap's
+# server never responded, which is what jobs ma7v/1c9p/xoqe hit) and gateway
+# errors. Only these send an iNat tree to MycoMap.org's copy of the search.
+MYCOMAP_COM_OUTAGE_STATUSES = frozenset(
+    {502, 503, 504, 520, 521, 522, 523, 524, 525, 526, 530}
+)
+
+
+class MycoMapComUnavailable(MycoMapRerunError):
+    """mycomap.com did not answer at all (outage), rather than refusing."""
+
+    def __init__(self, message, *, http_status=None):
+        super().__init__(message)
+        self.http_status = http_status
+
+
+def describe_mycomap_com_outage(http_status=None) -> str:
+    """One plain clause for the status page: which site is down, and how."""
+    if http_status == 522:
+        return ("MycoMap.com is not responding (Cloudflare error 522: "
+                "MycoMap's server did not answer)")
+    if http_status and 520 <= int(http_status) <= 530:
+        return f"MycoMap.com is not responding (Cloudflare error {http_status})"
+    if http_status:
+        return f"MycoMap.com is not responding (HTTP {http_status})"
+    return "MycoMap.com is not responding (the connection timed out)"
 
 
 class MycoMapCreateError(Exception):
@@ -520,14 +564,107 @@ def validate_mycomap_rerun_limit(value, result_type: str = "local") -> Tuple[int
     return limit, None
 
 
-def get_mycomap_ncbi_rerun_wait_seconds() -> int:
-    """Return how long to wait after queueing an async MycoMap NCBI rerun."""
+def get_mycomap_ncbi_rerun_max_wait_seconds() -> int:
+    """Return how long to keep checking an NCBI rebuild before importing anyway.
+
+    MYCOMAP_NCBI_RERUN_WAIT_SECONDS (the old fixed wait) is honoured only
+    when the new variable is unset.
+    """
+    name = "MYCOMAP_NCBI_RERUN_MAX_WAIT_SECONDS"
+    if os.environ.get(name) in (None, "") and os.environ.get(
+            "MYCOMAP_NCBI_RERUN_WAIT_SECONDS") not in (None, ""):
+        name = "MYCOMAP_NCBI_RERUN_WAIT_SECONDS"
     return _env_int(
-        "MYCOMAP_NCBI_RERUN_WAIT_SECONDS",
-        MYCOMAP_NCBI_RERUN_WAIT_SECONDS,
-        min_value=0,
-        max_value=1800,
+        name,
+        MYCOMAP_NCBI_RERUN_MAX_WAIT_SECONDS,
+        min_value=60,
+        max_value=3600,
     )
+
+
+def next_mycomap_ncbi_rerun_check_seconds(elapsed_seconds,
+                                          budget_seconds: Optional[int] = None) -> int:
+    """Return the delay before the next check of a pending NCBI search.
+
+    A quarter of the time already waited, clamped to 15 s..2 min, and never
+    past the overall budget (plus the minimum, so the final check lands just
+    after it rather than a full step later). Used for rebuilds of an existing
+    BLAST (budget: MYCOMAP_NCBI_RERUN_MAX_WAIT_SECONDS) and for the NCBI half
+    of an auto-created one (budget: its local-fallback time).
+    """
+    elapsed = max(0.0, float(elapsed_seconds or 0))
+    step = elapsed * MYCOMAP_NCBI_RERUN_BACKOFF_FRACTION
+    step = min(MYCOMAP_NCBI_RERUN_MAX_CHECK_SECONDS,
+               max(MYCOMAP_NCBI_RERUN_MIN_CHECK_SECONDS, step))
+    budget = (get_mycomap_ncbi_rerun_max_wait_seconds()
+              if budget_seconds is None else budget_seconds)
+    remaining = budget - elapsed
+    if remaining > 0:
+        step = min(step, remaining + MYCOMAP_NCBI_RERUN_MIN_CHECK_SECONDS)
+    return int(round(step))
+
+
+def get_mycomap_ncbi_rerun_max_checks() -> int:
+    """Upper bound on deferred checks within the rebuild budget (a safety cap;
+    the wall-clock budget is what actually ends the wait)."""
+    return -(-get_mycomap_ncbi_rerun_max_wait_seconds()
+             // MYCOMAP_NCBI_RERUN_MIN_CHECK_SECONDS) + 2
+
+
+def mycomap_ncbi_rerun_elapsed_seconds(details: Optional[dict]) -> float:
+    """Seconds since this job asked MycoMap.com to rebuild the NCBI BLAST."""
+    try:
+        requested = float((details or {}).get("ncbi_rerun_requested_at") or 0)
+    except (TypeError, ValueError):
+        requested = 0.0
+    return max(0.0, time.time() - requested) if requested else 0.0
+
+
+def mycomap_ncbi_rerun_still_pending(details: Optional[dict],
+                                     mycomap_url: Optional[str] = None,
+                                     blast_id: Optional[str] = None) -> bool:
+    """True while a MycoMap.com NCBI rebuild is unfinished and worth waiting for.
+
+    Only applies to a rebuild this job requested (``ncbi_rerun_requested_at``
+    set by the rerun call); jobs queued before that field existed, and
+    auto-created or MycoMap.org searches, have their own waits and get False.
+    Returns False once the wait budget is spent, so the caller imports what
+    MycoMap has -- the same outcome the old fixed wait produced. Mutates
+    ``details`` with the check count and queue position.
+    """
+    if not isinstance(details, dict) or not details.get("ncbi_rerun_requested_at"):
+        return False
+    if details.get("provider") == "org" or details.get("auto_created"):
+        return False
+    elapsed = mycomap_ncbi_rerun_elapsed_seconds(details)
+    if elapsed >= get_mycomap_ncbi_rerun_max_wait_seconds():
+        return False
+    queue = get_mycomap_ncbi_queue_status(
+        mycomap_url, blast_id=blast_id or details.get("result_id"),
+    )
+    details["ncbi_rerun_checks"] = int(details.get("ncbi_rerun_checks") or 0) + 1
+    updated = record_mycomap_queue_position(details, queue["queue_position"])
+    details.clear()
+    details.update(updated)
+    pending = queue["queue_position"] is not None or (
+        queue["source"] == "api" and _looks_unfinished(queue["status"])
+    )
+    if not pending and queue["source"] is None:
+        # MycoMap did not answer at all. Waiting another step is cheap and
+        # bounded by the budget; importing now could take stale NCBI hits.
+        pending = True
+    if pending and (mycomap_ncbi_rerun_elapsed_seconds(details)
+                    >= get_mycomap_ncbi_rerun_max_wait_seconds()):
+        # The status read itself can outlast the budget; the queue position
+        # above is kept so the caller still sees the last observed place.
+        pending = False
+    logger.info(
+        "event=mycomap.ncbi_rerun_check blast_id=%s pending=%s status=%s "
+        "queue_position=%s elapsed_seconds=%.0f check=%s",
+        blast_id or details.get("result_id"), pending, queue["status"] or "-",
+        queue["queue_position"], elapsed, details["ncbi_rerun_checks"],
+    )
+    return pending
 
 
 def get_mycomap_ncbi_poll_interval_seconds() -> int:
@@ -1664,9 +1801,20 @@ def get_mycomap_bulk_max_outstanding() -> int:
                     min_value=1, max_value=500)
 
 
-# One day of one-minute checks: how long a bulk job may wait for a slot, on
-# top of its discovery and NCBI polling budgets.
+# How many times a bulk job may ask for a slot and be refused, on top of its
+# discovery and NCBI polling budgets. The job at the head of the line asks
+# about once a minute, so for it this is still one day.
 MYCOMAP_BULK_THROTTLE_MAX_WAIT_ATTEMPTS = 24 * 60
+# Jobs waiting for a slot, scored by when each first asked. A job's rank is the
+# number of slots that open before its own, so it sleeps until then instead of
+# waking every minute to be refused: on 2026-11-16 one 33-tree batch logged 666
+# refusals in 53 minutes. The slot key above still decides who creates; this
+# only spaces out the asking, and a job that wakes early or late just asks again.
+_BULK_WAITERS_KEY = "dikarya:mycomap:bulk_waiters"
+MYCOMAP_BULK_WAITER_MAX_AGE_SECONDS = 24 * 60 * 60
+# Longest single sleep, so a wrong estimate (a job ahead that died, a slot
+# freed early) costs a job at the back of a long line this much at most.
+MYCOMAP_BULK_THROTTLE_MAX_SLEEP_SECONDS = 15 * 60
 
 
 def get_mycomap_bulk_throttle_max_wait_attempts() -> int:
@@ -1687,6 +1835,7 @@ def reserve_bulk_mycomap_creation(member: str) -> Tuple[bool, str]:
             _BULK_OUTSTANDING_KEY, "-inf", now - MYCOMAP_BULK_OUTSTANDING_MAX_AGE_SECONDS
         )
         if conn.zscore(_BULK_OUTSTANDING_KEY, member) is not None:
+            conn.zrem(_BULK_WAITERS_KEY, member)
             return True, "already_reserved"
         if conn.zcard(_BULK_OUTSTANDING_KEY) >= get_mycomap_bulk_max_outstanding():
             return False, "outstanding_limit"
@@ -1694,10 +1843,46 @@ def reserve_bulk_mycomap_creation(member: str) -> Tuple[bool, str]:
                         ex=MYCOMAP_BULK_MIN_CREATE_INTERVAL_SECONDS):
             return False, "rate_limit"
         conn.zadd(_BULK_OUTSTANDING_KEY, {member: now})
+        conn.zrem(_BULK_WAITERS_KEY, member)
         return True, "reserved"
     except Exception as exc:
         logger.info("MycoMap bulk throttle unavailable; not throttling: %s", exc)
         return True, "unthrottled"
+
+
+def bulk_mycomap_creation_wait_seconds(member: str) -> int:
+    """How long a bulk job refused a creation slot should sleep before asking again.
+
+    The time until the current slot expires plus one creation interval for each
+    job that has been waiting longer. Without Redis, one interval, as before.
+    """
+    interval = MYCOMAP_BULK_MIN_CREATE_INTERVAL_SECONDS
+    member = str(member or "").strip()
+    conn = _shared_redis() if member else None
+    if conn is None:
+        return interval
+    try:
+        now = time.time()
+        conn.zremrangebyscore(
+            _BULK_WAITERS_KEY, "-inf", now - MYCOMAP_BULK_WAITER_MAX_AGE_SECONDS
+        )
+        # nx: a job keeps the place it took the first time it was refused.
+        conn.zadd(_BULK_WAITERS_KEY, {member: now}, nx=True)
+        ahead = int(conn.zrank(_BULK_WAITERS_KEY, member) or 0)
+        # -2 (no slot held) and -1 (no expiry) both mean nothing to wait out.
+        slot_left = max(0, int(conn.ttl(_BULK_CREATE_SLOT_KEY) or 0))
+        if conn.zcard(_BULK_OUTSTANDING_KEY) >= get_mycomap_bulk_max_outstanding():
+            # No slot until a running search reports back, which nothing here
+            # can time; one interval each, in line.
+            slot_left = interval
+        # Two seconds' margin per place: each job ahead takes its slot a moment
+        # after waking, and a job that wakes just before the slot expires is
+        # refused and has to ask twice.
+        wait = slot_left + ahead * (interval + 2) + 1
+        return max(5, min(MYCOMAP_BULK_THROTTLE_MAX_SLEEP_SECONDS, wait))
+    except Exception as exc:
+        logger.info("MycoMap bulk throttle wait unavailable; one interval: %s", exc)
+        return interval
 
 
 def release_bulk_mycomap_creation(member: str) -> None:
@@ -1708,6 +1893,7 @@ def release_bulk_mycomap_creation(member: str) -> None:
         return
     try:
         conn.zrem(_BULK_OUTSTANDING_KEY, member)
+        conn.zrem(_BULK_WAITERS_KEY, member)
     except Exception as exc:
         logger.info("MycoMap bulk throttle release failed: %s", exc)
 
@@ -1987,13 +2173,23 @@ def rerun_mycomap_blast(blast_id: str, result_type: str = "local",
             key_info.get("length"),
             key_info.get("sha256"),
         )
+        if e.code in MYCOMAP_COM_OUTAGE_STATUSES:
+            raise MycoMapComUnavailable(
+                f"MycoMap BLAST {result_type} rerun failed: "
+                f"{describe_mycomap_com_outage(e.code)}.",
+                http_status=e.code,
+            )
         raise MycoMapRerunError(f"MycoMap BLAST {result_type} rerun failed: {message}")
     except urllib.error.URLError as e:
         logger.error("MycoMap BLAST %s rerun network error for %s: %s", result_type, blast_id, e)
-        raise MycoMapRerunError(f"MycoMap BLAST {result_type} rerun network error.")
+        raise MycoMapComUnavailable(
+            f"MycoMap BLAST {result_type} rerun failed: {describe_mycomap_com_outage()}."
+        )
     except TimeoutError:
         logger.error("MycoMap BLAST %s rerun timed out for %s", result_type, blast_id)
-        raise MycoMapRerunError(f"MycoMap BLAST {result_type} rerun timed out.")
+        raise MycoMapComUnavailable(
+            f"MycoMap BLAST {result_type} rerun failed: {describe_mycomap_com_outage()}."
+        )
     except Exception as e:
         logger.error("Unexpected MycoMap BLAST %s rerun error for %s: %s", result_type, blast_id, e, exc_info=True)
         raise MycoMapRerunError(f"MycoMap BLAST {result_type} rerun failed unexpectedly.")
@@ -2262,15 +2458,143 @@ def refresh_mycomap_observation_records(references: list) -> dict:
 MYCOMAP_ORG_HOSTNAMES = ('mycomap.org', 'www.mycomap.org')
 
 
+# Characters a link picks up around it when it is copied out of prose, a chat
+# message or a spreadsheet cell. None of them can start or end a MycoMap
+# result URL.
+_MYCOMAP_URL_LEADING_JUNK = "\"'<([{`“‘"
+_MYCOMAP_URL_TRAILING_JUNK = "\"'>)]}`”’.,;:!?"
+_MYCOMAP_BARE_HOST_RE = re.compile(r'(?:www\.)?mycomap\.(?:org|com)/', re.IGNORECASE)
+# The MycoMap.org result pages Dikarya can import, with an optional trailing
+# slash. /blast-results/<n> alone is an observation's list of sequences, which
+# mycomap_org_service.resolve_result_id() narrows to its single sequence.
+# /sequences/<id> is one sequence's own page. It is listed here only so
+# normalize_mycomap_url() repairs it the same way; it is NOT a BLAST result.
+# It imports that one sequence (parse_mycomap_org_sequence_url()), the way a
+# mycomap.com sequence record page does -- 2026-12-08: imported as the BLAST
+# run on it, /sequences/909151 brought in 50 hits instead of the sequence.
+_ORG_RESULT_PATH_RE = re.compile(
+    r'/(?:mycoblast/\d+|sequences/\d+|(?:admin/)?blast-results/\d{1,12}(?:/\d+)?)/?'
+)
+
+
+def normalize_mycomap_url(url: str) -> Tuple[str, List[str]]:
+    """Repair the ways a MycoMap result link arrives damaged; say which.
+
+    Returns ``(url, fixes)``. Every repair has exactly one reading, so it is
+    applied rather than refused (2026-11-18: a mycomap.org result link was
+    rejected four times for a ``?...``/``#...`` suffix its own page had put
+    there, while the path was exactly right):
+
+    * ``wrapping``  -- surrounding whitespace, quotation marks or brackets,
+      and trailing sentence punctuation
+    * ``scheme``    -- ``mycomap.org/...`` typed without ``https://``
+    * ``https``     -- a mycomap.org link given as ``http://``
+    * ``query`` / ``fragment`` -- dropped from a mycomap.org result page, whose
+      path alone names the result. Never from mycomap.com, whose older
+      ``index.php?...`` links carry the id in the query.
+
+    The host is not touched: hostname, credential and port checks still run on
+    the result, so nothing here can turn another site's URL into MycoMap's.
+    """
+    if not isinstance(url, str):
+        return "", []
+    fixes: List[str] = []
+    text = url.strip()
+    # One scan from each end (wrappers and whitespace interleave, e.g. '" <x> "'),
+    # then a single slice: stripping in a loop copied the string per layer.
+    start, end = 0, len(text)
+    while start < end and (text[start] in _MYCOMAP_URL_LEADING_JUNK or text[start].isspace()):
+        start += 1
+    while end > start and (text[end - 1] in _MYCOMAP_URL_TRAILING_JUNK or text[end - 1].isspace()):
+        end -= 1
+    cleaned = text[start:end]
+    if cleaned != text:
+        fixes.append("wrapping")
+    if _MYCOMAP_BARE_HOST_RE.match(cleaned):
+        cleaned = "https://" + cleaned
+        fixes.append("scheme")
+    try:
+        parsed = urllib.parse.urlsplit(cleaned)
+        host = (parsed.hostname or '').lower()
+        has_extras = bool(parsed.username or parsed.password or parsed.port)
+    except (ValueError, TypeError):
+        return cleaned, fixes
+    # Credentials or a port are left in place so validation still refuses them.
+    if (host not in MYCOMAP_ORG_HOSTNAMES or has_extras
+            or not _ORG_RESULT_PATH_RE.fullmatch(parsed.path or '')):
+        return cleaned, fixes
+    if parsed.scheme.lower() == 'http':
+        fixes.append("https")
+    elif parsed.scheme.lower() != 'https':
+        return cleaned, fixes
+    if parsed.query:
+        fixes.append("query")
+    if parsed.fragment:
+        fixes.append("fragment")
+    if {"https", "query", "fragment"}.intersection(fixes):
+        cleaned = urllib.parse.urlunsplit(("https", host, parsed.path, "", ""))
+    return cleaned, fixes
+
+
+def describe_mycomap_url_problem(url: str) -> Tuple[str, str]:
+    """Why a (normalized) URL is not an importable MycoMap result: (reason, message).
+
+    The reason is a fixed code for logs; the message is written for the user
+    and quotes nothing they typed beyond a MycoMap path.
+    """
+    examples = ("https://mycomap.org/mycoblast/<id> or "
+                "https://mycomap.org/blast-results/<observation>/<sequence>")
+    try:
+        parsed = urllib.parse.urlsplit(url or "")
+        host = (parsed.hostname or '').lower()
+    except (ValueError, TypeError):
+        parsed, host = None, ""
+    has_extras = False
+    if parsed is not None:
+        try:
+            has_extras = bool(parsed.username or parsed.password or parsed.port)
+        except ValueError:  # a port that is not a number in range
+            has_extras = True
+    if not url:
+        return "empty", "Paste a MycoMap BLAST result link."
+    if not host:
+        return "not_a_url", f"That is not a link. Paste a MycoMap BLAST result link, such as {examples}."
+    if host not in MYCOMAP_ORG_HOSTNAMES and host not in ('mycomap.com', 'www.mycomap.com'):
+        return "wrong_host", (f"That link is not on MycoMap ({host}). Paste a MycoMap BLAST "
+                              f"result link, such as {examples}.")
+    if has_extras:
+        return "credentials_or_port", f"That MycoMap link has extra parts Dikarya cannot use. Use a link such as {examples}."
+    if host in MYCOMAP_ORG_HOSTNAMES:
+        path = re.sub(r'\d+', '<n>', parsed.path or '/')[:80]
+        if re.fullmatch(r'/(?:admin/)?blast-results/0/?', parsed.path or ''):
+            return "observation_zero", ("That link has no observation or sequence number. Open the "
+                                        "sequence on MycoMap.org and paste the link of its BLAST results.")
+        if re.match(r'/find-specimen(?:/|$)', parsed.path or ''):
+            # A search page, not a record: there is nothing to import until the
+            # user picks one of its results. Same reason code, plainer advice.
+            return "org_unsupported_path", ("That is a MycoMap.org specimen search, not a result. Open "
+                                            "the specimen from the search, then its sequence's BLAST "
+                                            f"results, and paste that link, such as {examples}.")
+        return "org_unsupported_path", (f"Dikarya cannot import that MycoMap.org page ({path}). Open the "
+                                        f"sequence's BLAST results and paste that link, such as {examples}.")
+    return "com_unsupported_path", (
+        "That mycomap.com page is not a BLAST search. Use the URL of its BLAST Search page "
+        "(https://mycomap.com/genetics/blast-search/r...), or a MycoMap.org result link "
+        f"such as {examples}."
+    )
+
+
 def parse_mycomap_result_reference(url: str) -> Optional[dict]:
     """Identify a supported result URL without making a network request.
 
-    A reference keeps the supplied URL for provenance. An observation link's
-    sequence ID is resolved to its BLAST job through MycoMap.org metadata later.
+    A reference keeps the normalized URL (see normalize_mycomap_url) for
+    provenance. An observation link's sequence ID is resolved to its BLAST job
+    through MycoMap.org metadata later; so is an observation's list of
+    sequences (kind "observation"), when the observation has exactly one.
     """
     if not isinstance(url, str) or not url.strip():
         return None
-    url = url.strip()
+    url, _fixes = normalize_mycomap_url(url)
     try:
         parsed = urllib.parse.urlparse(url)
         host = (parsed.hostname or '').lower()
@@ -2286,13 +2610,20 @@ def parse_mycomap_result_reference(url: str) -> Optional[dict]:
         linked = re.fullmatch(
             r'/(?:admin/)?blast-results/(\d{1,12})/(\d+)', path
         )
+        observation = re.fullmatch(r'/(?:admin/)?blast-results/(\d{1,12})', path)
         if direct:
             return {"provider": "org", "kind": "mycoblast",
                     "result_id": direct.group(1), "url": url}
         if linked:
             return {"provider": "org", "kind": "sequence",
-                    "observation_id": linked.group(1),
-                    "sequence_id": linked.group(2), "url": url}
+                    "observation_id": str(int(linked.group(1))),
+                    "sequence_id": str(int(linked.group(2))), "url": url}
+        # "0" stands for "no observation" in these paths, so it names nothing
+        # to look up without a sequence number.
+        if observation and observation.group(1).lstrip("0"):
+            # Canonical number: /blast-results/00042 is observation 42.
+            return {"provider": "org", "kind": "observation",
+                    "observation_id": str(int(observation.group(1))), "url": url}
         return None
     if host in ('mycomap.com', 'www.mycomap.com'):
         blast_id = validate_mycomap_url(url, quiet=True)
@@ -2312,8 +2643,12 @@ def fetch_mycomap_result_title(url: str, timeout: Optional[float] = None) -> str
     (default REQUEST_TIMEOUT) lets a caller inside a request budget pass what
     is left of it.
     """
-    if not parse_mycomap_result_reference(url):
+    reference = parse_mycomap_result_reference(url)
+    if not reference:
         return ""
+    # Fetch the normalized URL that was validated, never the raw input: the
+    # two differ when wrapping or a query string was removed.
+    url = reference["url"]
 
     request = urllib.request.Request(
         url,
@@ -2448,7 +2783,13 @@ def validate_mycomap_url(url: str, *, quiet: bool = False) -> Optional[str]:
         # plate tokens before the final BLAST result ID. The result ID is the
         # last complete r<digits> token in the slug.
         blast_id = loose_matches[-1]
-        logger.info(
+        # Alan 12/1/26 - "<slug>-r<digits>/" is MycoMap's normal result URL, and
+        # this line fired three times per iNat tree job (16,888 lines by
+        # 2026-12-01). Keep INFO only for a shape that really is unusual.
+        standard_slug = re.search(r'-r(\d+)/?\?$', search_text)
+        log = (logger.debug if standard_slug and standard_slug.group(1) == blast_id
+               else logger.info)
+        log(
             "Mycomap URL had no standalone r<digits> segment; using loose match "
             "blast_id=%s from: %s", blast_id, url,
         )
@@ -2474,6 +2815,29 @@ _MYCOMAP_RECORD_ID_RE = re.compile(r'(?:^|[^a-zA-Z0-9])r(\d+)(?:[^0-9]|$)')
 # long enough not to be an accession, primer name, or status string.
 _DNA_LIKE_RE = re.compile(r'^[ACGTURYKMSWBDHVN\-\.\s]+$', re.IGNORECASE)
 MYCOMAP_MIN_SEQUENCE_LENGTH = 50
+
+
+def parse_mycomap_org_sequence_url(url: str) -> Optional[str]:
+    """The sequence id of a MycoMap.org sequence page (/sequences/<id>), else None.
+
+    The link is repaired first (normalize_mycomap_url), and the host must be
+    exactly mycomap.org, over https, with no credentials or port.
+    """
+    if not isinstance(url, str) or not url.strip():
+        return None
+    url, _fixes = normalize_mycomap_url(url)
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        host = (parsed.hostname or '').lower()
+        if parsed.username or parsed.password or parsed.port:
+            return None
+    except (ValueError, TypeError):
+        return None
+    if (host not in MYCOMAP_ORG_HOSTNAMES or parsed.scheme != 'https'
+            or parsed.query or parsed.fragment):
+        return None
+    match = re.fullmatch(r'/sequences/0*([1-9]\d{0,11})/?', parsed.path or '')
+    return match.group(1) if match else None
 
 
 def validate_mycomap_sequence_url(url: str) -> Optional[str]:

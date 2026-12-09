@@ -62,6 +62,12 @@ dosage-calculator/
 /app/dosage/
 /app/static/js/dosage_calculator.js
 /app/templates/test.html
+/app/templates/dosage_embed.html
+/app/templates/dosage_data.html
+/app/templates/dosage_data_embed.html
+/app/templates/partials/dosage_data_table.html
+/app/templates/partials/dosage_embed_head.html
+/app/static/css/dosage_embed.css
 /tests/test_dosage_calculator.py
 /app/static/files/
 /amanitaceae/*

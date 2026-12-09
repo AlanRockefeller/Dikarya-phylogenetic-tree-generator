@@ -214,6 +214,12 @@
                 const isAppRequest = sameOrigin && path.startsWith('/api/')
                     && path !== endpoint && path !== endpoint + '/csrf'
                     && !path.startsWith('/api/background/');
+                // Alan 11/18/26 - The MycoMap availability check runs on every /tree
+                // load and nothing depends on its answer (no answer reads as
+                // "available"). Its network failures were half of November's
+                // browser-failure reports, and none of those requests ever reached
+                // nginx. An HTTP error from it is still reported below.
+                const isBestEffort = path === '/api/mycomap/blast/status';
                 let response;
                 try {
                     response = await originalFetch(...args);
@@ -222,7 +228,7 @@
                     // produced a status, so the api_non_2xx path below cannot see it.
                     // Report it, then rethrow untouched so every existing catch block
                     // behaves exactly as before.
-                    if (err?.name !== 'AbortError' && isAppRequest) {
+                    if (err?.name !== 'AbortError' && isAppRequest && !isBestEffort) {
                         report('ui_action_failed', {
                             action: `network:${path || 'unknown'}`,
                             message: err?.message || err, stack: err?.stack,
@@ -231,7 +237,12 @@
                     }
                     throw err;
                 }
-                if (!response.ok && isAppRequest && ![400, 401, 403, 404, 409, 422, 429].includes(response.status)) {
+                // Alan 12/3/26 - A 503 carrying Retry-After is the server saying
+                // "busy, ask again then" (Claude review's concurrency ceiling), and
+                // the caller waits it out by itself; only a bare 503 is an outage.
+                const isPlannedWait = response.status === 503 && response.headers.has('Retry-After');
+                if (!response.ok && isAppRequest && !isPlannedWait
+                    && ![400, 401, 403, 404, 409, 422, 429].includes(response.status)) {
                     report('api_non_2xx', {
                         action: path, message: `HTTP ${response.status}`, method,
                         http_status: response.status,

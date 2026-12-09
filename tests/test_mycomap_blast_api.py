@@ -119,3 +119,104 @@ def test_search_uses_session_owned_background_protocol(client, monkeypatch):
     assert response.get_json()["task_id"] == "a-background-task-token"
     assert seen["kind"] == "mycomap_blast"
     assert seen["handler"] is routes._run_mycomap_blast_request
+
+
+NCBI_HIT = {
+    "name": "OP739129 Podaxis inyoensis", "sequence": "ACGT" * 30,
+    "source": "mycomap", "hit_source": "ncbi", "accession": "OP739129",
+    "taxon": "Podaxis inyoensis", "identity": 99.0, "query_cover": 100,
+    "subject_cover": 100, "blast_metrics_available": True,
+}
+LOCAL_HIT = {
+    "name": "MycoMap#1234 Example fungus", "sequence": "ACGT" * 30,
+    "source": "mycomap", "hit_source": "local", "taxon": "Example fungus",
+    "mycomap_sequence_id": "1234", "identity": 97.5, "query_cover": 95,
+    "subject_cover": 98, "blast_metrics_available": True,
+}
+
+
+def test_search_returns_ncbi_and_local_hits_together(client, monkeypatch):
+    result = search_result(deepcopy([NCBI_HIT, LOCAL_HIT]))
+    result.update(ncbi_count=1, local_count=1)
+    monkeypatch.setattr(org, "search_from_query", lambda *a, **k: result)
+    data = client.post("/api/mycomap/blast", json={"query": "OR807397"}).get_json()
+    assert sorted(seq["hit_source"] for seq in data["sequences"]) == ["local", "ncbi"]
+    assert data["ncbi_pending"] is False
+    assert "ncbi_result_id" not in data
+
+
+def test_pending_ncbi_half_is_reported_with_the_local_hits(client, monkeypatch):
+    result = search_result(deepcopy([LOCAL_HIT]))
+    result["pending_sources"] = ["ncbi"]
+    monkeypatch.setattr(org, "search_from_query", lambda *a, **k: result)
+    response = client.post("/api/mycomap/blast", json={"query": "OR807397"})
+    assert response.status_code == 200
+    data = response.get_json()
+    assert len(data["sequences"]) == 1
+    assert data["ncbi_pending"] is True
+    assert data["ncbi_result_id"] == "123"
+
+
+def test_pending_ncbi_with_no_local_hits_is_not_an_error(client, monkeypatch):
+    result = search_result()
+    result["pending_sources"] = ["ncbi"]
+    monkeypatch.setattr(org, "search_from_query", lambda *a, **k: result)
+    response = client.post("/api/mycomap/blast", json={"query": "OR807397"})
+    assert response.status_code == 200
+    data = response.get_json()
+    assert data["sequences"] == [] and data["ncbi_pending"] is True
+
+
+def test_ncbi_follow_up_while_still_running(client, monkeypatch):
+    result = search_result()
+    result["pending_sources"] = ["ncbi"]
+    seen = {}
+
+    def follow_up(result_id, **kwargs):
+        seen.update(result_id=result_id, **kwargs)
+        return result
+
+    monkeypatch.setattr(org, "ncbi_search_results", follow_up)
+    monkeypatch.setattr(org, "search_from_query", lambda *a, **k: pytest.fail("new search"))
+    response = client.post("/api/mycomap/blast", json={
+        "ncbi_result_id": "123", "min_identity": 95, "max_sequences": 100,
+    })
+    assert response.status_code == 200
+    assert response.get_json()["status"] == "pending"
+    assert seen == {"result_id": "123", "min_identity": 95, "max_sequences": 100,
+                    "time_budget": 60}
+
+
+def test_ncbi_follow_up_imports_only_ncbi_hits(client, monkeypatch):
+    result = search_result(deepcopy([NCBI_HIT]))
+    result.update(ncbi_count=1, local_count=0)
+    monkeypatch.setattr(org, "ncbi_search_results", lambda *a, **k: result)
+    data = client.post("/api/mycomap/blast", json={"ncbi_result_id": "123"}).get_json()
+    assert data["status"] == "success"
+    assert [seq["hit_source"] for seq in data["sequences"]] == ["ncbi"]
+    assert data["ncbi_pending"] is False
+
+
+def test_ncbi_follow_up_with_a_bad_id_is_a_clean_error(client, monkeypatch):
+    response = client.post("/api/mycomap/blast", json={"ncbi_result_id": "../1"})
+    assert response.status_code == 400
+    assert response.get_json()["status"] == "error"
+
+
+def test_org_sequence_page_imports_that_one_sequence(client, monkeypatch):
+    from app.services import mycomap_org_service as org
+    calls = []
+
+    def fake_fetch(sequence_id):
+        calls.append(sequence_id)
+        return {"name": "MycoMap#909151 Psilocybe cokeriana", "sequence": "ACGT" * 60,
+                "source": "mycomap", "hit_source": "sequence_record",
+                "mycomap_sequence_id": sequence_id}
+
+    monkeypatch.setattr(org, "fetch_sequence", fake_fetch)
+    response = client.post("/api/mycomap/sequence",
+                           json={"url": "https://mycomap.org/sequences/909151"})
+    assert response.status_code == 200
+    body = response.get_json()
+    assert calls == ["909151"] and len(body["sequences"]) == 1
+    assert body["sequences"][0]["name"] == "MycoMap#909151 Psilocybe cokeriana"

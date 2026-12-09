@@ -461,6 +461,10 @@ class Config:
     # cache, because both the tree account (refresh script) and the service
     # account (GenBank fetches) write here; the directory is group dikarya, 2775.
     TYPE_SPECIMEN_DIR = Path(os.environ.get('TYPE_SPECIMEN_DIR') or BASE_DIR / 'cache' / 'type_specimens')
+    # Per-project BLAST databases for the MycoMap project search
+    # (mycomap_project_blast_service.py); group dikarya, 2775, like the above.
+    MYCOMAP_PROJECT_CACHE_DIR = Path(os.environ.get('MYCOMAP_PROJECT_CACHE_DIR')
+                                     or BASE_DIR / 'cache' / 'mycomap_projects')
     # ITSx HMM profiles, used by pyitsx for optional ITS1/5.8S/ITS2 extraction.
     ITSX_HMM_DIR = Path(os.environ.get('ITSX_HMM_DIR') or BASE_DIR / 'cache' / 'itsx' / 'HMMs')
     BLAST_EMAIL = os.environ.get('BLAST_EMAIL', '')
@@ -545,6 +549,13 @@ class Config:
     METRICS_FILE = Path(os.environ.get('METRICS_FILE') or BASE_DIR / 'var' / 'metrics' / 'system_metrics.jsonl')
     DOSAGE_CSV_DIR = Path(os.environ.get('DOSAGE_CSV_DIR') or BASE_DIR / 'dosage-calculator')
     DOSAGE_DB_PATH = Path(os.environ.get('DOSAGE_DB_PATH') or BASE_DIR / 'instance' / 'dosage_calculator.sqlite')
+    # Sites allowed to put /test/embed in an iframe (CSP frame-ancestors,
+    # space-separated https origins). Every other page keeps X-Frame-Options:
+    # DENY. Tokens that are not a bare https origin are dropped by the route.
+    DOSAGE_EMBED_FRAME_ANCESTORS = os.environ.get(
+        'DOSAGE_EMBED_FRAME_ANCESTORS',
+        'https://novel-health.com https://www.novel-health.com',
+    )
     
     # Database
     #

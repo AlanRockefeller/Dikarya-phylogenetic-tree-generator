@@ -7,16 +7,24 @@
 
     const DEBUG_MODE = new URLSearchParams(window.location.search).has('debug');
     // Tree builders write small positive stand-ins for branches whose optimized length is
-    // effectively zero: FastTree commonly emits values around 1e-8, while IQ-TREE 3 floors
-    // them at 1e-6. Use the same near-zero boundary as the tree-analysis metrics so either
+    // effectively zero: FastTree commonly emits values around 1e-8, and RAxML-NG and IQ-TREE 3
+    // floor them at 1e-6. Use the same near-zero boundary as the tree-analysis metrics so any
     // engine's arbitrary binary resolution is presented as one soft polytomy.
+    // Alan 12/4/26 - Raised from 1e-6 to 1e-5. IQ-TREE's final branch-length optimisation
+    // does not land exactly on its 1e-6 floor: it leaves these branches anywhere from 1.0e-6
+    // to ~5e-6 (on disk, 5,700 such internal edges in 191 advanced IQ-TREE jobs and 21,000 in
+    // Quick Tree jobs, against a few hundred in (5e-6, 1e-5]), and every one kept a drawn
+    // "0/27"-style label stacked on its neighbours (job fc2r). The test that decides it: a
+    // branch of length b on an alignment of L sites carries b*L expected substitutions, and
+    // 1e-5 on a 3,000-site alignment is 0.03, i.e. no site can support the split. Only an
+    // alignment past ~50,000 sites could hold a real split this short.
     // Alan 9/23/26 - This is the ONE definition of "effectively zero-length" in the viewer:
     // a branch at or below this numerical floor is treated as zero and contracted into a
     // polytomy (tip components and internal edges alike), and its support label is not drawn.
     // Anything longer is a real inferred split and is kept; weak ones are faded by support
     // instead. Must stay equal to NEAR_ZERO_BRANCH_LENGTH in tree_analysis_service.py, with the
     // same <= comparison, so the viewer and the review agree on what counts as zero.
-    const ZERO_LENGTH_POLYTOMY_EPSILON = 1e-6;
+    const ZERO_LENGTH_POLYTOMY_EPSILON = 1e-5;
     // Alan 9/23/26 - Screen length of the short connector drawn in front of a tip that sits
     // directly on a multifurcation with an effectively zero-length branch (see
     // _needsPolytomyConnector). Without it such a label touches the vertical backbone. It is a
@@ -109,7 +117,9 @@
     // parser can distinguish Pisolithus sp. 'AZ01' from Pisolithus sp. 'PNW01'.
     // Requiring a digit keeps ordinary unquoted "Genus sp. locality" labels
     // from being reinterpreted as provisional names.
-    const UNQUOTED_PROVISIONAL_CODE_RE = /\b([A-Z][A-Za-z-]+\s+sp\.?)\s+([A-Za-z][A-Za-z0-9.-]*\d[A-Za-z0-9.-]*)\b/g;
+    // Alan 12/3/26 - Never a UNITE species hypothesis: once "Russula_sp|SH1519650.08FU" displays
+    // as "Russula sp SH1519650.08FU", the code is a record number, not a provisional name.
+    const UNQUOTED_PROVISIONAL_CODE_RE = /\b([A-Z][A-Za-z-]+\s+sp\.?)\s+(?!SH[0-9]{6,8}\.[0-9]{2}FU\b)([A-Za-z][A-Za-z0-9.-]*\d[A-Za-z0-9.-]*)\b/g;
 
     // Danny Miller's provisional codes also travel with no "sp." at all ("OP028476 Hydnellum
     // PNW10 iNat65285395"). Same species as Hydnellum sp. 'PNW10', so display it that way.
@@ -118,12 +128,131 @@
     // tree_viewer_controller.js.
     const BARE_PROVISIONAL_CODE_RE = /(^|\s)([A-Z][a-z]{2,})\s+([A-Z]{2,4}\d{2,3})(?=\s|$)/g;
 
+    // Alan 12/3/26 - Public record numbers in a tip label, drawn as links that open in a new tab
+    // (_decorateRecordLinks) and used to decide when the MycoMap id can be hidden. Matched
+    // leftmost-first; on a tie the earlier pattern wins, so "SH1261222.10FU" is a UNITE species
+    // hypothesis rather than a GenBank "SH1261222", and a bare "MO123456" is a Mushroom Observer
+    // observation while "MO123456.1" (versioned) is a GenBank accession -- the rule
+    // record_accession() applies on the server. The GenBank shapes mirror
+    // fasta_utils.GENBANK_ACCESSION_RE rather than phylotree's looser menu parser, because here a
+    // false match puts a wrong link on every matching tip at once. No i flag: GenBank prefixes
+    // are capitals, and "ric12345" must never read as an accession.
+    const TIP_RECORD_LINK_PATTERNS = [
+        {
+            re: /\b[iI][nN][aA][tT](?:[uU][rR][aA][lL][iI][sS][tT])?\s*#?\s*([0-9]{5,12})\b/g,
+            url: id => `https://www.inaturalist.org/observations/${id}`,
+            title: id => `iNaturalist observation ${id}`
+        },
+        {
+            re: /\b(?:MO|[Mm]ushroom\s?[Oo]bserver)\s*#?\s*([0-9]{5,7})\b(?!\.[0-9])/g,
+            url: id => `https://mushroomobserver.org/obs/${id}`,
+            title: id => `Mushroom Observer observation ${id}`
+        },
+        {
+            re: /\b(SH[0-9]{6,8}\.[0-9]{2}FU)\b/g,
+            url: id => `https://unite.ut.ee/sh/${id}`,
+            title: id => `UNITE species hypothesis ${id}`
+        },
+        {
+            re: /\b(UDB[0-9]{6,9})\b/g,
+            url: id => `https://unite.ut.ee/bl_forw.php?nimi=${id}`,
+            title: id => `UNITE sequence ${id}`
+        },
+        {
+            // A standalone token only (group 1 is the separator before it): MycoMap sample codes
+            // such as "F12-MP13400341-1.v1" carry a GenBank-shaped "MP13400341" that is not one.
+            re: /(^|[\s|(,;:])((?:[A-Z][0-9]{5}|[A-Z]{2}[0-9]{6}|[A-Z]{2}[0-9]{8}|[A-Z]{2}_[0-9]{6}|[A-Z]{2}_[0-9]{8,9}|[A-Z]{4}[0-9]{8,10}|[A-Z]{6}[0-9]{9,11})(?:\.[0-9]+)?)(?:_[0-9]+)?(?=$|[\s|),;:/])/g,
+            leadGroup: 1,
+            idGroup: 2,
+            // Only in the run of record ids that opens a label ("iNat184477343 PP626475 ...",
+            // "OB998032 / OB998030 ..."). Later in a label a GenBank-shaped token is nearly always
+            // a voucher -- TU135101, LE254361, GG160815, WA162928 in real labels.
+            leadingOnly: true,
+            url: id => `https://www.ncbi.nlm.nih.gov/nuccore/${id}`,
+            title: id => `GenBank ${id}`
+        }
+    ];
+
+    // Alan 12/3/26 - Dikarya's own "MycoMap#<id>" prefix, one or more " / "-joined.
+    const LEADING_MYCOMAP_IDS_RE = /^((?:MycoMap#\S+\s*\/\s*)*MycoMap#\S+)\s+/;
+
+    // Alan 12/3/26 - Non-overlapping record-number spans in display text, left to right:
+    // [{start, end, url, title}]. `end` covers the whole token ("iNat # 366747623", not the digits).
+    function findTipRecordLinks(text) {
+        const links = [];
+        if (typeof text !== 'string' || !text) return links;
+        let position = 0;
+        while (position < text.length) {
+            let best = null;
+            for (const pattern of TIP_RECORD_LINK_PATTERNS) {
+                pattern.re.lastIndex = position;
+                const match = pattern.re.exec(text);
+                const start = match ? match.index + (pattern.leadGroup ? match[pattern.leadGroup].length : 0) : 0;
+                if (match && (!best || start < best.start)) best = { match, pattern, start };
+            }
+            if (!best) break;
+            const { match, pattern } = best;
+            const lead = pattern.leadGroup ? match[pattern.leadGroup].length : 0;
+            const id = match[pattern.idGroup || 1];
+            links.push({
+                start: match.index + lead,
+                end: match.index + match[0].length,
+                url: pattern.url(id),
+                title: pattern.title(id)
+            });
+            if (pattern.leadingOnly) links[links.length - 1].leadingOnly = true;
+            position = match.index + Math.max(1, match[0].length);
+        }
+        // Alan 12/3/26 - Drop a leading-only match that is not part of the opening run of ids
+        // (a MycoMap id on show counts as part of that run).
+        const separatorsOnly = /^[\s/|,;:()]*$/;
+        const leadingMycomap = text.match(LEADING_MYCOMAP_IDS_RE);
+        let runEnd = leadingMycomap ? leadingMycomap[0].length : 0;
+        let inRun = true;
+        return links.filter(link => {
+            inRun = inRun && separatorsOnly.test(text.slice(runEnd, link.start));
+            if (inRun) runEnd = link.end;
+            return inRun || !link.leadingOnly;
+        }).map(({ leadingOnly, ...link }) => link);
+    }
+
+    // Alan 12/3/26 - A MycoMap local hit's label starts with Dikarya's own "MycoMap#<id>"
+    // (several, " / "-joined, when observation dedup merged records). When the rest of the label
+    // names a public record -- an iNaturalist or Mushroom Observer observation, a GenBank
+    // accession, a UNITE record -- that number identifies the sequence and the MycoMap id is
+    // clutter, so it is not displayed. Display only: the saved tip name, and every lookup keyed
+    // on it (renames, provenance, the MycoMap sequence link), keeps the full label. MycoMap.org
+    // titles an unnamed hit "<sample> ric=14 - <its id>", so the label also ends in the same id
+    // again; that echo is dropped whether or not the prefix is.
+    function hideRedundantMycomapIds(name, { keepIds = false } = {}) {
+        const match = name.match(LEADING_MYCOMAP_IDS_RE);
+        if (!match) return name;
+        const ids = match[1].split('/').map(token => token.trim().replace(/^MycoMap#/, ''));
+        let rest = name.slice(match[0].length).replace(/\s+-\s+(\S+)\s*$/,
+            (whole, tail) => (ids.includes(tail) ? '' : whole));
+        if (!rest.trim()) return name;
+        return !keepIds && findTipRecordLinks(rest).length ? rest : `${match[1]} ${rest}`;
+    }
+
     // Alan 7/15/26 - Hide pipeline-only MAFFT and RiC annotations from tip labels while preserving stable tree IDs.
-    function cleanTipDisplayName(name) {
+    // Alan 12/3/26 - keepMycomapIds gives the form that still shows the MycoMap id, used when
+    // two tips on screen would otherwise read the same (_disambiguateTipLabel).
+    function cleanTipDisplayName(name, { keepMycomapIds = false } = {}) {
         if (typeof name !== 'string') return name;
-        return name
-            .replace(/^_R_/, '')
+        // Alan 12/3/26 - Hide a MycoMap id that a public record number in the same label makes redundant.
+        const unreversed = name.replace(/^_R_/, '');
+        return (keepMycomapIds ? hideRedundantMycomapIds(unreversed, { keepIds: true })
+                               : hideRedundantMycomapIds(unreversed))
             .replace(/\s+RiC(?:\s+\d+)?\s*$/i, '')
+            // Alan 12/3/26 - BOLD and UNITE records arrive "|"-delimited
+            // ("NOBAS927-15|Inocybe violacea|...|Norway|Ostfold|ITS"); show the fields
+            // space-separated. A run such as "Norway||ITS" (an empty field) is one space.
+            .replace(/\s*\|+\s*/g, ' ')
+            // Alan 12/3/26 - UNITE writes binomials with an underscore ("Inocybe_aphroditeana").
+            // Only a standalone Genus_species word is converted: a sample code or voucher that
+            // merely contains one ("ONT69-314-_B04_6126", "Agaricus_kerriganii_BRodriguez_BR319")
+            // keeps its underscores.
+            .replace(/(^|\s)([A-Z][a-z]+)_([a-z]+(?:-[a-z]+)?\.?)(?=\s|$)/g, '$1$2 $3')
             .replace(UNQUOTED_PROVISIONAL_CODE_RE, "$1 '$2'")
             .replace(BARE_PROVISIONAL_CODE_RE, "$1$2 sp. '$3'")
             .trim();
@@ -1113,6 +1242,15 @@
                 const data = n.data || n;
                 const isTip = !n.children || n.children.length === 0;
                 const displayName = isTip ? cleanTipDisplayName(data.name) : data.name;
+                // Alan 12/3/26 - Keep the form with the MycoMap id too, for the node styler to
+                // show when another tip on screen has the same shortened label.
+                if (isTip && typeof data.name === 'string' && !data.__mycomap_full) {
+                    const fullName = cleanTipDisplayName(data.name, { keepMycomapIds: true });
+                    if (fullName !== displayName) {
+                        data.__mycomap_full = fullName;
+                        data.__mycomap_short = displayName;
+                    }
+                }
                 if (typeof data.name === 'string' && displayName !== data.name) {
                     const originalName = data.name;
                     if (!data.__original_name) data.__original_name = originalName;
@@ -1895,6 +2033,10 @@
                 'transitions': false,
                 'node-styler': (element, node) => {
                     this._styleNode(element, node);
+                    // Alan 12/3/26 - Show the MycoMap id where two shown tips would read alike.
+                    this._disambiguateTipLabel(element, node);
+                    // Alan 12/3/26 - Link record numbers before the badges are appended to the label.
+                    this._decorateRecordLinks(element, node);
                     // Alan 9/24/26 - Re-add the type-specimen badge after phylotree rewrites the label.
                     this._decorateTypeSpecimen(element, node);
                     this._decorateDirtyRead(element, node);
@@ -2866,6 +3008,9 @@
                 if (Object.prototype.hasOwnProperty.call(renames, originalName)) {
                     // Alan 7/15/26 - Keep persisted rename labels free of pipeline-only MAFFT and RiC annotations too.
                     const displayName = cleanTipDisplayName(renames[originalName]);
+                    // Alan 12/3/26 - A renamed tip shows the user's text, never a swapped MycoMap form.
+                    delete data.__mycomap_full;
+                    delete data.__mycomap_short;
                     if (data.name !== displayName) {
                         data.name = displayName;
                         if (node.name !== undefined) node.name = displayName;
@@ -2897,7 +3042,9 @@
             // FAST: Iterate Array
             for (const n of this.allNodes) {
                 const name = n.data.name || "";
-                n.__search_match = name.toLowerCase().includes(term);
+                // Alan 12/3/26 - Also search the saved name, so a MycoMap id the label no longer shows still finds its tip.
+                const savedName = n.data.__original_name || "";
+                n.__search_match = name.toLowerCase().includes(term) || savedName.toLowerCase().includes(term);
             }
 
             this._updateNodeStylesOnly();
@@ -3063,6 +3210,10 @@
             clone.querySelectorAll('.clade-annotation-hit').forEach(hit => hit.remove());
             // Alan 10/5/26 - The dirty-read marker is a heuristic for the viewer, not a fact for a figure.
             clone.querySelectorAll('.dirty-read-badge, .dirty-read-title').forEach(el => el.remove());
+            // Alan 12/3/26 - Record-number links are a viewer affordance; a figure gets the plain text.
+            clone.querySelectorAll('a.tip-record-link').forEach(anchor => {
+                anchor.replaceWith(clone.ownerDocument.createTextNode(anchor.textContent));
+            });
             clone.querySelectorAll('title.type-specimen-title[data-type-text]').forEach(t => {
                 t.textContent = t.getAttribute('data-type-text');
                 t.removeAttribute('data-type-text');
@@ -3563,6 +3714,103 @@
             }
         }
 
+        // Alan 12/3/26 - Labels that lost their MycoMap id are compared among the tips actually on
+        // screen -- not pruned, not hidden by a sequence filter, not inside a collapsed clade --
+        // and two that would read the same both keep their ids, so they can be told apart. The
+        // set is computed once per draw pass: phylotree styles every node synchronously, so a
+        // microtask marks the end of the pass. Runs in the node styler, on the text drawNode has
+        // just written, so the label never paints in the wrong form first.
+        _ambiguousShortLabels() {
+            if (this._ambiguousLabelPass) return this._ambiguousLabelPass;
+            const counts = new Map();
+            for (const leaf of this._getLeafNodes()) {
+                if (leaf.notshown || leaf.hidden) continue;
+                let hiddenByCollapse = false;
+                for (let ancestor = leaf.parent; ancestor; ancestor = ancestor.parent) {
+                    if (ancestor.collapsed) { hiddenByCollapse = true; break; }
+                }
+                if (hiddenByCollapse) continue;
+                const data = leaf.data || leaf;
+                const shortName = data.__mycomap_short || data.name;
+                if (typeof shortName === 'string') counts.set(shortName, (counts.get(shortName) || 0) + 1);
+            }
+            const ambiguous = new Set([...counts].filter(([, count]) => count > 1).map(([name]) => name));
+            this._ambiguousLabelPass = ambiguous;
+            queueMicrotask(() => { this._ambiguousLabelPass = null; });
+            return ambiguous;
+        }
+
+        _disambiguateTipLabel(element, node) {
+            const data = node && (node.data || node);
+            if (!data || !data.__mycomap_full || (node.children && node.children.length)) return;
+            const wanted = this._ambiguousShortLabels().has(data.__mycomap_short)
+                ? data.__mycomap_full : data.__mycomap_short;
+            if (data.name !== wanted) {
+                data.name = wanted;
+                if (node.name !== undefined) node.name = wanted;
+            }
+            const group = element && typeof element.node === 'function' ? element.node() : null;
+            const label = group && group.querySelector ? group.querySelector('text.phylotree-node-text') : null;
+            if (label && label.childNodes.length === 1 && label.firstChild.nodeType === 3
+                && label.firstChild.data !== wanted && label.firstChild.data) {
+                label.firstChild.data = wanted;
+            }
+        }
+
+        // Alan 12/3/26 - Record numbers in a tip label (iNaturalist, Mushroom Observer, GenBank,
+        // UNITE, and a MycoMap id left on show) become <a> links that open in a new tab. Runs
+        // first in the node styler, on the plain text drawNode has just written, so the badges
+        // appended after it are untouched; a label that is not a lone text node was decorated
+        // already. The links carry no fill of their own, so selection and colour groups still
+        // paint the whole label, and no <title> (Firefox prints a <title> nested inside text).
+        // _buildExportClone unwraps them, so a figure is plain text as before.
+        _decorateRecordLinks(element, node) {
+            const group = element && typeof element.node === 'function' ? element.node() : null;
+            if (!group || !group.querySelector || (node && node.children && node.children.length)) return;
+            const label = group.querySelector('text.phylotree-node-text');
+            if (!label || label.childNodes.length !== 1 || label.firstChild.nodeType !== 3) return;
+            const text = label.firstChild.data;
+            const links = findTipRecordLinks(text);
+            // A MycoMap id still on show (no public number beside it) opens its MycoMap record
+            // through the same resolver as the tip menu's "Open sequence in MycoMap". A curator
+            // record ("MycoMap#df-...") has no public page, so it is left unlinked.
+            // Alan 12/3/26 - A tip whose label needed no cleanup has no __original_name; its own
+            // name is the saved one (MycoMap#266947 in job d73m was left unlinked).
+            // The resolver gets the saved name as-is (as the tip menu sends it); only the
+            // prefix test ignores MAFFT's _R_ marker.
+            const original = String(node?.data?.__original_name || node?.__original_name
+                || node?.data?.name || '');
+            const mycomapId = text.match(/^MycoMap#([0-9]+)\b/);
+            if (mycomapId && original.replace(/^_R_/, '').startsWith('MycoMap#') && window.JOB_ID
+                && !links.some(link => link.start < mycomapId[0].length)) {
+                links.unshift({
+                    start: 0,
+                    end: mycomapId[0].length,
+                    url: `/api/job/${encodeURIComponent(String(window.JOB_ID))}/tree/mycomap-sequence`
+                        + `?tip_name=${encodeURIComponent(original)}`
+                });
+            }
+            if (!links.length) return;
+            const fragment = document.createDocumentFragment();
+            let position = 0;
+            for (const link of links) {
+                if (link.start > position) fragment.appendChild(document.createTextNode(text.slice(position, link.start)));
+                const anchor = document.createElementNS(SVG_NS, 'a');
+                anchor.setAttribute('class', 'tip-record-link');
+                anchor.setAttribute('href', link.url);
+                // Safari before 16 reads only the SVG 1.1 spelling.
+                anchor.setAttributeNS('http://www.w3.org/1999/xlink', 'xlink:href', link.url);
+                anchor.setAttribute('target', '_blank');
+                anchor.setAttribute('rel', 'noopener noreferrer');
+                anchor.textContent = text.slice(link.start, link.end);
+                fragment.appendChild(anchor);
+                position = link.end;
+            }
+            if (position < text.length) fragment.appendChild(document.createTextNode(text.slice(position)));
+            label.textContent = '';
+            label.appendChild(fragment);
+        }
+
         // Alan 9/24/26 - Type-specimen tips get a bold label, a gold superscript "T" badge (the
         // usual taxonomic mark for type and ex-type material) and a hover title naming the type.
         // Called from the node styler, i.e. after every phylotree redraw: phylotree resets the
@@ -3707,8 +3955,15 @@
         // the Claude review renderer can tell a sequence the user can actually find from one
         // the model named but the tree does not contain.
         getTipNames() {
+            // Alan 12/3/26 - A tip whose label only lost display clutter (a hidden MycoMap id) is
+            // still known by its saved name too, which is the name the review was given.
             return this._getLeafNodes()
-                .map(node => String((node.data && node.data.name) || node.name || ''))
+                .flatMap(node => {
+                    const shown = String((node.data && node.data.name) || node.name || '');
+                    const saved = String((node.data && node.data.__original_name) || '');
+                    const cleaned = node.data && node.data.__mycomap_full === shown ? shown : cleanTipDisplayName(saved);
+                    return saved && saved !== shown && cleaned === shown ? [shown, saved] : [shown];
+                })
                 .filter(Boolean);
         }
 
@@ -3814,14 +4069,25 @@
         }
 
         // Alan 7/17/26 - Use multiple selected tips as context-menu prune targets, falling back to the right-clicked node.
-        _getContextPruneNodes(node) {
-            // Alan 7/17/26 - Limit bulk context pruning to terminal sequences, as requested for multi-tip selections.
-            const selectedLeaves = this.getSelectedNodes().filter((selectedNode) => {
-                // Alan 7/17/26 - A selected node is a pruneable sequence tip only when it has no children.
+        // Alan 12/3/26 - The selected tips a right-click acts on: the selection only when the
+        // clicked node is part of it, as in a file manager. Every menu action used to act on any
+        // selection wherever the click landed, so right-clicking one tip and choosing "Copy
+        // sequence name" copied a different, earlier-clicked tip (job d73m), and Prune could
+        // remove tips other than the one clicked. Rename already worked this way.
+        _getContextSelectedLeaves(node) {
+            const selectedNodes = this.getSelectedNodes();
+            const clickedId = this._getNodeId(node);
+            if (!clickedId || !selectedNodes.some(selected => this._getNodeId(selected) === clickedId)) return [];
+            return selectedNodes.filter((selectedNode) => {
                 const children = selectedNode?.children || selectedNode?.data?.children || [];
-                // Alan 7/17/26 - Keep only leaf nodes in the multi-tip target list.
                 return !children || children.length === 0;
             });
+        }
+
+        _getContextPruneNodes(node) {
+            // Alan 7/17/26 - Limit bulk context pruning to terminal sequences, as requested for multi-tip selections.
+            // Alan 12/3/26 - Only when the clicked node is one of the selected ones.
+            const selectedLeaves = this._getContextSelectedLeaves(node);
             // Alan 7/17/26 - Preserve the existing clicked-node behavior unless more than one tip is selected.
             return selectedLeaves.length > 1 ? selectedLeaves : [node];
         }
@@ -3875,10 +4141,8 @@
 
         // Alan 7/14/26 - Use visible selected leaf sequences for name copying, falling back to the right-clicked tip.
         _getContextSequenceNameNodes(node) {
-            const selectedLeaves = this.getSelectedNodes().filter((selectedNode) => {
-                const children = selectedNode?.children || selectedNode?.data?.children || [];
-                return !children || children.length === 0;
-            });
+            // Alan 12/3/26 - Copy the selection only when the clicked tip is part of it.
+            const selectedLeaves = this._getContextSelectedLeaves(node);
             const candidates = selectedLeaves.length ? selectedLeaves : [node];
             return candidates.filter((candidate) => {
                 const children = candidate?.children || candidate?.data?.children || [];
@@ -3923,9 +4187,8 @@
 
         // Alan 6/25/26 - Use selected iNaturalist tips when present, otherwise fall back to the right-clicked tip.
         _getContextInaturalistNumbers(node) {
-            const selectedNumbers = this._getSelectedLeafInaturalistNumbers();
-            if (selectedNumbers.length) return selectedNumbers;
-            if (this._getSelectedLeafCount() > 0) return [];
+            // Alan 12/3/26 - Use the selection only when the clicked tip is part of it.
+            if (this._getContextSelectedLeaves(node).length) return this._getSelectedLeafInaturalistNumbers();
             const number = this._getInaturalistObservationNumber(node);
             return number ? [number] : [];
         }
@@ -3944,12 +4207,11 @@
 
         // Alan 7/16/26 - Target eligible highlighted tips, falling back to the clicked tip only when nothing is highlighted.
         _getContextMycomapRecordNodes(node) {
-            const selectedLeaves = this.getSelectedNodes().filter((selectedNode) => {
-                const children = selectedNode?.children || selectedNode?.data?.children || [];
-                return (!children || children.length === 0) && Boolean(this._getMycomapRecordReference(selectedNode));
-            });
-            if (selectedLeaves.length) return selectedLeaves;
-            if (this._getSelectedLeafCount() > 0) return [];
+            // Alan 12/3/26 - Use the selection only when the clicked tip is part of it.
+            const contextLeaves = this._getContextSelectedLeaves(node);
+            if (contextLeaves.length) {
+                return contextLeaves.filter((selectedNode) => Boolean(this._getMycomapRecordReference(selectedNode)));
+            }
             return this._getMycomapRecordReference(node) ? [node] : [];
         }
 
@@ -4816,6 +5078,14 @@
                 // Only intercept Left Click without modifiers (simple select)
                 const isSimpleClick = event.button === 0 && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey;
 
+                // Ctrl/Cmd-click on a record link is the browser's open-in-new-tab, not a
+                // selection: keep it from phylotree's label handler and the node handler.
+                if (!isSimpleClick && (event.ctrlKey || event.metaKey)
+                    && target?.closest?.('a.tip-record-link')) {
+                    event.stopPropagation();
+                    return;
+                }
+
                 if (!isSimpleClick) return; // Let phylotree handle shift+click, etc.
 
                 // Alan 8/28/26 - Touch selection is handled from pointerup after movement is measured.
@@ -4836,6 +5106,20 @@
                     || recentTouchOnSameTarget) {
                     event.preventDefault();
                     event.stopPropagation();
+                    return;
+                }
+
+                // Alan 12/3/26 - A record-number link in a tip label opens its page in a new tab
+                // (the browser's default action, left alone) instead of selecting the tip or
+                // reaching phylotree's label handler. After the touch guard on purpose: on a
+                // touch screen a tap on a label stays the select/menu gesture it always was.
+                if (target?.closest?.('a.tip-record-link')) {
+                    event.stopPropagation();
+                    // Alan 12/3/26 - Do not leave the link focused once its tab is open: a focused
+                    // or visited SVG link is what browsers and dark-mode extensions restyle, and
+                    // one clicked MycoMap id was left drawn as a black box (job d73m).
+                    const anchor = target.closest('a.tip-record-link');
+                    setTimeout(() => anchor.blur?.(), 0);
                     return;
                 }
 
@@ -6340,6 +6624,18 @@
             this.cladeAnnotations = Array.isArray(annotations) ? annotations : [];
             this._renderCladeAnnotations();
             this._applySupportFading();
+            // Alan 12/3/26 - Refit now, as settleLayoutNow() does on load: an annotation added
+            // with N (job d9a0) sits right of labels already fitted to the pane, so without a
+            // refit it was drawn past the pane's edge until the next reload. Synchronous, so the
+            // tree narrows in the same frame the annotation appears.
+            if (this._fitCheckTimer) {
+                clearTimeout(this._fitCheckTimer);
+                this._fitCheckTimer = null;
+            }
+            if (this._runFitCheck()) {
+                this._renderCladeAnnotations();
+                this._applySupportFading();
+            }
         }
 
         // Alan 8/15/26 - Give the controller the current configuration for saving.

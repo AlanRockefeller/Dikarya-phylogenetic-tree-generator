@@ -42,6 +42,28 @@ def _read_git_head(git_dir: Path) -> str:
     return head
 
 
+def _source_edited_since_commit(base_dir: Path) -> bool:
+    """Is any Python file under app/ newer than the last move of HEAD?
+
+    The release names a commit, but a process runs the working tree. Workers
+    restarted five seconds before commit 39b0a93 ran that commit's code and
+    stamped every line with the commit before it. Compared by mtime because the
+    service account cannot run git on a repository it does not own: a commit
+    rewrites the branch's ref file and a checkout rewrites HEAD, so a source
+    file modified after both is not what the commit holds. It can be wrong the
+    other way only (a file restored to its committed content still reads as
+    edited). Once per process, like the release itself.
+    """
+    git_dir = base_dir / ".git"
+    head_file = git_dir / "HEAD"
+    committed_at = head_file.stat().st_mtime
+    head = head_file.read_text().strip()
+    if head.startswith("ref: "):
+        committed_at = max(committed_at, (git_dir / head[5:]).stat().st_mtime)
+    return any(path.stat().st_mtime > committed_at
+               for path in (base_dir / "app").rglob("*.py"))
+
+
 def _resolve_release(base_dir) -> str:
     configured = (
         os.environ.get("DIKARYA_RELEASE")
@@ -53,7 +75,13 @@ def _resolve_release(base_dir) -> str:
     try:
         head = _read_git_head(Path(base_dir) / ".git")
         if head:
-            return f"git:{head[:12]}"
+            try:
+                edited = _source_edited_since_commit(Path(base_dir))
+            except OSError:
+                edited = False
+            # "-dirty" as in `git describe --dirty`: this commit plus
+            # uncommitted edits to the code the process loaded.
+            return f"git:{head[:12]}" + ("-dirty" if edited else "")
     except OSError:
         pass
     return "unknown"
@@ -547,25 +575,138 @@ _UUID_LIKE_RE = re.compile(r"(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4
 # Anything after ? or # in a URL or absolute path is caller-supplied and may hold
 # OAuth codes, session state, or search text.
 _URL_QUERY_RE = re.compile(r"(?P<base>(?:[A-Za-z][\w+.-]*://|/)[^\s?#]*)[?#]\S*")
+_SCHEME_CHAR_RE = re.compile(r"[\w+.-]")
+_TOKEN_RE = re.compile(r"\S+")
+
+
+def _redact_token_query(match) -> str:
+    r"""One token's worth of _URL_QUERY_RE.sub(r"\g<base>?<redacted>"), in linear time.
+
+    The regex retried from every "/" and every letter of a scheme-like run, so
+    a token with no "?" or "#" ("a://a://...", "a/a/a/...") cost quadratic
+    time. Within one whitespace-free token its leftmost match starts at the
+    first "/" -- or, when that "/" ends a "scheme://", at the first letter of
+    the scheme -- and redacts from the first "?" or "#" after that start to
+    the end of the token, which is what this does directly.
+    """
+    token = match.group(0)
+    if "?" not in token and "#" not in token:
+        return token
+    slash = token.find("/")
+    if slash < 0:
+        return token
+    start = slash
+    if token.startswith("://", slash - 1):
+        run = slash - 1
+        while run > 0 and _SCHEME_CHAR_RE.match(token[run - 1]):
+            run -= 1
+        letter = next(
+            (i for i in range(run, slash - 1) if token[i].isascii() and token[i].isalpha()),
+            None,
+        )
+        if letter is not None:
+            start = letter
+    marks = [i for i in (token.find("?", start), token.find("#", start)) if i >= 0]
+    if not marks:
+        return token
+    return token[:min(marks)] + "?<redacted>"
 _JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}(?:\.[A-Za-z0-9_-]*)?")
 _OPAQUE_TOKEN_RE = re.compile(r"(?<![\w./-])[A-Za-z0-9_-]{32,}(?![\w./-])")
+_CREDENTIAL_KEYS = (
+    r"code|state|token|access[_-]?token|refresh[_-]?token|id[_-]?token|"
+    r"auth|authorization|api[_-]?key|apikey|client[_-]?secret|secret|"
+    r"password|passwd|pwd|session|sessionid|sid|signature|sig"
+)
+_CREDENTIAL_KEY_RE = re.compile(rf"(?i)(?:{_CREDENTIAL_KEYS})")
+
+
+def is_credential_name(name) -> bool:
+    """True when a parameter/field name is one whose value is a secret."""
+    return bool(_CREDENTIAL_KEY_RE.fullmatch(str(name or "").strip()))
+
+
+# Percent-escapes of letters, digits and the key/value separators are decoded
+# between two passes of the credential rules, so "pass%77ord=hunter2" and
+# "password%3Dhunter2" cannot slip a secret past them. Delimiters ("%26",
+# "%3F", "%3B", "%23") are deliberately left encoded: decoding them would split
+# a value the rules consume whole ("pass%77ord=a%26b" leaked "b"). A key right
+# after an escape ("x%3fpassword=") is recognised by _KEY_START instead. Other escapes stay as
+# they are, so the logged text still shows what was sent.
+_PERCENT_SAFE_RE = re.compile(r"%([0-9A-Fa-f]{2})")
+# Where a credential key may start: a word boundary, or right after a
+# percent-escape, whose last hex digit would otherwise defeat "\b".
+_KEY_START = r"(?:\b|(?<=%[0-9A-Fa-f]{2}))"
+
+
+def _decode_safe_percent_escapes(text: str) -> str:
+    def _decode(match):
+        char = chr(int(match.group(1), 16))
+        return char if (char.isascii() and (char.isalnum() or char in "=:_-")) else match.group(0)
+    return _PERCENT_SAFE_RE.sub(_decode, text) if "%" in text else text
+
+
 _CREDENTIAL_RES = (
+    # URL userinfo ("postgresql://user:secret@host/db"). First, so a key=value
+    # rule below cannot redact part of the userinfo and leave the rest. The
+    # userinfo cannot contain "/", "?" or "#", so an "@" later in a path or
+    # query never matches. The scheme may not contain "-" and may not follow a
+    # letter, digit, "+" or ".": with "\b" and "-" allowed, the match restarted
+    # after every "-" and 32 KiB of "a-a-a-..." took seconds to scan. A scheme
+    # after "-" ("1-https://u:p@h") or after a percent-escape ("%3fhttps://")
+    # is still found.
+    (re.compile(r"(?i)(?:(?<![a-z0-9+.])|(?<=%[0-9a-f]{2}))([a-z][a-z0-9+.]*://)[^\s/?#@\"<>]+@"),
+     r"\1<redacted>@"),
+    # JSON/repr style: '"password": "hunter 2"' or "'api_key': 'x'". The key may
+    # be quoted, and a quoted value is consumed whole, spaces included.
+    (re.compile(
+        rf"""(?i)(["']?){_KEY_START}({_CREDENTIAL_KEYS}|cookies?)\1\s*[=:]\s*"""
+        r"""(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')"""
+    ), r"\2=<redacted>"),
+    (re.compile(
+        rf"""(?i)(["']){_KEY_START}({_CREDENTIAL_KEYS})\1\s*[=:]\s*[^\s&;,'"<>]+"""
+    ), r"\2=<redacted>"),
     # "Authorization: Bearer <token>" -- the optional scheme word has to be
     # consumed too, or only the word "Bearer" is redacted and the token stays.
-    (re.compile(r"(?i)\bauthorization\s*[:=]\s*(?:[A-Za-z][\w-]*\s+)?[^\s,;'\"]+"),
+    (re.compile(rf"(?i){_KEY_START}authorization\s*[:=]\s*(?:[A-Za-z][\w-]*\s+)?[^\s,;'\"]+"),
      "authorization=<redacted>"),
     # "Cookie: a=1; b=2". Bounded to the cookie pairs: an unbounded ".*" here
     # swallowed the whole rest of the stack trace and destroyed the diagnostics.
-    (re.compile(r"(?i)\bcookies?\s*[:=]\s*[^\s,'\"]+(?:;\s*[^\s,'\"]+)*"), "cookie=<redacted>"),
-    (re.compile(r"(?i)\b(bearer|basic|token)\s+[A-Za-z0-9._~+/=-]{4,}"), r"\1 <redacted>"),
+    (re.compile(rf"(?i){_KEY_START}cookies?\s*[:=]\s*[^\s,;'\"]+(?:;\s*[^\s,;'\"]+)*"), "cookie=<redacted>"),
+    (re.compile(rf"(?i){_KEY_START}(bearer|basic|token)\s+[A-Za-z0-9._~+/=-]{{4,}}"), r"\1 <redacted>"),
     (re.compile(
-        r"(?i)\b(code|state|token|access[_-]?token|refresh[_-]?token|id[_-]?token|"
-        r"auth|authorization|api[_-]?key|apikey|client[_-]?secret|secret|"
-        r"password|passwd|pwd|session|sessionid|sid|signature|sig)"
+        rf"(?i){_KEY_START}({_CREDENTIAL_KEYS})"
         r"\s*[=:]\s*[^\s&;,'\"<>]+"
     ), r"\1=<redacted>"),
 )
 TELEMETRY_MAX_LENGTH = 2000
+
+
+def sanitize_log_text(value, max_length: int = 1000) -> str:
+    """Make user-submitted text safe to put on one log line, keeping it readable.
+
+    Alan 12/7/26 - Submitted text (labels, tip names, search terms, validation
+    messages that quote them) may be logged when it helps troubleshooting: only
+    the site owner reads these logs. What this still removes is what is unsafe
+    rather than private: control characters and line breaks, so a value cannot
+    forge a log line, and credentials, which are secrets wherever they appear.
+    Unlike sanitize_telemetry_text() it keeps query strings and nucleotide text.
+    """
+    text = "" if value is None else str(value)
+    text = _CONTROL_RE.sub("", text)
+    text = _WHITESPACE_RE.sub(" ", text)
+    text = _JWT_RE.sub("<redacted-jwt>", text)
+    # Redact before decoding as well as after: decoding "%3F" or "%26" can
+    # split a value the rules would have consumed whole ("u:p%3Fx@host",
+    # "password=a%26b"), and decoding first is what catches encoded keys.
+    for pattern, replacement in _CREDENTIAL_RES:
+        text = pattern.sub(replacement, text)
+    text = _decode_safe_percent_escapes(text)
+    for pattern, replacement in _CREDENTIAL_RES:
+        text = pattern.sub(replacement, text)
+    text = text.strip()
+    if len(text) > max_length:
+        text = text[:max_length] + f"...<+{len(text) - max_length} chars>"
+    return text
 
 
 def sanitize_telemetry_text(value, max_length: int = TELEMETRY_MAX_LENGTH) -> str:
@@ -582,8 +723,14 @@ def sanitize_telemetry_text(value, max_length: int = TELEMETRY_MAX_LENGTH) -> st
     text = "" if value is None else str(value)
     text = _CONTROL_RE.sub("", text)
     text = _WHITESPACE_RE.sub(" ", text)
-    text = _URL_QUERY_RE.sub(r"\g<base>?<redacted>", text)
+    text = _TOKEN_RE.sub(_redact_token_query, text)
     text = _JWT_RE.sub("<redacted-jwt>", text)
+    # Redact before decoding as well as after: decoding "%3F" or "%26" can
+    # split a value the rules would have consumed whole ("u:p%3Fx@host",
+    # "password=a%26b"), and decoding first is what catches encoded keys.
+    for pattern, replacement in _CREDENTIAL_RES:
+        text = pattern.sub(replacement, text)
+    text = _decode_safe_percent_escapes(text)
     for pattern, replacement in _CREDENTIAL_RES:
         text = pattern.sub(replacement, text)
     text = _SEQ_RE.sub(lambda match: f"<sequence:{len(match.group(0))}>", text)

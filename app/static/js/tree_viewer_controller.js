@@ -315,6 +315,12 @@ document.addEventListener('DOMContentLoaded', async () => {
     // everything below is escaped before it reaches the DOM and only a tiny,
     // fixed subset of Markdown is turned back into markup.
     let claudeReviewInFlight = false;
+    // Alan 11/18/26 - The review run currently waiting to retry, so closing the modal can
+    // cancel its countdown: { cancelled, wake }.
+    let claudeReviewRun = null;
+    // generated_at of the review last shown, so a Re-run that finds a review already
+    // running can tell that review's result from the saved one it is replacing.
+    let claudeReviewShownGeneratedAt = null;
 
     function escapeHtml(value) {
         return String(value ?? '')
@@ -372,6 +378,18 @@ document.addEventListener('DOMContentLoaded', async () => {
             <div class="flex items-center gap-3 text-gray-600 dark:text-gray-300 py-8 justify-center">
                 <i class="fas fa-circle-notch fa-spin text-journal-gold text-xl"></i>
                 <span class="text-sm">This usually takes under a minute.</span>
+            </div>`);
+    }
+
+    // Alan 11/18/26 - Shown while the viewer waits out a busy (503) or already-running (409)
+    // review before asking again by itself; the countdown is updated in place.
+    function renderClaudeReviewWaiting(title, detail, seconds) {
+        if (claudeReviewSubtitle) claudeReviewSubtitle.textContent = title;
+        setClaudeReviewBody(`
+            <div class="flex items-center gap-3 text-gray-600 dark:text-gray-300 py-8 justify-center text-center">
+                <i class="fas fa-hourglass-half text-journal-gold text-xl" aria-hidden="true"></i>
+                <span class="text-sm">${escapeHtml(detail)}
+                    Trying again in <span id="claude-review-countdown">${Math.max(0, Math.round(seconds))}</span> s.</span>
             </div>`);
     }
 
@@ -656,6 +674,37 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (!claudeReviewModal) return;
         claudeReviewModal.classList.add('hidden');
         document.body.classList.remove('overflow-hidden');
+        // Alan 11/18/26 - Closing the modal stops a pending automatic retry; a review
+        // already running on the server still finishes and is cached for next time.
+        if (claudeReviewRun) {
+            claudeReviewRun.cancelled = true;
+            claudeReviewRun.wake?.();
+        }
+    }
+
+    // Alan 11/18/26 - How long the viewer keeps waiting out "busy" answers on its own
+    // before giving the user the message instead. Reviews take 70-100 s each and two
+    // run at once, so a wait longer than this means something other than a queue.
+    const CLAUDE_REVIEW_MAX_WAIT_MS = 4 * 60 * 1000;
+
+    // Alan 11/18/26 - Sleep for `seconds`, updating the on-screen countdown; resolves
+    // false when the user closed the modal (run.cancelled) and true otherwise.
+    function waitForClaudeReviewRetry(run, seconds) {
+        return new Promise((resolve) => {
+            const endsAt = Date.now() + seconds * 1000;
+            const tick = setInterval(() => {
+                const countdown = document.getElementById('claude-review-countdown');
+                if (countdown) countdown.textContent = String(Math.max(0, Math.ceil((endsAt - Date.now()) / 1000)));
+            }, 1000);
+            const timer = setTimeout(() => finish(true), seconds * 1000);
+            function finish(completed) {
+                clearInterval(tick);
+                clearTimeout(timer);
+                run.wake = null;
+                resolve(completed && !run.cancelled);
+            }
+            run.wake = () => finish(false);
+        });
     }
 
     async function runClaudeReview({ refresh = false } = {}) {
@@ -668,12 +717,67 @@ document.addEventListener('DOMContentLoaded', async () => {
         renderClaudeReviewLoading();
         btnClaudeReviewClose?.focus();
 
+        // Alan 11/18/26 - On 2026-11-18 a user got "Claude is reviewing other trees" four
+        // times, clicked again, and was locked out by the per-minute limit with
+        // "Review failed: 429". A busy 503 and a duplicate 409 now carry Retry-After, and
+        // the viewer waits that long and asks again itself, showing a countdown.
+        const run = { cancelled: false, wake: null };
+        claudeReviewRun = run;
+        const giveUpAt = Date.now() + CLAUDE_REVIEW_MAX_WAIT_MS;
+        let askForRefresh = refresh;
+        // Set when a Re-run is answered "already running": the cache still holds the
+        // review being replaced until that run lands, so that one is not the answer.
+        let staleGeneratedAt = null;
         try {
-            const payload = await TreeEditActions.claudeReview(window.JOB_ID, { refresh });
-            renderClaudeReview(payload);
-        } catch (error) {
-            renderClaudeReviewError(error?.message || 'Unknown error.');
+            for (;;) {
+                try {
+                    const payload = await TreeEditActions.claudeReview(window.JOB_ID, { refresh: askForRefresh });
+                    if (staleGeneratedAt !== null && payload?.cached
+                        && payload.generated_at === staleGeneratedAt) {
+                        // Still the review being replaced: never present it as the re-run.
+                        if (run.cancelled) return;
+                        if (Date.now() + 15000 > giveUpAt) {
+                            renderClaudeReviewError('The re-run review has not finished yet. Try again in a few minutes.');
+                            return;
+                        }
+                        renderClaudeReviewWaiting('Review already running',
+                            'A review of this tree is already running; its result will appear here.', 15);
+                        if (!await waitForClaudeReviewRetry(run, 15)) return;
+                        renderClaudeReviewLoading();
+                        continue;
+                    }
+                    claudeReviewShownGeneratedAt = payload?.generated_at ?? null;
+                    renderClaudeReview(payload);
+                    return;
+                } catch (error) {
+                    const busy = error?.status === 503 && error.retryAfter;
+                    const duplicate = error?.status === 409 && error.retryAfter;
+                    // A duplicate's Retry-After is the lock's full lifetime; the running
+                    // review usually lands well before that, so check every 15 s.
+                    const waitSeconds = busy ? error.retryAfter : Math.min(error?.retryAfter || 0, 15);
+                    if (!(busy || duplicate) || run.cancelled || Date.now() + waitSeconds * 1000 > giveUpAt) {
+                        renderClaudeReviewError(error?.message || 'Unknown error.');
+                        return;
+                    }
+                    if (busy) {
+                        renderClaudeReviewWaiting('Waiting for Claude',
+                            'Claude is reviewing other trees right now. Your review will start automatically.',
+                            waitSeconds);
+                    } else {
+                        renderClaudeReviewWaiting('Review already running',
+                            'A review of this tree is already running; its result will appear here.',
+                            waitSeconds);
+                        // The running review will have cached the same result, so the
+                        // retry reads it rather than forcing a second review.
+                        if (askForRefresh) staleGeneratedAt = claudeReviewShownGeneratedAt;
+                        askForRefresh = false;
+                    }
+                    if (!await waitForClaudeReviewRetry(run, waitSeconds)) return;
+                    renderClaudeReviewLoading();
+                }
+            }
         } finally {
+            if (claudeReviewRun === run) claudeReviewRun = null;
             claudeReviewInFlight = false;
             btnClaudeReview?.removeAttribute('disabled');
             if (btnClaudeReviewRefresh) btnClaudeReviewRefresh.disabled = false;

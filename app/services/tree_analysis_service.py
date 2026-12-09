@@ -45,7 +45,7 @@ logger = logging.getLogger(__name__)
 
 # Bump when the prompt or the metric set changes in a way that would make a
 # stored review misleading. Cached reviews with a different version are ignored.
-REVIEW_SCHEMA_VERSION = 11
+REVIEW_SCHEMA_VERSION = 12
 
 CACHE_RELATIVE_PATH = Path("analysis") / "claude_review.json"
 
@@ -79,7 +79,10 @@ NOTEWORTHY_INTERNAL_GAP_PERCENT = 1.0
 # The tree viewer uses the same floor, with the same <= comparison, as
 # ZERO_LENGTH_POLYTOMY_EPSILON in tree_viewer_phylotree_v2.js: at or below it a
 # branch is contracted into a polytomy and gets no support label. Change both.
-NEAR_ZERO_BRANCH_LENGTH = 1e-6
+# 1e-5, not the builders' 1e-6 floor: IQ-TREE leaves its "zero" branches anywhere
+# up to ~5e-6 after final optimisation (see the viewer constant's comment), and
+# 1e-5 is still far below one substitution on any alignment Dikarya builds.
+NEAR_ZERO_BRANCH_LENGTH = 1e-5
 # How many worst-offender rows to name. Long enough to see a pattern, short
 # enough that the prompt stays compact on a 2000-tip tree.
 TOP_N = 12
@@ -163,6 +166,20 @@ class TreeAnalysisTimeout(TreeAnalysisUpstreamError):
 
 class TreeAnalysisUnavailable(TreeAnalysisError):
     """The feature is switched off or temporarily out of capacity (503)."""
+
+
+class TreeAnalysisBusy(TreeAnalysisUnavailable):
+    """Every review slot is in use (503 with Retry-After).
+
+    Split from TreeAnalysisUnavailable so the endpoint can tell the browser
+    when a slot is likely to free up. On 2026-11-18 a viewer that only said
+    "try again in a moment" got four 503s and then the per-client 429 from a
+    user clicking again; the viewer now waits and retries on its own.
+    """
+
+    def __init__(self, message: str, retry_after_seconds: int):
+        super().__init__(message)
+        self.retry_after_seconds = max(1, int(retry_after_seconds))
 
 
 class TreeAnalysisRateLimited(TreeAnalysisUnavailable):
@@ -3485,6 +3502,31 @@ class _FingerprintLock:
             logger.warning("Could not release Claude review fingerprint lock")
 
 
+# A review holds its slot for about this long (a 119-tip review took 96 s, most
+# take 70-90 s). Used only to tell a refused browser when to ask again.
+TYPICAL_REVIEW_SECONDS = 90
+BUSY_RETRY_MIN_SECONDS = 10
+BUSY_RETRY_MAX_SECONDS = 60
+
+
+def _busy_retry_after_seconds(client: Any, now: float) -> int:
+    """Seconds until the oldest running review is expected to finish.
+
+    That review's slot is the next to free up. Bounded both ways: a review that
+    has run past the typical time could finish any moment, and a guess is never
+    worth making a user wait a full minute between checks. Never raises -- it
+    is called while refusing a request and must not turn the refusal into an
+    unlimited pass through _acquire_slot's Redis-failure branch.
+    """
+    try:
+        oldest = client.zrange(SLOT_REGISTRY_KEY, 0, 0, withscores=True)
+        started = float(oldest[0][1]) if oldest else now
+        expected = started + TYPICAL_REVIEW_SECONDS - now
+    except Exception:
+        expected = BUSY_RETRY_MIN_SECONDS
+    return int(max(BUSY_RETRY_MIN_SECONDS, min(BUSY_RETRY_MAX_SECONDS, expected)))
+
+
 def _acquire_slot() -> Optional[_Slot]:
     """Take one of the global review slots, or raise if they are all in use.
 
@@ -3522,8 +3564,9 @@ def _acquire_slot() -> Optional[_Slot]:
         held = int(pipeline.execute()[2])
         if held > limit:
             client.zrem(SLOT_REGISTRY_KEY, token)
-            raise TreeAnalysisUnavailable(
-                "Claude is reviewing other trees right now. Try again in a moment."
+            raise TreeAnalysisBusy(
+                "Claude is reviewing other trees right now. Try again in a moment.",
+                _busy_retry_after_seconds(client, now),
             )
         return _Slot(key=SLOT_REGISTRY_KEY, token=token, client=client)
     except TreeAnalysisUnavailable:

@@ -1,0 +1,137 @@
+{#- Dikarya's own 404 / 500 / 503 page (app/error_pages.py).
+
+    Deliberately standalone: it must render while PostgreSQL is down (that is
+    what a 503 here usually means), so it does not extend a layout, does not
+    render the site shell (whose My Jobs badge queries the database) and calls
+    no url_for() that could itself fail inside an error handler. Static assets
+    are served by nginx directly, so they load even then.
+
+    The nginx 502/504 page, static/errors/unavailable.html, is the same design
+    by hand (nginx cannot render Jinja); change the two together.
+
+    kind: "not_found" | "server_error" | "unavailable" (database) | "busy" -#}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    {% include 'partials/site_theme.html' %}
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="robots" content="noindex">
+    <title>{{ title }} — Dikarya</title>
+    <link rel="icon" type="image/png" href="/static/favicon.ico/favicon-96x96.png" sizes="96x96">
+    <link rel="stylesheet" href="/static/vendor/display-fonts.css">
+    <link rel="stylesheet" href="/static/vendor/journal-fonts.css">
+    <link rel="stylesheet" href="/static/css/error_pages.css?v=5">
+</head>
+<body{% if kind == 'not_found' %} class="ep-404"{% endif %}{% if kind == 'unavailable' %} data-wait-for-health="1" data-retry-after="{{ retry_after or 20 }}"{% endif %}>
+    <header class="ep-top">
+        <a class="ep-brand" href="/">Dikarya<span>.</span></a>
+    </header>
+
+    <main class="ep-main{% if kind == 'not_found' %} ep-main-404{% endif %}">
+        {% if kind == 'not_found' %}
+        {#- An interactive dark-field simulation of a clamp-forming basidiomycete
+            (static/js/mycelium_sim.js). Everything inside is drawn and wired by
+            that script; without it the stage is just an empty dark panel. -#}
+        <div class="myco" id="myco-stage">
+            <canvas class="myco-field" id="myco-field" tabindex="0" role="img"
+                    aria-label="Interactive simulation of fungal hyphae growing under a dark-field microscope. Press Enter to inoculate a spore."></canvas>
+            <div class="myco-hud">
+                <p class="myco-readout"><span class="myco-mode">Dark field</span> <span id="myco-clock">t + 0 min</span></p>
+                <p class="myco-readout myco-stats" id="myco-stats"></p>
+            </div>
+            <div class="myco-controls" role="toolbar" aria-label="Simulation controls">
+                <span class="myco-label">Inoculate</span>
+                <button type="button" class="myco-btn" data-type="0" aria-pressed="true"><i class="myco-dot myco-dot-0" aria-hidden="true"></i>A1B1</button>
+                <button type="button" class="myco-btn" data-type="1" aria-pressed="false"><i class="myco-dot myco-dot-1" aria-hidden="true"></i>A2B2</button>
+                <button type="button" class="myco-btn" data-action="pause" aria-pressed="false">Pause</button>
+                <button type="button" class="myco-btn" data-action="speed" aria-label="Simulation speed">1×</button>
+                <button type="button" class="myco-btn" data-action="fluor" aria-pressed="true">Fluorescence</button>
+                <button type="button" class="myco-btn" data-action="reset">New slide</button>
+            </div>
+            <div class="myco-scale" aria-hidden="true"><span class="myco-scale-bar"></span>100 µm</div>
+            <p class="myco-ticker" id="myco-ticker" role="status" aria-live="polite">Click the field to inoculate a spore. Click a hypha to follow its tip.</p>
+            <figure class="myco-loupe-wrap" aria-hidden="true">
+                <canvas class="myco-loupe" id="myco-loupe"></canvas>
+                <figcaption>
+                    <span class="myco-loupe-head"><span>×6 · <span id="myco-track">tracking</span></span><span class="myco-loupe-scale"><span class="myco-scale-bar"></span>10 µm</span></span>
+                    <span class="myco-caption" id="myco-caption">Spores germinating…</span>
+                </figcaption>
+            </figure>
+        </div>
+        {% endif %}
+        <section class="ep-card" aria-labelledby="ep-title">
+            {% if kind == 'server_error' %}
+            <svg class="ep-art" viewBox="0 0 300 175" role="img" aria-label="A tree cracked at its root">
+                <path class="br" d="M20 85 H34 M46 85 H60 M60 45 V125 M60 125 H150 M150 105 V145 M150 105 H250 M150 145 H250"/>
+                <path class="crack" d="M34 72 L42 82 L36 88 L46 98"/>
+                <circle class="tip" cx="250" cy="105" r="6"/>
+                <circle class="tip" cx="250" cy="145" r="6"/>
+                <g class="slump">
+                    <path class="br" d="M60 45 H130 M130 25 V65 M130 25 H250 M130 65 H250"/>
+                    <circle class="tip" cx="250" cy="25" r="6"/>
+                    <circle class="tip" cx="250" cy="65" r="6"/>
+                </g>
+            </svg>
+            {% elif kind != 'not_found' %}
+            <svg class="ep-art" viewBox="0 0 300 175" role="img" aria-label="A tree drawing itself in">
+                <path class="br draw" d="M20 85 H60 V45 H130 V25 H250"/>
+                <path class="br draw d2" d="M60 85 V125 H150 V105 H250"/>
+                <path class="br draw d2" d="M130 45 V65 H250"/>
+                <path class="br draw d3" d="M150 125 V145 H250"/>
+                <circle class="tip pop" cx="250" cy="25" r="6"/>
+                <circle class="tip pop" cx="250" cy="65" r="6"/>
+                <circle class="tip pop" cx="250" cy="105" r="6"/>
+                <circle class="tip pop" cx="250" cy="145" r="6"/>
+            </svg>
+            {% endif %}
+
+            <p class="ep-code">{{ status }} · {{ code_label }}</p>
+            <h1 class="ep-title" id="ep-title">{{ title }}</h1>
+            {% for paragraph in paragraphs %}
+            <p class="ep-text">{{ paragraph }}</p>
+            {% endfor %}
+
+            {% if kind == 'not_found' %}
+            <ul class="myco-legend">
+                <li><i class="myco-dot myco-dot-0"></i><i class="myco-dot myco-dot-1"></i>Nuclei of two compatible mating types, A1B1 and A2B2</li>
+                <li><i class="myco-swatch myco-swatch-mono"></i>Monokaryon: one nucleus per cell, simple septa</li>
+                <li><i class="myco-swatch myco-swatch-dk"></i>Dikaryon: a nuclear pair per cell, clamp connections</li>
+                <li><i class="myco-dot myco-dot-gold"></i><i class="myco-dot myco-dot-septin"></i>Spitzenkörper and Cla4 (gold), septin rings (cyan)</li>
+            </ul>
+            <p class="myco-cite">Hyphae grow only at their tips, branch behind septa and fuse where they meet; compatible monokaryons exchange nuclei and the dikaryon grows clamps. Clamp formation and nuclear behaviour follow the live imaging of <i>Coprinopsis cinerea</i> in <a href="https://doi.org/10.1038/s41598-023-37115-y" rel="noopener">Sci.&nbsp;Rep. 13, 10132 (2023)</a>.</p>
+            {% endif %}
+
+            {% if kind == 'unavailable' %}
+            <p class="ep-status" id="ep-status" role="status" aria-live="polite"></p>
+            {% endif %}
+
+            {% if request_id and kind != 'not_found' %}
+            <div class="ep-ref">
+                <span>Error ID <code>{{ request_id }}</code></span>
+                <button type="button" class="ep-copy" data-copy="{{ request_id }}">Copy</button>
+            </div>
+            {% endif %}
+
+            <div class="ep-actions">
+                {% if kind != 'not_found' %}
+                <button type="button" class="ep-btn ep-btn-primary" data-reload>Try again</button>
+                <a class="ep-btn" href="/tree">Tree Builder</a>
+                {% else %}
+                <a class="ep-btn ep-btn-primary" href="/tree">Tree Builder</a>
+                {% endif %}
+                <a class="ep-btn" href="/user/jobs">My Jobs</a>
+                {% if kind == 'server_error' %}
+                <a class="ep-btn" href="/contact">Report it</a>
+                {% else %}
+                <a class="ep-btn" href="/">Home</a>
+                {% endif %}
+            </div>
+        </section>
+    </main>
+
+    <footer class="ep-foot">Dikarya · fungal phylogenetics</footer>
+    <script src="/static/js/error_pages.js?v=4"></script>
+    {% if kind == 'not_found' %}<script src="/static/js/mycelium_sim.js?v=2"></script>{% endif %}
+</body>
+</html>

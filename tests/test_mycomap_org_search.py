@@ -64,11 +64,11 @@ def test_local_search_submits_single_query_and_preserves_full_import_metadata(se
     )
     search.submit.assert_called_once_with(
         "submit", method="POST", authenticated=True, deadline=140,
-        body={"type": "sequence", "input": QUERY, "limit": 250, "localOnly": True},
+        body={"type": "sequence", "input": QUERY, "limit": 250, "localOnly": False},
     )
     assert search.clock.waits == [2]
     search.fetch.assert_called_once_with(
-        "1234", include_ncbi=False, include_local=True, time_budget=38,
+        "1234", include_ncbi=True, include_local=True, time_budget=38,
     )
     assert result["sequences"][0]["mycomap_sequence_id"] == "42"
     assert result["sequences"][0]["query_cover"] == 100
@@ -82,7 +82,7 @@ def test_local_search_submits_single_query_and_preserves_full_import_metadata(se
 def test_accession_uses_genbank_query_without_resolving_or_mutating_sequence_record(search):
     org.search_from_query("  or807397.1  ", max_sequences=5)
     assert search.submit.call_args.kwargs["body"] == {
-        "type": "genbank", "input": "OR807397.1", "limit": 50, "localOnly": True,
+        "type": "genbank", "input": "OR807397.1", "limit": 50, "localOnly": False,
     }
 
 
@@ -139,11 +139,18 @@ def test_failed_or_unpublished_results_are_not_empty_success(search, status):
     search.fetch.assert_not_called()
 
 
-@pytest.mark.parametrize("field", ["errors", "pending_sources", "failed_sources"])
+@pytest.mark.parametrize("field", ["pending_sources", "failed_sources"])
 def test_failed_final_result_fetch_never_becomes_empty_success(search, field):
     search.result[field] = ["local"]
     with pytest.raises(org.OrgResultError):
         org.search_from_query(QUERY)
+
+
+def test_any_error_fails_a_local_only_search(search):
+    search.result["errors"] = ["local"]
+    with pytest.raises(org.OrgResultError):
+        org.search_from_query(QUERY, include_ncbi=False)
+    assert search.submit.call_args.kwargs["body"]["localOnly"] is True
 
 
 def test_polling_stops_at_shared_deadline(search):
@@ -165,7 +172,7 @@ def test_submission_and_result_fetch_share_poll_budget(search):
     search.submit.side_effect = submit
     org.search_from_query(QUERY, time_budget=20)
     search.fetch.assert_called_once_with(
-        "1234", include_ncbi=False, include_local=True, time_budget=15,
+        "1234", include_ncbi=True, include_local=True, time_budget=15,
     )
 
 
@@ -196,3 +203,83 @@ def test_submission_auth_refusal_suggests_available_ncbi_search(monkeypatch):
     with pytest.raises(org.OrgResultError, match="use NCBI BLAST") as caught:
         org._read("submit", method="POST", authenticated=True, body={})
     assert caught.value.retryable is False
+
+
+LOCAL_DONE = {"status": "complete", "has_results": True}
+
+
+def test_search_waits_for_ncbi_half_when_it_is_quick(search):
+    search.statuses.side_effect = [
+        {"status": "processing", "local": LOCAL_DONE, "ncbi": {"status": "running"}},
+        {"status": "processing", "local": LOCAL_DONE, "ncbi": {"status": "queued", "queue_position": 2}},
+        {"status": "complete", "local": LOCAL_DONE, "ncbi": {"status": "complete", "has_results": True}},
+    ]
+    org.search_from_query(QUERY, time_budget=200)
+    assert search.statuses.call_count == 3
+    assert search.fetch.call_args.kwargs["include_ncbi"] is True
+
+
+def test_slow_ncbi_half_returns_local_hits_and_reports_it_pending(search, monkeypatch):
+    monkeypatch.setattr(org, "SEARCH_NCBI_WAIT_SECONDS", 5)
+    search.statuses.return_value = {
+        "status": "processing", "local": LOCAL_DONE, "ncbi": {"status": "running"},
+    }
+    search.result["pending_sources"] = ["ncbi"]
+    result = org.search_from_query(QUERY, time_budget=200)
+    assert search.clock.now - 100 <= 6
+    assert result["pending_sources"] == ["ncbi"]
+    assert [hit["hit_source"] for hit in result["sequences"]] == ["local"]
+
+
+def test_ncbi_wait_leaves_the_fetch_reserve(search, monkeypatch):
+    monkeypatch.setattr(org, "SEARCH_FETCH_RESERVE_SECONDS", 60)
+    search.statuses.return_value = {
+        "status": "processing", "local": LOCAL_DONE, "ncbi": {"status": "running"},
+    }
+    search.result["pending_sources"] = ["ncbi"]
+    org.search_from_query(QUERY, time_budget=90)
+    assert search.fetch.call_args.kwargs["time_budget"] >= 60
+
+
+def test_failed_ncbi_half_keeps_the_local_hits(search):
+    search.statuses.return_value = {
+        "status": "failed", "local": LOCAL_DONE,
+        "ncbi": {"status": "failed", "has_results": False},
+    }
+    search.result["failed_sources"] = ["ncbi"]
+    search.result["errors"] = ["ncbi BLAST failed on MycoMap.org"]
+    result = org.search_from_query(QUERY)
+    assert result["local_count"] == 1
+
+
+def test_hit_limit_applies_to_each_source(search):
+    search.result["sequences"] = [
+        {"name": "n1", "identity": 99, "hit_source": "ncbi"},
+        {"name": "n2", "identity": 98, "hit_source": "ncbi"},
+        {"name": "l1", "identity": 97, "hit_source": "local"},
+        {"name": "l2", "identity": 96, "hit_source": "local"},
+    ]
+    result = org.search_from_query(QUERY, max_sequences=1)
+    assert [hit["name"] for hit in result["sequences"]] == ["n1", "l1"]
+    assert (result["ncbi_count"], result["local_count"]) == (1, 1)
+
+
+def test_ncbi_follow_up_reads_only_the_ncbi_half(search):
+    search.result["sequences"] = [
+        {"name": "n1", "identity": 99, "hit_source": "ncbi"},
+        {"name": "low", "identity": 80, "hit_source": "ncbi"},
+    ]
+    result = org.ncbi_search_results("1234", min_identity=90, max_sequences=50, time_budget=60)
+    search.fetch.assert_called_once_with(
+        "1234", include_ncbi=True, include_local=False, time_budget=60,
+    )
+    assert [hit["name"] for hit in result["sequences"]] == ["n1"]
+    assert result["result_url"] == "https://mycomap.org/mycoblast/1234"
+    search.submit.assert_not_called()
+
+
+@pytest.mark.parametrize("result_id", ["", "0", "../1", "12a", "1" * 13, None, 5.5])
+def test_ncbi_follow_up_refuses_malformed_ids(search, result_id):
+    with pytest.raises(org.OrgResultError):
+        org.ncbi_search_results(result_id)
+    search.fetch.assert_not_called()

@@ -60,6 +60,8 @@ class JobStatusClient {
             overviewFeed: document.getElementById('overview-feed'),
             terminalContent: document.getElementById('terminal-content'),
             viewTreeBtn: document.getElementById('view-tree-btn'),
+            // Alan 11/18/26 - Second View button, inside the current-step card at the top of the page.
+            viewTreeTopBtn: document.getElementById('view-tree-top-btn'),
             errorPanel: document.getElementById('error-panel'),
         };
 
@@ -772,26 +774,59 @@ class JobStatusClient {
     renderQueuePosition(info) {
         const el = this.elements.queuePosition;
         if (!el) return;
-        let text = '';
-        if (info && info.state === 'waiting' && Number.isFinite(info.position)) {
-            const lane = info.lane === 'bulk' ? 'bulk queue' : 'queue';
-            const ahead = info.position - 1;
-            if (ahead === 0) {
-                text = `Next in line in the ${lane}.`;
-            } else {
-                text = `Position ${info.position.toLocaleString()} of `
-                    + `${Number(info.queue_length || info.position).toLocaleString()} in the ${lane}: `
-                    + `${ahead.toLocaleString()} job${ahead === 1 ? '' : 's'} ahead of this one.`;
-            }
-            if (info.lane === 'bulk') {
-                text += ' Bulk jobs run one at a time on their own worker, so single trees are not held up by them.';
-            }
-        } else if (info && info.state === 'scheduled') {
-            text = 'Waiting for an outside service (such as MycoMap BLAST) to finish. '
+        this._queueInfo = info || null;
+        const text = this._queuePositionText(this._queueInfo);
+        // Only touch the DOM on a real change: the element is aria-live.
+        if (el.textContent !== text) el.textContent = text;
+        el.classList.toggle('hidden', !text);
+
+        // Alan 12/6/26 - "running for N min" ages while the stream is silent
+        // (it only re-sends on change), so re-render once a minute while waiting.
+        const waiting = !!(info && info.state === 'waiting');
+        if (waiting && !this._queueTicker) {
+            this._queueTicker = setInterval(() => this.renderQueuePosition(this._queueInfo), 30000);
+        } else if (!waiting && this._queueTicker) {
+            clearInterval(this._queueTicker);
+            this._queueTicker = null;
+        }
+    }
+
+    // Alan 12/6/26 - Say what is running ahead and why the long-run queue is
+    // serial; the old "single trees are not held up" line was wrong for
+    // RAxML/MrBayes, which always go to that queue.
+    _queuePositionText(info) {
+        if (info && info.state === 'scheduled') {
+            return 'Waiting for an outside service (such as MycoMap BLAST) to finish. '
                 + 'This job rejoins the queue automatically when it is ready, at the back of the line.';
         }
-        el.textContent = text;
-        el.classList.toggle('hidden', !text);
+        if (!(info && info.state === 'waiting' && Number.isFinite(info.position))) return '';
+
+        const bulk = info.lane === 'bulk';
+        const lane = bulk ? 'long-run queue' : 'queue';
+        const ahead = info.position - 1;
+        let text = ahead === 0
+            ? `Queued: next in line in the ${lane}.`
+            : `Queued: position ${info.position.toLocaleString()} of `
+                + `${Number(info.queue_length || info.position).toLocaleString()} in the ${lane}, `
+                + `${ahead.toLocaleString()} job${ahead === 1 ? '' : 's'} waiting ahead of this one.`;
+
+        const running = Number(info.running);
+        if (running > 0) {
+            text += ` ${running === 1 ? '1 job is' : `${running.toLocaleString()} jobs are`} running on it now`;
+            const since = info.running_since ? Date.parse(info.running_since) : NaN;
+            if (Number.isFinite(since)) {
+                const minutes = Math.max(0, Math.floor((Date.now() - since) / 60000));
+                const span = minutes < 60 ? `${minutes} min`
+                    : `${Math.floor(minutes / 60)} h ${minutes % 60} min`;
+                text += minutes < 1 ? ' (started under a minute ago)' : ` (started ${span} ago)`;
+            }
+            text += '.';
+        }
+        if (bulk) {
+            text += ' RAxML-NG and MrBayes trees and batch imports share this queue and run one at a time,'
+                + ' so this job starts when the ones ahead finish. It keeps its place if you close this page.';
+        }
+        return text;
     }
 
     _noteActivity() {
@@ -935,6 +970,12 @@ class JobStatusClient {
         card.className = 'current-step-card completed';
         this.elements.currentStepName.textContent = 'Pipeline Complete';
         this.elements.currentStepDetail.textContent = 'Ready to view results';
+        // Alan 11/18/26 - A visitor returning to a finished job is not redirected, and the
+        // View button sits at the foot of the page, far below the fold on a phone (one
+        // visitor reopened this page twice and never reached the tree). Offer it in this
+        // card too, and open the card even when the job's step details have expired.
+        card.style.display = 'block';
+        if (this.elements.viewTreeTopBtn) this.elements.viewTreeTopBtn.style.display = '';
 
         // Enable View Tree button
         const btn = this.elements.viewTreeBtn;

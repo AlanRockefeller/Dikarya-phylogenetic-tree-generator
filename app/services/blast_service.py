@@ -69,6 +69,58 @@ def _forget_pending():
             logger.warning("event=blast.resume_cleanup_failed")
 
 
+class BlastSearchInProgress(TimeoutError):
+    """An identical search held the lock for longer than this call could wait."""
+
+
+# Alan 11/29/26 - A second request for a search already running (the page was
+# reloaded mid-search and BLAST clicked again) used to fail at once with
+# "NCBI BLAST did not finish in time. NCBI is busy right now", while the first
+# search ran on unseen and finished with nobody listening (2026-11-23: three
+# instant 504s, then the user gave up on NCBI BLAST). It now waits for the
+# first one: when that finishes the result is in the cache, and when it runs
+# out of time its RID is saved, so this call reads the cache or resumes it.
+# The wait leaves this much of the caller's budget for that read or resume.
+SEARCH_LOCK_RESERVE_SECONDS = 20
+SEARCH_LOCK_POLL_SECONDS = 1.0
+
+
+def _acquire_search_lock(lock, max_wait: Optional[float]) -> Optional[float]:
+    """Take the exclusive lock, waiting for an identical search to release it.
+
+    Returns the seconds spent waiting, or None if the lock stayed held for the
+    whole allowance (the caller's budget less the reserve, or the worker's
+    BLAST_MAX_WAIT_SECONDS when there is no budget).
+    """
+    started = time.monotonic()
+    allowance = (BLAST_MAX_WAIT_SECONDS if max_wait is None
+                 else max(0.0, float(max_wait) - SEARCH_LOCK_RESERVE_SECONDS))
+    logged = False
+    while True:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            waited = time.monotonic() - started
+            if logged:
+                logger.info("event=blast.lock_acquired waited_s=%.1f", waited)
+            return waited
+        except BlockingIOError:
+            pass
+        if time.monotonic() - started >= allowance:
+            logger.info("event=blast.lock_wait_expired waited_s=%.1f",
+                        time.monotonic() - started)
+            return None
+        if not logged:
+            logger.info("event=blast.lock_waiting An identical search is running; waiting for it")
+            logged = True
+        time.sleep(SEARCH_LOCK_POLL_SECONDS)
+
+
+def _note_search_resumable():
+    from flask import g, has_request_context
+    if has_request_context():
+        g.blast_can_resume = True
+
+
 def _serialized_search(function):
     @wraps(function)
     def run(query, config, *args, **kwargs):
@@ -89,10 +141,24 @@ def _serialized_search(function):
         with os.fdopen(fd, "r+") as lock:
             if not existed:
                 os.fchmod(lock.fileno(), default_file_mode())
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError as exc:
-                raise TimeoutError("This BLAST search is already being checked. Please try again shortly.") from exc
+            if "max_wait" in kwargs:
+                max_wait = kwargs["max_wait"]
+            else:
+                max_wait = args[3] if len(args) > 3 else None
+            waited = _acquire_search_lock(lock, max_wait)
+            if waited is None:
+                # The earlier search saves its RID, so the next try resumes it.
+                _note_search_resumable()
+                raise BlastSearchInProgress(
+                    "This same BLAST search is already running (started earlier, "
+                    "perhaps before the page was reloaded)."
+                )
+            if waited and max_wait is not None:
+                # One budget for the whole call, wait included (nginx gives up at 300s).
+                if "max_wait" in kwargs:
+                    kwargs["max_wait"] = max(1.0, max_wait - waited)
+                else:
+                    args = args[:3] + (max(1.0, max_wait - waited),) + args[4:]
             state = {}
             try:
                 saved = json.loads(path.read_text())
@@ -109,9 +175,25 @@ def _serialized_search(function):
     return run
 
 
+# Alan 12/1/26 - A search NCBI has not answered within one full request
+# (BLAST_REQUEST_MAX_WAIT_SECONDS) does not come back. All 10 RIDs resumed
+# from 2026-10-30 to 2026-11-30 stayed WAITING for good (GVN547SW016 was still
+# WAITING 4.5 h after submission), while the slowest of 82 successful searches
+# took 103 s. Every "Continue NCBI BLAST" click on such a RID cost the user
+# another 240 s, so a RID older than this is dropped and the search resubmitted.
+STALE_BLAST_RID_SECONDS = 300
+
+
 def _submit_or_resume(submit):
     context = _pending_search.get()
     state = context[1] if context else {}
+    if state.get("rid"):
+        age = time.time() - float(state.get("created_at") or 0)
+        # A RID NCBI already called READY stays resumable until its results
+        # are fetched and cached; only a search still WAITING goes stale.
+        if age > STALE_BLAST_RID_SECONDS and not state.get("ready"):
+            logger.info("event=blast.rid_abandoned rid=%s age_s=%d", state["rid"], age)
+            state.clear()
     if state.get("rid"):
         rid = state["rid"]
         wait = max(0, float(state.get("next_poll_at", 0)) - time.time())
@@ -353,6 +435,9 @@ def blast_from_sequence(seq: str, config: Config, min_identity: float = 90.0,
         logger.info(f"BLAST finished. Found {len(hit_accessions)} hits.")
         
         fasta_content = fetch_fasta_for_accessions(hit_accessions)
+        fasta_content = _extract_hit_regions(
+            fasta_content, blast_result.get("hit_ranges") or {},
+            blast_result.get("query_len"))
         logger.info(f"Downloaded FASTA for {len(hit_accessions)} accessions.")
         # The FASTA fetch degrades rather than raising, so a budget that ran
         # out inside it would otherwise cache a partial reference set.
@@ -423,6 +508,10 @@ def blast_from_accessions(accessions: List[str], config: Config, min_identity: f
                 hit_details.insert(0, {"accession": acc, "organism": "(query)"})
         
         fasta_content = fetch_fasta_for_accessions(all_accessions)
+        # The query records are the user's own choice and are never cut.
+        fasta_content = _extract_hit_regions(
+            fasta_content, blast_result.get("hit_ranges") or {},
+            blast_result.get("query_len"), keep_whole=sorted_accessions)
         logger.info(f"Downloaded FASTA for {len(all_accessions)} accessions.")
         _remaining_budget()
         
@@ -444,6 +533,18 @@ def _hash_query(query_str: str, min_identity: float = 90.0, max_sequences: int =
     raw = f"{query_str}|{min_identity}|{max_sequences}"
     return hashlib.sha256(raw.encode('utf-8')).hexdigest()
 
+def _has_record_longer_than(fasta_path: Path, limit: int) -> bool:
+    length = 0
+    with open(fasta_path, 'r') as f:
+        for line in f:
+            if line.startswith('>'):
+                length = 0
+            else:
+                length += len(line.strip())
+                if length > limit:
+                    return True
+    return False
+
 def _check_cache(query_hash: str, config: Config) -> Optional[Dict]:
     # Validate hash format (SHA-256 = 64 hex chars)
     if not re.match(r'^[0-9a-f]{64}$', query_hash):
@@ -457,6 +558,11 @@ def _check_cache(query_hash: str, config: Config) -> Optional[Dict]:
         try:
             with open(json_path, 'r') as f:
                 metadata = json.load(f)
+            if (metadata.get("hit_region_version") != HIT_REGION_VERSION
+                    and _has_record_longer_than(fasta_path, HIT_REGION_MIN_RECORD_BP)):
+                # Cached before hits were cut to their matched region and
+                # holding a record long enough to have been cut: search again.
+                return None
             return {
                 "cached": True,
                 "sequence_count": metadata["sequence_count"],
@@ -481,6 +587,7 @@ def _save_cache(query_hash: str, hit_accessions: List[str], hit_details: List[Di
         "sequence_count": len(hit_accessions),
         "hit_accessions": hit_accessions,
         "hit_details": hit_details,  # Include organism info
+        "hit_region_version": HIT_REGION_VERSION,
         "timestamp": time.time()
     }
     
@@ -653,6 +760,9 @@ def _poll_blast(rid: str, rtoe: int, config: Config, logger,
                 raise BlastSearchUnavailable("The saved NCBI search has expired. Try again to start a new search.")
                 
             if "Status=READY" in content:
+                if context and not context[1].get("ready"):
+                    context[1]["ready"] = True
+                    _write_pending(context)
                 if "ThereAreHits=yes" in content:
                     logger.info("BLAST Status: READY with hits.")
                 else:
@@ -671,6 +781,143 @@ def _poll_blast(rid: str, rtoe: int, config: Config, logger,
         f"BLAST timed out waiting for results after {max_wait:.0f}s "
         f"(RID {rid})"
     )
+
+# Alan 11/27/26 - A BLAST hit used to be downloaded as its whole GenBank
+# record, so a 1.1 kb barcode query that matched seven cactus plastomes brought
+# back seven 115-139 kb sequences beside 43 ordinary ~1 kb ones (AB362488). A
+# hit is now cut down to the region BLAST matched when the record is much
+# longer than the query: longer than HIT_REGION_MIN_RECORD_BP *and* more than
+# HIT_REGION_QUERY_RATIO times the query. Ordinary marker-length hits are left
+# exactly as they were. The cut is extended by the query's unaligned ends, so a
+# hit whose ends merely failed to align is not clipped short, plus
+# HIT_REGION_PAD_BP either side, and a minus-strand match is reverse
+# complemented to the query's direction. The header keeps the accession as its
+# first word (everything downstream resolves records by it) and says which
+# bases were kept.
+HIT_REGION_MIN_RECORD_BP = 5000
+HIT_REGION_QUERY_RATIO = 3
+HIT_REGION_PAD_BP = 50
+# Bump when the extraction changes, so cached hit sets cut the old way (or not
+# at all) are fetched again rather than served.
+HIT_REGION_VERSION = 1
+
+
+def _number_or_none(value) -> Optional[int]:
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return None
+    return number if number > 0 else None
+
+
+def _bare_accession(acc: str) -> str:
+    return (acc or "").strip().upper().split(".")[0]
+
+
+def _hit_region(hit: Dict, query_len: Optional[int]) -> Optional[Dict]:
+    """The stretch of one BLAST hit's subject that the query matched.
+
+    Built from the hit's best HSP (NCBI lists them best first) together with
+    every other HSP on the same strand, provided the span covering them all
+    stays within HIT_REGION_QUERY_RATIO query lengths -- two HSPs further apart
+    than that are two separate matches (a repeated gene, or a match split
+    across the origin of a circular genome), and only the best one is kept.
+    Returns None when the JSON lacks the coordinates.
+    """
+    hsps = [h for h in (hit.get("hsps") or []) if isinstance(h, dict)]
+    subject_len = _number_or_none(hit.get("len"))
+    if not hsps or not subject_len:
+        return None
+
+    def coords(hsp):
+        values = [_number_or_none(hsp.get(k))
+                  for k in ("hit_from", "hit_to", "query_from", "query_to")]
+        if None in values:
+            return None
+        hf, ht, qf, qt = values
+        minus = str(hsp.get("hit_strand", "Plus")).lower().startswith("minus")
+        return min(hf, ht), max(hf, ht), min(qf, qt), max(qf, qt), minus
+
+    best = coords(hsps[0])
+    if best is None:
+        return None
+    lo, hi, q_from, q_to, minus = best
+    span_limit = HIT_REGION_QUERY_RATIO * (query_len or (q_to - q_from + 1))
+    for hsp in hsps[1:]:
+        other = coords(hsp)
+        if other is None or other[4] != minus:
+            continue
+        new_lo, new_hi = min(lo, other[0]), max(hi, other[1])
+        if new_hi - new_lo + 1 <= span_limit:
+            lo, hi = new_lo, new_hi
+            q_from, q_to = min(q_from, other[2]), max(q_to, other[3])
+
+    q_len = query_len or q_to
+    left_overhang = q_from - 1
+    right_overhang = max(0, q_len - q_to)
+    if minus:
+        # The query's start lies at the subject's high end on the minus strand.
+        left_overhang, right_overhang = right_overhang, left_overhang
+    start = max(1, lo - left_overhang - HIT_REGION_PAD_BP)
+    end = min(subject_len, hi + right_overhang + HIT_REGION_PAD_BP)
+    return {"start": start, "end": end, "minus": minus, "subject_len": subject_len}
+
+
+def _extract_hit_regions(fasta_content: str, hit_ranges: Dict[str, Dict],
+                         query_len: Optional[int], keep_whole=()) -> str:
+    """Cut each over-long hit record in `fasta_content` down to its BLAST match.
+
+    `keep_whole` names accessions never to cut (the user's own query records).
+    Records with no recorded range, or short enough to keep, pass unchanged.
+    """
+    if not fasta_content or not hit_ranges:
+        return fasta_content
+    from app.services.orientation_service import revcomp
+
+    threshold = max(HIT_REGION_MIN_RECORD_BP, HIT_REGION_QUERY_RATIO * (query_len or 0))
+    keep = {_bare_accession(a) for a in keep_whole}
+    out = []
+    trimmed = []
+
+    def flush(header, seq_lines):
+        if header is None:
+            return
+        seq = "".join(seq_lines)
+        first_word = header[1:].split(None, 1)[0] if len(header) > 1 else ""
+        acc = _bare_accession(first_word)
+        region = hit_ranges.get(acc)
+        if (region and acc not in keep and len(seq) > threshold
+                and len(seq) == region["subject_len"]):
+            piece = seq[region["start"] - 1:region["end"]]
+            if region["minus"]:
+                piece = revcomp(piece)
+                note = (f"(bp {region['end']}-{region['start']} of {len(seq)}, "
+                        f"reverse complement)")
+            else:
+                note = f"(bp {region['start']}-{region['end']} of {len(seq)})"
+            header = f"{header} {note}"
+            trimmed.append(f"{first_word}:{len(seq)}->{len(piece)}")
+            seq = piece
+        wrapped = "\n".join(seq[i:i + 60] for i in range(0, len(seq), 60))
+        out.append(f"{header}\n{wrapped}" if wrapped else header)
+
+    header, seq_lines = None, []
+    for line in fasta_content.splitlines():
+        line = line.rstrip("\r")
+        if line.startswith(">"):
+            flush(header, seq_lines)
+            header, seq_lines = line, []
+        elif header is not None:
+            seq_lines.append(line.strip())
+    flush(header, seq_lines)
+
+    if trimmed:
+        logger.info(
+            "event=blast.hit_regions_extracted count=%s query_len=%s records=%s",
+            len(trimmed), query_len or "-", ",".join(trimmed[:20]),
+        )
+    return "\n".join(out)
+
 
 def _fetch_blast_results(rid: str, max_sequences: int = DEFAULT_MAX_SEQUENCES) -> Dict[str, List]:
     """Fetch BLAST results from NCBI. Handle both raw JSON and ZIP-compressed responses.
@@ -802,6 +1049,8 @@ def _fetch_blast_results(rid: str, max_sequences: int = DEFAULT_MAX_SEQUENCES) -
         
         accessions = []
         hit_details = []  # List of {accession, organism} dicts
+        hit_ranges = {}  # bare accession -> matched region (see _hit_region)
+        query_len = _number_or_none(search_results.get("query_len"))
         for hit in hit_list:
             # description -> [ { "accession": "...", "sciname": "..." } ]
             descs = hit.get("description", [])
@@ -812,9 +1061,13 @@ def _fetch_blast_results(rid: str, max_sequences: int = DEFAULT_MAX_SEQUENCES) -
                 if acc:
                     accessions.append(acc)
                     hit_details.append({"accession": acc, "organism": organism})
-                    
+                    region = _hit_region(hit, query_len)
+                    if region:
+                        hit_ranges.setdefault(_bare_accession(acc), region)
+
         logger.info(f"Extracted {len(accessions)} accessions from hits")
-        return {"accessions": accessions[:limit], "hit_details": hit_details[:limit]}
+        return {"accessions": accessions[:limit], "hit_details": hit_details[:limit],
+                "hit_ranges": hit_ranges, "query_len": query_len}
         
     except json.JSONDecodeError as e:
         record_requests_failure(response, reason="invalid_blast_json")

@@ -1013,6 +1013,19 @@ def prepare_tree_job(preparation: Dict[str, Any], *, defer_after_ncbi_rerun: boo
             except OrgResultError as exc:
                 raise _mycomap_org_error(exc, status=502) from exc
             except MycoMapRerunError as exc:
+                from app.services.mycomap_service import (
+                    MycoMapComUnavailable, describe_mycomap_com_outage,
+                )
+                if isinstance(exc, MycoMapComUnavailable):
+                    # Not answering is an outage, not a refusal: wait it out.
+                    situation = describe_mycomap_com_outage(exc.http_status) + "."
+                    raise MushroomObserverError(
+                        f"{situation} Nothing was changed; rebuild this tree once "
+                        "MycoMap is back.",
+                        status=503,
+                        details={"mycomap_unavailable": True,
+                                 "mycomap_unavailable_message": situation},
+                    ) from exc
                 raise MushroomObserverError(str(exc), status=502)
             details["auto_created"] = False
             details["reused_from_sequence_notes"] = bool(notes_blast_id)
@@ -1059,6 +1072,15 @@ def prepare_tree_job(preparation: Dict[str, Any], *, defer_after_ncbi_rerun: boo
             return {"status": "waiting_for_ncbi",
                     "notes": _job_title(observation_id, preparation.get("consensus_name")),
                     "mycomap_blast_url": notes_mycomap_url,
+                    "mycomap_rerun_details": details}
+
+    if skip_mycomap_refresh:
+        from app.services.mycomap_service import mycomap_ncbi_rerun_still_pending
+        if mycomap_ncbi_rerun_still_pending(
+                details, mycomap_url, blast_id=details.get("created_blast_id")):
+            return {"status": "waiting_for_ncbi",
+                    "notes": _job_title(observation_id, preparation.get("consensus_name")),
+                    "mycomap_blast_url": mycomap_url,
                     "mycomap_rerun_details": details}
 
     if details.get("auto_created"):

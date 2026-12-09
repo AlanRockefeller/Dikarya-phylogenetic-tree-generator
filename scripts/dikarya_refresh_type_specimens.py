@@ -2,7 +2,10 @@
 """
 Refresh the type-specimen reference data the tree viewer marks tips from.
 
-Three independent passes (see app/services/type_specimen_service.py):
+Three independent passes (see app/services/type_specimen_service.py). A run
+does mycomap and genbank; curation runs only when --passes names it (it was in
+the weekly run until 2026-11-18, when 25,000 lookups over two hours newly
+marked 50 tips):
 
   mycomap   Download MycoMap's full type-specimen list
             (https://mycomap.org/api/type-specimens, public, no key needed) and
@@ -37,6 +40,8 @@ scripts/dikarya_log_digest.py turns those into its "Type specimens" section.
     .venv/bin/python scripts/dikarya_refresh_type_specimens.py --dry-run
     .venv/bin/python scripts/dikarya_refresh_type_specimens.py
     .venv/bin/python scripts/dikarya_refresh_type_specimens.py --passes genbank --since-days 8
+    # curation checks MycoMap.org's Redis pause key, which needs the password:
+    DIKARYA_ENV_FILE=$HOME/.dikarya/redis.env .venv/bin/python scripts/dikarya_refresh_type_specimens.py --passes curation --since-days 8
 
 API notes, including why the paging sorts by accession and sends a User-Agent,
 are in mycomap.org.type.specimen.api.txt at the repository root.
@@ -493,8 +498,9 @@ PASSES = {"mycomap": run_mycomap, "genbank": run_genbank, "curation": run_curati
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--passes", default="mycomap,genbank,curation",
-                        help="comma-separated passes to run (default: mycomap,genbank,curation)")
+    parser.add_argument("--passes", default="mycomap,genbank",
+                        help="comma-separated passes to run (default: mycomap,genbank; "
+                             "curation only when named here)")
     parser.add_argument("--dry-run", action="store_true", help="report what would change; write nothing")
     parser.add_argument("--force", action="store_true", help="accept a MycoMap snapshot that shrank by >10%%")
     parser.add_argument("--since-days", type=float, default=0,

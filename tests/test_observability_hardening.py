@@ -413,6 +413,17 @@ def test_release_is_resolved_once_per_process(clean_logging):
 # Telemetry privacy
 # ---------------------------------------------------------------------------
 
+def test_log_sanitizer_redacts_quoted_credentials():
+    from app.services.log_context import sanitize_log_text
+
+    for raw in ('{"password": "hunter 2"}', "{'api_key': 'abc def'}",
+                '"token": hunter2', 'password="hunter 2"', "Cookie: a=hunter2; b=hunter2"):
+        cleaned = sanitize_log_text(raw)
+        assert "hunter" not in cleaned and "abc def" not in cleaned, cleaned
+        assert "<redacted>" in cleaned
+    assert sanitize_log_text('{"q": "Amanita"}') == '{"q": "Amanita"}'
+
+
 def test_telemetry_sanitizer_removes_credentials_queries_and_sequences():
     from app.services.log_context import sanitize_telemetry_text
 
@@ -600,31 +611,44 @@ def test_telemetry_dedup_keeps_different_clients_and_failed_requests(tmp_path, c
 
 
 @pytest.mark.parametrize("status", [400, 401, 403, 404, 409, 413, 422, 429, 500, 503])
-def test_failed_requests_have_context_without_payloads(tmp_path, clean_logging, status):
+def test_failed_requests_log_message_and_query_but_not_credentials(tmp_path, clean_logging, status):
+    """Since 2026-12-07 the client-facing message and query string are logged;
+    credentials (Authorization header, token= in the query) still are not, and
+    neither is the request body."""
     from flask import jsonify
 
     app = _make_app(tmp_path)
     capture = _Capture()
     logging.getLogger().addHandler(capture)
-    secret = "private-voucher-and-password"
+    secret = "private-token-value"
+    message = ('Tip "Amanita sp. 1"\nis not in the tree '
+               f'{{"password": "{secret} two"}}')
+    body_text = "request-body-text"
 
     @app.route("/diagnostic/<job_id>", methods=["POST"])
     def diagnostic(job_id):
-        return jsonify(error=secret), status
+        return jsonify(error=message), status
 
     response = app.test_client().post(
-        f"/diagnostic/{JOB_A}?token={secret}", json={"sequence": secret},
+        f"/diagnostic/{JOB_A}?q=Amanita&token={secret}&pass%77ord={secret}",
+        json={"sequence": body_text},
         headers={"Authorization": f"Bearer {secret}"},
     )
     assert response.status_code == status
-    assert response.get_json()["error"] == secret
+    assert response.get_json()["error"] == message
     records = [r for r in capture.records if "event=http.request_failed" in r.getMessage()]
     assert len(records) == 1
+    line = records[0].getMessage()
     assert records[0].req == response.headers["X-Request-Id"]
     assert records[0].job == JOB_A
-    assert f"route=/diagnostic/<job_id> status={status}" in records[0].getMessage()
-    assert "duration_ms=" in records[0].getMessage()
+    assert f"route=/diagnostic/<job_id> status={status}" in line
+    assert "duration_ms=" in line
+    # One line: the newline is folded, the quote escaped.
+    assert 'error="Tip \\"Amanita sp. 1\\" is not in the tree {password=<redacted>}"' in line
+    assert "q=Amanita" in line
+    assert "token=<redacted>" in line
     assert secret not in capture.text
+    assert body_text not in capture.text
 
 
 def test_failed_request_logging_skips_scanner_and_static_noise(tmp_path, clean_logging):
@@ -713,7 +737,8 @@ def test_csrf_and_api_reason_codes_reach_failure_log(tmp_path, clean_logging):
     assert "reason=csrf_token_missing" in capture.text
     assert client.get("/diagnostic-code").status_code == 403
     assert "reason=scope_required" in capture.text
-    assert "private detail" not in capture.text
+    # Since 2026-12-07 the message the client was shown is logged with the code.
+    assert 'reason=scope_required' in capture.text and 'error="private detail"' in capture.text
 
 
 def test_failed_login_and_registration_are_visible_despite_200_and_302(tmp_path, clean_logging):
@@ -1659,3 +1684,89 @@ def test_worker_lifecycle_ignores_stale_starts_outside_the_window(tmp_path):
     assert stale == []
     assert coverage["observed"] == 0
     assert coverage["lines"] == 1
+
+
+def test_sanitize_log_text_redacts_url_userinfo_only():
+    from app.services.log_context import sanitize_log_text
+
+    for url in ("postgresql://u:p@db/x", "https://o'brien:s'cret@example.org/a"):
+        out = sanitize_log_text(f"fetch failed: {url}")
+        assert "<redacted>@" in out
+        assert "p@db" not in out and "s'cret" not in out
+    for text in ("https://example.com/a@b?x=c@d", "mailto user@example.com"):
+        assert sanitize_log_text(text) == text
+
+
+@pytest.mark.parametrize("sanitizer_name", ["sanitize_log_text", "sanitize_telemetry_text"])
+def test_sanitizers_redact_userinfo_after_prefix_and_encoded_keys(sanitizer_name):
+    from app.services import log_context
+
+    sanitize = getattr(log_context, sanitizer_name)
+    cases = {
+        "1-https://alice:password=remainingsecret@example.org/a": "remainingsecret",
+        "outgroup https://example.com/?pass%77ord=hunter2": "hunter2",
+        "password%3Dhunter2": "hunter2",
+        "password=hunter2": "hunter2",
+    }
+    for text, secret in cases.items():
+        assert secret not in sanitize(text), text
+
+
+def test_sanitizers_stay_linear_on_scheme_like_runs():
+    import time
+
+    from app.services.log_context import sanitize_log_text, sanitize_telemetry_text
+
+    for text in ("a-" * 32000, "a://" * 16000, "a/" * 32000):
+        started = time.monotonic()
+        sanitize_log_text(text)
+        sanitize_telemetry_text(text)
+        assert time.monotonic() - started < 1.5
+
+
+def test_telemetry_redacts_quoted_credential_longer_than_the_limit():
+    from app.services.log_context import sanitize_telemetry_text
+
+    out = sanitize_telemetry_text('{"password": "' + "leakme" * 100 + '"}', 500)
+    assert "leakme" not in out
+
+
+@pytest.mark.parametrize("sanitizer_name", ["sanitize_log_text", "sanitize_telemetry_text"])
+def test_sanitizers_redact_after_encoded_query_delimiter(sanitizer_name):
+    from app.services import log_context
+
+    out = getattr(log_context, sanitizer_name)("/x%3fpassword%3dhunter2&code%3dabc")
+    assert "hunter2" not in out and "abc" not in out
+
+
+@pytest.mark.parametrize("sanitizer_name", ["sanitize_log_text", "sanitize_telemetry_text"])
+def test_sanitizers_redact_before_decoding_value_delimiters(sanitizer_name):
+    from app.services import log_context
+
+    sanitize = getattr(log_context, sanitizer_name)
+    assert "s3cret" not in sanitize("https://alice:s3cret%3Fmore@example.org/a")
+    assert "remainingsecret" not in sanitize("password=hunter2%26remainingsecret")
+
+
+@pytest.mark.parametrize("sanitizer_name", ["sanitize_log_text", "sanitize_telemetry_text"])
+def test_sanitizers_keep_encoded_value_boundaries_with_encoded_keys(sanitizer_name):
+    from app.services import log_context
+
+    sanitize = getattr(log_context, sanitizer_name)
+    for text in (
+        "pass%77ord=hunter2%26remainingsecret",
+        "pass%77ord%3dhunter2%26remainingsecret",
+        "x%26password%3dhunter2%26remainingsecret",
+        "x%3fpassword%3dhunter2%3bremainingsecret",
+    ):
+        out = sanitize(text)
+        assert "hunter2" not in out and "remainingsecret" not in out, (text, out)
+
+
+@pytest.mark.parametrize("sanitizer_name", ["sanitize_log_text", "sanitize_telemetry_text"])
+def test_sanitizers_treat_percent_escape_as_boundary_for_urls_and_schemes(sanitizer_name):
+    from app.services import log_context
+
+    sanitize = getattr(log_context, sanitizer_name)
+    assert "s3cret" not in sanitize("x%3fhttps://alice:s3cret@example.org/a")
+    assert "shortsecret" not in sanitize("x%3fBearer shortsecret")

@@ -1533,6 +1533,12 @@ _MRBAYES_MODELS = {
 # posterior probabilities.
 MRBAYES_TARGET_SAMPLES_PER_RUN = 2000
 
+# Largest samplefreq used when the stop rule is on (see _run_mrbayes): every
+# 1,000 generations keeps an early stop well sampled, at the cost of up to
+# ngen/1,000 trees per run when a high ceiling is run out in full (~2.7 KB a
+# tree at 87 taxa, so ~54 MB per run at the 20M ceiling).
+MRBAYES_STOPRULE_MAX_SAMPLEFREQ = 1000
+
 # Standard convergence thresholds. ASDSF below 0.01 and PSRF within 0.02 of 1.0
 # are the values the MrBayes manual recommends; ESS >= 200 is the usual floor
 # for a parameter estimate to be trustworthy.
@@ -1593,9 +1599,23 @@ def _mrbayes_continuation_target(completed: int, ngen: int, samplefreq: int,
     if seconds_per_generation > 0:
         bounds["time"] = completed + int(max(0.0, allowed_seconds) / seconds_per_generation)
     limited_by = min(bounds, key=bounds.get)
+    target = bounds[limited_by]
+    min_extension = max(samplefreq, completed * MRBAYES_CONTINUATION_MIN_EXTENSION)
+    if limited_by == "ess_target" and target - completed < min_extension:
+        # The ESS prediction is short only because the run nearly made it (8ksy
+        # missed at ESS 199.3: a 25% extension, skipped as too little). That is
+        # a reason to run the minimum extension, not to give up. The other
+        # bounds still hold.
+        floor = math.ceil((completed + min_extension) / samplefreq) * samplefreq
+        others = {k: v for k, v in bounds.items() if k != "ess_target"}
+        cap = min(others, key=others.get)
+        if floor <= others[cap]:
+            target, limited_by = floor, "min_extension"
+        else:
+            target, limited_by = others[cap], cap
     # Whole samples only, so the appended run ends on a sampled generation.
-    target = bounds[limited_by] // samplefreq * samplefreq
-    if target - completed < max(samplefreq, completed * MRBAYES_CONTINUATION_MIN_EXTENSION):
+    target = target // samplefreq * samplefreq
+    if target - completed < min_extension:
         return None, limited_by
     return target, limited_by
 
@@ -1900,7 +1920,26 @@ def _run_mrbayes(
             "generations instead.", nruns, ngen,
         )
     samplefreq = max(10, ngen // MRBAYES_TARGET_SAMPLES_PER_RUN)
+    if stop_early:
+        # Under the stop rule ngen is only a ceiling, and a run usually ends
+        # far short of it. Sized from the ceiling alone, samplefreq sets how
+        # many samples an early stop keeps, and ESS cannot exceed that:
+        # a 20M ceiling meant samplefreq 10,000, so no stop before ~2.7M
+        # generations could ever reach ESS 200 (ljv4 stopped at 280,000 with
+        # 29 samples per run). Ceilings up to 2M are unaffected.
+        samplefreq = min(samplefreq, MRBAYES_STOPRULE_MAX_SAMPLEFREQ)
     printfreq = max(100, ngen // 100)
+    # Checkpoints must fall on sampled generations or append=yes refuses the
+    # continuation ("Error appending to previous run"): it keeps the samples up
+    # to the checkpoint's generation P and then requires P // (samples - 1) ==
+    # samplefreq. MrBayes's default checkfreq is 1,000, and when the stop rule
+    # fires it breaks out BEFORE writing that generation's checkpoint, so the
+    # newest one is the previous multiple of 1,000 -- off-sample whenever
+    # samplefreq does not divide 1,000, i.e. every ceiling above 2M generations
+    # (jobs 00j5 and ljv4: checkpoint 2,679,000 against samplefreq 10,000).
+    # The smallest multiple of samplefreq that is at least 1,000 keeps the
+    # default cadence where it already worked.
+    checkfreq = samplefreq * max(1, -(-1000 // samplefreq))
     seed = _resolve_seed(params)
 
     mrbayes_threads = _get_thread_count(params)
@@ -1949,7 +1988,7 @@ def _run_mrbayes(
             mcmc_opts = (
                 f"ngen={run_ngen or ngen} nchains={nchains} nruns={nruns} "
                 f"samplefreq={samplefreq} printfreq={printfreq} "
-                f"relburnin=yes burninfrac={burnin_value}"
+                f"checkfreq={checkfreq} relburnin=yes burninfrac={burnin_value}"
             )
             if resume:
                 # append=yes restores the chains and samples from this exact

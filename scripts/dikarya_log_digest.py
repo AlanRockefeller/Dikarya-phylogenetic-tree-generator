@@ -9,6 +9,7 @@ import math
 import re
 import subprocess
 import sys
+import zlib
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -1232,6 +1233,64 @@ NGINX_ACCESS_TAIL_RE = re.compile(
     r'(?:\s+[A-Za-z_][A-Za-z0-9_]*="(?:\\.|[^"\\])*")*\s*$'
 )
 NGINX_ACCESS_STALE_AFTER = timedelta(minutes=15)
+# A 499 is the browser giving up. A quick one is almost always the page itself
+# cancelling a request it has replaced -- the Label Generator aborts its search
+# whenever a filter changes, and that alone was every 499 in a week. Only a
+# cancellation after a long wait says someone gave up on something slow.
+NGINX_CANCEL_REPORT_SECONDS = 10.0
+NGINX_REQUEST_TIME_RE = re.compile(r'\brt="([0-9.]+)"')
+NGINX_LOG_DIR = Path("/var/log/nginx")
+NGINX_READ_LIMIT = 200000
+
+
+def read_nginx_logs_directly(kind, cutoff, limit=NGINX_READ_LIMIT, read_errors=None):
+    """Read nginx's own logs without the sudo wrapper, filtered as it filters.
+
+    nginx's logrotate creates them 0644, so they need no privilege -- and sudo
+    cannot run inside an agent's sandbox at all, which left the wrapper call
+    failing and the section empty there. This is the fallback, not a
+    replacement: if the files ever go back to 0640 root:adm, the wrapper is
+    still what works. Returns None when no file could be read.
+
+    Unlike the wrapper it skips rotations that ended before the window (all but
+    the one just before it, which keeps the partial-coverage check honest):
+    reading 14 days of image-host traffic in Python takes minutes.
+
+    A rotation that cannot be read (or is truncated) is skipped and, when
+    ``read_errors`` is a list, named there, so the caller can report the gap.
+    """
+    def generation(path):
+        suffix = path.name[len(f"{kind}.log"):].lstrip(".").removesuffix(".gz")
+        return int(suffix) if suffix.isdigit() else 0
+
+    files = sorted(NGINX_LOG_DIR.glob(f"{kind}.log*"), key=generation, reverse=True)
+    cutoff_ts = cutoff.replace(tzinfo=timezone.utc).timestamp() if cutoff.tzinfo is None else cutoff.timestamp()
+    try:
+        ended = [path.stat().st_mtime < cutoff_ts for path in files]
+    except OSError:
+        ended = [False] * len(files)
+    if any(ended):
+        last_before = max(index for index, done in enumerate(ended) if done)
+        files = files[last_before:]
+    lines = collections.deque(maxlen=limit)
+    read_any = False
+    for path in files:
+        opener = gzip.open if path.suffix == ".gz" else open
+        try:
+            with opener(path, "rt", errors="replace") as handle:
+                read_any = True
+                for line in handle:
+                    if kind == "access":
+                        if 'dikarya.us"' in line and NGINX_APP_ACCESS_RE.search(line):
+                            lines.append(line.rstrip("\n"))
+                    elif "server: dikarya.us," in line:
+                        lines.append(line.rstrip("\n"))
+        except (OSError, EOFError, zlib.error) as exc:
+            # zlib.error is a corrupt DEFLATE stream; it is not an OSError.
+            if read_errors is not None:
+                read_errors.append(f"{path.name}:{type(exc).__name__}")
+            continue
+    return list(lines) if read_any else None
 
 
 # The same layout with any quoted request field. A line that fits this but not
@@ -1268,20 +1327,33 @@ def analyze_nginx(cutoff, until):
     for kind in ("access", "error"):
         scoped = True
         partial_fallback = False
+        read_errors = []
+        source = "wrapper"
         try:
-            command = ["sudo", "-n", "/usr/local/sbin/dikarya-nginx-log", f"app-{kind}-all", "200000"]
-            result = subprocess.run(command, capture_output=True, text=True, errors="replace", timeout=45)
-            if result.returncode == 2:
-                scoped = False
-                command = [*command[:-2], f"{kind}-all", command[-1]]
+            try:
+                command = ["sudo", "-n", "/usr/local/sbin/dikarya-nginx-log", f"app-{kind}-all", "200000"]
                 result = subprocess.run(command, capture_output=True, text=True, errors="replace", timeout=45)
-            if result.returncode:
-                coverage.append(f"{kind}: unavailable (wrapper exit {result.returncode}); proxy/static failures are not covered")
-                continue
-            lines = result.stdout.splitlines()
+                if result.returncode == 2:
+                    scoped = False
+                    command = [*command[:-2], f"{kind}-all", command[-1]]
+                    result = subprocess.run(command, capture_output=True, text=True, errors="replace", timeout=45)
+                wrapper_failure = f"wrapper exit {result.returncode}" if result.returncode else None
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                wrapper_failure = f"wrapper {type(exc).__name__}"
+            if wrapper_failure:
+                # sudo cannot run in a sandbox; the files themselves are 0644.
+                lines = read_nginx_logs_directly(kind, cutoff, read_errors=read_errors)
+                if lines is None:
+                    coverage.append(f"{kind}: unavailable ({wrapper_failure}; not readable directly either); "
+                                    "proxy/static failures are not covered")
+                    continue
+                scoped = True
+                source = "direct"
+            else:
+                lines = result.stdout.splitlines()
             if kind == "access":
                 lines = [line for line in lines if NGINX_APP_ACCESS_RE.search(line)]
-            if kind == "access" and scoped:
+            if kind == "access" and scoped and source == "wrapper":
                 # An installed reader with the old end-of-line host filter
                 # returns only old rotations, successfully. An idle app looks
                 # the same, so preserve its scoped history and merge a bounded
@@ -1338,6 +1410,12 @@ def analyze_nginx(cutoff, until):
                     continue
                 observed += 1
                 status = int(match["status"])
+                if status == 499:
+                    # A record without a timing field (an older log format) is
+                    # kept: unknown is not the same as quick.
+                    waited = NGINX_REQUEST_TIME_RE.search(line)
+                    if waited and float(waited[1]) < NGINX_CANCEL_REPORT_SECONDS:
+                        continue
                 if status >= 400:
                     counts[(kind, str(status), match["method"] + " " + normalize_path(match["path"]))] += 1
             else:
@@ -1353,9 +1431,12 @@ def analyze_nginx(cutoff, until):
                           "upstream_timeout" if "timed out" in line else "upstream_or_other")
                 counts[(kind, reason, endpoint)] += 1
         boundary = f"{oldest}..{newest}" if oldest else "empty"
-        detail = f"{kind}: range={boundary} in-window-app={observed} scoped={'yes' if scoped else 'no'}"
-        if oldest is None or oldest > cutoff or partial_fallback:
+        detail = (f"{kind}: range={boundary} in-window-app={observed} scoped={'yes' if scoped else 'no'}"
+                  f" source={source}")
+        if oldest is None or oldest > cutoff or partial_fallback or read_errors:
             detail += " WARNING partial historical coverage"
+        if read_errors:
+            detail += f" unreadable={','.join(read_errors)}"
         if kind == "access" and newest is not None and newest < until - NGINX_ACCESS_STALE_AFTER:
             detail += " WARNING stale access history; recent proxy failures may be missing"
         if malformed_requests:
@@ -1507,6 +1588,8 @@ def main():
         section("Nginx failures (separate observations; may overlap app errors)")
         important = [(key, count) for key, count in nginx.items()
                      if (key[0] == "access" and key[1].isdigit() and int(key[1]) >= 500)
+                     # Only a long-wait 499 survives analyze_nginx(): someone gave up.
+                     or (key[0] == "access" and key[1] == "499")
                      or (key[0] == "error" and key[1] in {"upstream_timeout", "upstream_or_other"})]
         # A large scanner sweep must never push a proxy failure past --top.
         rows([f"{count:>5} {kind} {status} {endpoint}" for (kind, status, endpoint), count in sorted(important, key=lambda item: -item[1])],

@@ -5,6 +5,7 @@ Provides functions for sanitizing FASTA headers to be compatible with tools
 like RAxML, and restoring original headers in output files.
 """
 
+import json
 import logging
 import re
 from pathlib import Path
@@ -473,6 +474,33 @@ def _reads_as_dna(text: str) -> bool:
     return sum(1 for c in bare if c.upper() in _PLAIN_DNA_SYMBOLS) >= 0.9 * len(bare)
 
 
+# Amino-acid letters, and the ones among them that no nucleotide code uses.
+_PROTEIN_SYMBOLS = frozenset("ACDEFGHIKLMNPQRSTVWYBJOUXZ*-")
+_PROTEIN_ONLY_SYMBOLS = frozenset("EFILPQJOXZ*")
+
+
+def _reads_as_protein(rows: list) -> bool:
+    """Do these sequence rows read as an amino-acid sequence rather than DNA?
+
+    Deliberately narrow, so neither a DNA sequence with stray letters nor a
+    pasted name is called protein: at least 30 residues, rows without inner
+    spaces, one letter case throughout, nothing outside the amino-acid
+    alphabet, under 60% plain bases and at least 10% letters (E, F, I, L, P,
+    Q, ...) that are not nucleotide codes at all.
+    """
+    if not rows or any(len(row.split()) > 1 for row in rows):
+        return False
+    bare = "".join("".join(row.split()) for row in rows)
+    if len(bare) < 30 or not (bare.isupper() or bare.islower()):
+        return False
+    upper = bare.upper()
+    if any(c not in _PROTEIN_SYMBOLS for c in upper):
+        return False
+    plain = sum(1 for c in upper if c in "ACGTUN")
+    protein_only = sum(1 for c in upper if c in _PROTEIN_ONLY_SYMBOLS)
+    return plain < 0.6 * len(upper) and protein_only >= 0.1 * len(upper)
+
+
 def _dna_length_at_end_of_header(header: str) -> int:
     """How many DNA symbols a header ends in, when the sequence was pasted on its line."""
     length = 0
@@ -481,6 +509,142 @@ def _dna_length_at_end_of_header(header: str) -> int:
             break
         length += len(token)
     return length
+
+
+# Quotation marks a spreadsheet (or a word processor's "smart quotes") leaves
+# around a pasted cell. A cell that holds several lines is copied as
+# "line 1<newline>line 2", so the first line gains a mark before its '>' and
+# the last one a mark after its final base.
+QUOTE_CHARACTERS = frozenset("\"'\u201c\u201d\u2018\u2019")
+_QUOTE_STRIP = "".join(sorted(QUOTE_CHARACTERS))
+
+
+def quoted_header_text(line: str) -> str:
+    """The header behind quotation marks ('">name' -> 'name'), or None.
+
+    ``line`` is one stripped input line. Only a line that starts with a
+    quotation mark and then '>' qualifies; a quoted DNA row is not a header.
+    """
+    if not line or line[0] not in QUOTE_CHARACTERS:
+        return None
+    rest = line.lstrip(_QUOTE_STRIP).lstrip()
+    if not rest.startswith(">"):
+        return None
+    return rest[1:].strip()
+
+
+# Alan 12/8/26 - A tree exported from the viewer as SVG was uploaded as FASTA
+# (2026-12-04, tree_1794558914501.svg) and the repair preview offered 148
+# "remove the stray text before the header" changes, one per '>' that closes a
+# tag. Files that are plainly some other format get one issue naming it, and
+# no repair: there is nothing in them to repair into FASTA. Every shape below
+# is one that valid FASTA (first non-blank character '>') can never take, and
+# the line-oriented ones also require that no line starts with '>', so a FASTA
+# with one stray line in front still gets the ordinary checks and preview.
+_TO_FASTA = ("Save or export the sequences as FASTA (a '>' name line followed by "
+             "the DNA on the next lines) and use that instead.")
+_NON_FASTA_FORMATS = {
+    "binary": "This file is not text (for example a PDF, Word, Excel or zip file), "
+              "so it cannot be read as FASTA. " + _TO_FASTA,
+    "pdf": "This is a PDF document, not FASTA. Copy the sequences out of it as "
+           "plain text, or " + _TO_FASTA[0].lower() + _TO_FASTA[1:],
+    "rtf": "This is a rich-text (RTF) document, not FASTA. Save it as plain text "
+           "(.txt or .fasta) and use that instead.",
+    "svg": "This is an SVG image (such as a tree exported from Dikarya's viewer), "
+           "not FASTA. An image holds no sequences to build a tree from. To reuse "
+           "a Dikarya job's sequences, download its FASTA from the job page.",
+    "html": "This is a web page (HTML), not FASTA. " + _TO_FASTA,
+    "xml": "This is an XML file, not FASTA. " + _TO_FASTA,
+    "json": "This is a JSON file, not FASTA. " + _TO_FASTA,
+    "newick": "This is a Newick tree, not FASTA. Dikarya builds trees from DNA "
+              "sequences; it cannot start from a finished tree.",
+    "nexus": "This is a NEXUS file, not FASTA. " + _TO_FASTA,
+    "phylip": "This is a PHYLIP alignment, not FASTA. " + _TO_FASTA,
+    "clustal": "This is a Clustal-format alignment, not FASTA. " + _TO_FASTA,
+    "stockholm": "This is a Stockholm-format alignment, not FASTA. " + _TO_FASTA,
+    "genbank_flatfile": "This is a GenBank flat file, not FASTA. Paste its accession "
+                        "number instead and Dikarya will fetch the sequence, or "
+                        "download the record from NCBI in FASTA format.",
+    "embl_flatfile": "This is an EMBL flat file, not FASTA. Paste its accession number "
+                     "instead and Dikarya will fetch the sequence, or download the "
+                     "record in FASTA format.",
+    "alignment_printout": "This is an alignment laid out for printing (blocks of 10 "
+                          "bases under a ruler), not FASTA. Export the alignment as "
+                          "FASTA from the program that made it and use that instead.",
+    "url": "This is a web link, not FASTA. Paste the sequences themselves, or "
+           "their GenBank accession numbers.",
+}
+_MARKUP_START_RE = re.compile(r"<(\?xml|!DOCTYPE|!--|[A-Za-z][\w:.-]*[\s/>])", re.I)
+_HEADER_LINE_RE = re.compile(r"^[ \t]*>", re.M)
+
+
+def detect_non_fasta_format(text: str):
+    """Name the format of input that is plainly not FASTA, else None.
+
+    Returns ``{"format": key, "message": ...}``. Only the start of the text is
+    sniffed, plus one linear scan for a '>' line, so this is cheap on any size.
+    """
+    head = text[:8192].lstrip("﻿ \t\r\n")
+    if not head:
+        return None
+
+    def found(key):
+        return {"format": key, "message": _NON_FASTA_FORMATS[key]}
+
+    if head.startswith("%PDF-"):
+        return found("pdf")
+    if head.startswith("{\\rtf"):
+        return found("rtf")
+    sample = text[:8192]
+    if "\x00" in sample or sum(
+            1 for c in sample if c == "�" or (ord(c) < 32 and c not in "\t\r\n\f")
+    ) > 0.05 * len(sample):
+        return found("binary")
+    lowered = head.lower()
+    # A name in angle brackets ('<Inocybe sp>' over its DNA) is a header that
+    # lost its '>', which the repairs handle. Markup opens with a known root or
+    # closes what it opens -- not necessarily early: the viewer's SVG export
+    # carries ~7 kB of icon-font CSS before its first closing tag.
+    if (head.startswith("<") and _MARKUP_START_RE.match(head)
+            and (lowered.startswith(("<?xml", "<!doctype", "<!--", "<svg", "<html"))
+                 or "</" in lowered or "/>" in lowered)):
+        if "<svg" in lowered:
+            return found("svg")
+        if "<html" in lowered or "<!doctype html" in lowered:
+            return found("html")
+        return found("xml")
+    if _HEADER_LINE_RE.search(text):
+        return None  # FASTA-shaped somewhere: leave it to the ordinary checks
+    first_line = head.split("\n", 1)[0].strip()
+    upper = first_line.upper()
+    if upper.startswith("#NEXUS"):
+        return found("nexus")
+    if upper.startswith("# STOCKHOLM"):
+        return found("stockholm")
+    if upper.startswith(("CLUSTAL", "MUSCLE (")):
+        return found("clustal")
+    if re.match(r"LOCUS\s", first_line):
+        return found("genbank_flatfile")
+    if re.match(r"ID {3}\S", first_line):
+        return found("embl_flatfile")
+    stripped = text.strip()
+    if stripped.startswith("(") and stripped.endswith(";"):
+        return found("newick")
+    if re.fullmatch(r"\d+\s+\d+(\s+\S+)?", first_line) and "\n" in head:
+        return found("phylip")
+    if "....|....|" in head:
+        return found("alignment_printout")
+    if head[0] in "{[":
+        try:
+            json.loads(text)
+        except (ValueError, RecursionError):  # '[[[[...' nests past the stack
+            pass
+        else:
+            return found("json")
+    if all(re.fullmatch(r"https?://\S+", line.strip())
+           for line in stripped.splitlines() if line.strip()):
+        return found("url")
+    return None
 
 
 def analyze_dna_fasta(fasta_text: str) -> dict:
@@ -499,6 +663,13 @@ def analyze_dna_fasta(fasta_text: str) -> dict:
         if len(issues) < 100:
             issues.append({"code": code, "message": message, **details})
 
+    other_format = detect_non_fasta_format(fasta_text)
+    if other_format:
+        issue("not_fasta", other_format["message"], line=1, column=1,
+              format=other_format["format"])
+        return {"valid": False, "record_count": 0, "total_bases": 0,
+                "issues": issues, "issue_count": issue_count}
+
     lines = fasta_text.splitlines()
     records = []
     current = None
@@ -506,8 +677,24 @@ def analyze_dna_fasta(fasta_text: str) -> dict:
         line = raw_line.strip()
         if not line:
             continue
+        quoted_header = quoted_header_text(line)
         if line.startswith(">"):
             current = {"header": line[1:].strip(), "line": line_number, "rows": []}
+            records.append(current)
+        elif quoted_header is not None:
+            # Read as the header it plainly is, so its text is not scanned as
+            # DNA of the record above (which reported twenty "invalid symbols"
+            # against the wrong record and sent the user off to edit names).
+            shown = line if len(line) <= 40 else line[:39] + "\u2026"
+            issue("quoted_header",
+                  f"Line {line_number} has a quotation mark before its '>' "
+                  f"({shown}), so it is not a valid FASTA header. Spreadsheets add "
+                  "quotation marks around a copied cell that holds more than one "
+                  "line. Remove the quotation mark at the start of this line, and "
+                  "any at the end of the sequence lines.",
+                  line=line_number, column=len(raw_line) - len(raw_line.lstrip()) + 1,
+                  record_name=quoted_header)
+            current = {"header": quoted_header, "line": line_number, "rows": []}
             records.append(current)
         elif current is not None:
             current["rows"].append((line_number, raw_line))
@@ -542,6 +729,7 @@ def analyze_dna_fasta(fasta_text: str) -> dict:
     # Kept apart from ``issues``, which stops growing at 100 entries: a record
     # past the cap still counts as DNA on its header line.
     dna_on_header_line = False
+    protein_records = 0
     for index, (record, (header, sequence)) in enumerate(zip(records, parsed), 1):
         details = {"record_number": index, "record_name": header, "line": record["line"]}
         if not header:
@@ -581,7 +769,14 @@ def analyze_dna_fasta(fasta_text: str) -> dict:
             records_without_dna += 1
         if first:
             shown = ", ".join(repr(symbol) for symbol in sorted(invalid)[:10])
-            header_text = _header_text_in_sequence_row(first_row, first["column"])
+            # Protein rows are full of non-DNA letters, so the header test
+            # below took them for a name pasted without '>' (and five such
+            # records for "a list of names").
+            is_protein = _reads_as_protein([row for _, row in record["rows"]])
+            if is_protein:
+                protein_records += 1
+            header_text = ("" if is_protein else
+                           _header_text_in_sequence_row(first_row, first["column"]))
             # Name-like text where the sequence belongs and no real DNA beside
             # it. A short sequence with a typo ('AC!') is not this: its row does
             # not read as a name. Judged on the record's other rows together, so
@@ -591,10 +786,17 @@ def analyze_dna_fasta(fasta_text: str) -> dict:
                                      if line_number != first["line"])
                 if not _reads_as_dna(other_rows):
                     records_without_dna += 1
-            if header_text:
+            if is_protein:
+                hint = ("This record reads as a protein (amino-acid) sequence; "
+                        "Dikarya builds trees from DNA only.")
+            elif header_text:
                 hint = (f"Line {first['line']} looks like part of a FASTA header, not "
                         f"DNA: '{header_text}'. A header must start with '>' on its own "
                         "line; if this text was pasted by accident, delete it.")
+            elif invalid <= QUOTE_CHARACTERS:
+                hint = ("A quotation mark is not part of a sequence; spreadsheets add "
+                        "them around a copied cell that holds more than one line. "
+                        "Remove it.")
             else:
                 hint = "Check for copied labels, line numbers or punctuation."
             issue("invalid_symbols", f"FASTA record '{header[:100] or index}' contains "
@@ -604,7 +806,8 @@ def analyze_dna_fasta(fasta_text: str) -> dict:
                   + hint,
                   **{**details, **first}, invalid_symbols=sorted(invalid)[:20],
                   invalid_count=invalid_count,
-                  **({"looks_like_header": True} if header_text else {}))
+                  **({"looks_like_header": True} if header_text else {}),
+                  **({"reads_as_protein": True} if is_protein else {}))
 
     # A list of names and no sequences at all (a renaming table, a sample
     # sheet). The per-record messages are each true but point at one symbol or
@@ -621,6 +824,26 @@ def analyze_dna_fasta(fasta_text: str) -> dict:
                         "nucleotide sequence (A, C, G, T) on the line after its '>' "
                         "name line."),
             "line": records[0]["line"], "column": 1,
+        })
+        del issues[100:]
+
+    # Protein pasted where DNA belongs. Led with, like the list of names above,
+    # because the per-record symbol lists do not say what is actually wrong.
+    if protein_records:
+        issue_count += 1
+        which = ("This record looks like a protein (amino-acid) sequence"
+                 if len(records) == 1 else
+                 "These records look like protein (amino-acid) sequences"
+                 if protein_records == len(records) else
+                 f"{protein_records} of these {len(records)} records look like protein "
+                 "(amino-acid) sequences")
+        issues.insert(0, {
+            "code": "protein_sequences",
+            "message": (f"{which}. Dikarya builds "
+                        "trees from DNA only: paste the nucleotide sequences instead, "
+                        "for example each protein's coding sequence (CDS) from GenBank."),
+            "line": records[0]["line"], "column": 1,
+            "protein_record_count": protein_records,
         })
         del issues[100:]
 
@@ -783,6 +1006,27 @@ def is_genbank_accession(text: str) -> bool:
     if parts and parts[0] in _NON_INSDC_LARGE_SCALE_PREFIXES:
         return False
     return True
+
+
+# RefSeq nucleotide prefixes. A RefSeq accession always has an underscore after
+# its two letters (NR_153255). Typed without it, "NR153255" still fits the
+# INSDC 2+6 shape, goes to NCBI as written and comes back not found; on
+# 2026-11-18 a user built the tree without that type sequence instead.
+_REFSEQ_WITHOUT_UNDERSCORE_RE = re.compile(
+    r'^(N[CGMRTWZ]|X[MR])(\d{6,9})(\.\d+)?$', re.IGNORECASE
+)
+
+
+def refseq_underscore_suggestion(accession: str):
+    """``NR153255`` -> ``NR_153255``; None for anything that is not that typo.
+
+    Only a suggestion for an accession that did not resolve or did not parse:
+    a two-letter accession that NCBI does hold is never second-guessed.
+    """
+    match = _REFSEQ_WITHOUT_UNDERSCORE_RE.match((accession or "").strip())
+    if not match:
+        return None
+    return f"{match.group(1).upper()}_{match.group(2)}{match.group(3) or ''}"
 
 
 def is_insdc_master_accession(text: str) -> bool:

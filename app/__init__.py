@@ -354,6 +354,11 @@ def create_app(config_name='default'):
             )
         return response
 
+    # Alan 12/8/26 - Dikarya's own 404/500/503 pages and JSON (app/error_pages.py);
+    # until now these were Werkzeug's bare defaults.
+    from app.error_pages import register_error_pages
+    register_error_pages(app)
+
     # CSRF error handler - return JSON for API routes
     from flask_wtf.csrf import CSRFError
     from flask import request, jsonify
@@ -512,7 +517,11 @@ def create_app(config_name='default'):
         from flask import g
         response.headers.setdefault("X-Request-Id", getattr(g, "request_id", "-"))
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
-        response.headers.setdefault("X-Frame-Options", "DENY")
+        # A page that names its own frame-ancestors (only /test/embed) is meant
+        # to be framed by those sites; X-Frame-Options has no way to say
+        # "this other origin", and DENY beside it would only confuse.
+        if "frame-ancestors" not in response.headers.get("Content-Security-Policy", ""):
+            response.headers.setdefault("X-Frame-Options", "DENY")
         response.headers.setdefault("Referrer-Policy", "same-origin")
         # Only assert HSTS in production (HTTPS); avoid trapping dev users
         # on http://localhost into an HTTPS-only state.

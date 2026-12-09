@@ -490,20 +490,34 @@ def _direction_anchor_index(blocks: list) -> int:
     (jobs i7yl, 6g93, eh2x, fjyh: their NCBI hits were short fragments with no
     ITS landmark at all, so ORIENT could not fix them either). The anchor is a
     record with a 5.8S core within CORE_MAX_MM on the forward strand that
-    ORIENT calls forward; the cheap core search runs first so a non-ITS marker,
-    which has no anchor, costs one motif search per record.
+    ORIENT calls forward; the cheap core search runs first.
+
+    A dataset with no forward core anywhere (a non-ITS marker) falls back to
+    the first record ORIENT calls forward on strong evidence: its best forward
+    motif hit within CORE_MAX_MM and no reverse hit that good. Jobs pm5n and
+    olsl (16 mammal 18S records, 14 called forward on an exact ITS1-F site)
+    had a reversed first record and MAFFT turned the other 15 to match it. A
+    lone 4-mismatch hit is not enough: ITS1-F matches its own reverse
+    complement one base along at exactly 4 mismatches.
     """
     from app.services.orientation_service import (
         CORE_IDX, CORE_MAX_MM, FWD_MOTIFS, best_hit, decide_orientation,
     )
 
+    fallback = None
     for index, block in enumerate(blocks):
         seq = "".join(block.splitlines()[1:])
-        if best_hit(seq, FWD_MOTIFS[CORE_IDX], CORE_MAX_MM) is None:
+        if best_hit(seq, FWD_MOTIFS[CORE_IDX], CORE_MAX_MM) is not None:
+            if decide_orientation(seq)[0] == "forward":
+                return index
             continue
-        if decide_orientation(seq)[0] == "forward":
-            return index
-    return 0
+        if fallback is None:
+            orientation, fwd, rev = decide_orientation(seq)
+            if (orientation == "forward" and fwd.best is not None
+                    and fwd.best.mism <= CORE_MAX_MM
+                    and not any(hit.mism <= CORE_MAX_MM for hit in rev.hits)):
+                fallback = index
+    return fallback or 0
 
 
 def _write_direction_anchored_input(input_fasta: Path, logger):

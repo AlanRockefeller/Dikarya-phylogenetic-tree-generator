@@ -983,9 +983,12 @@ def run_mycomap_blast_refresh_job(params: dict) -> dict:
     """
     from app.services.mycomap_service import (
         MycoMapRerunError,
-        get_mycomap_ncbi_rerun_wait_seconds,
+        get_mycomap_ncbi_rerun_max_checks,
         get_mycomap_org_rerun_poll_interval_seconds,
         get_mycomap_org_rerun_poll_max_attempts,
+        mycomap_ncbi_rerun_elapsed_seconds,
+        mycomap_ncbi_rerun_still_pending,
+        next_mycomap_ncbi_rerun_check_seconds,
         rerun_mycomap_result,
         resolve_mycomap_result_reference,
         validate_mycomap_rerun_limit,
@@ -1138,10 +1141,13 @@ def run_mycomap_blast_refresh_job(params: dict) -> dict:
                 return {"status": "error", "error": ncbi_error}
             try:
                 rerun_mycomap_result(reference, "ncbi", ncbi_limit)
-                wait_seconds = get_mycomap_ncbi_rerun_wait_seconds()
+                ncbi_wait = {"provider": "com", "result_id": blast_id,
+                             "ncbi_rerun_requested_at": time.time()}
+                wait_seconds = next_mycomap_ncbi_rerun_check_seconds(0)
                 if job:
                     job.meta["mycomap_refresh_stage"] = "waiting_for_ncbi"
                     job.meta["mycomap_refresh_warnings"] = warnings
+                    job.meta["mycomap_ncbi_rerun_wait"] = ncbi_wait
                     job.save_meta()
                 # The resumption RQ schedules here emits another job.started,
                 # which reads exactly like the restart of a failed attempt. Say
@@ -1152,11 +1158,31 @@ def run_mycomap_blast_refresh_job(params: dict) -> dict:
                     "reason=mycomap_ncbi_rerun resume_in_seconds=%s",
                     wait_seconds,
                 )
-                return Retry(max=1, interval=wait_seconds)
+                return Retry(max=get_mycomap_ncbi_rerun_max_checks(),
+                             interval=wait_seconds)
             except (MycoMapRerunError, OrgResultError) as exc:
                 warning = f"MycoMap NCBI BLAST could not be rebuilt; using saved results instead. {exc}"
                 logger.warning("%s blast_id=%s", warning, blast_id)
                 warnings.append(warning)
+
+    # Alan 11/17/26 - Check a queued MycoMap.com NCBI rebuild with a backoff
+    # instead of one fixed 10-minute wait (see MYCOMAP_NCBI_RERUN_MAX_WAIT_SECONDS).
+    # Once the budget is spent this falls through and imports what MycoMap has,
+    # as the fixed wait did. Jobs queued before this change have no wait record.
+    ncbi_wait = job.meta.get("mycomap_ncbi_rerun_wait") if (job and resuming) else None
+    if not org_provider and isinstance(ncbi_wait, dict):
+        if mycomap_ncbi_rerun_still_pending(ncbi_wait, url, blast_id=blast_id):
+            wait_seconds = next_mycomap_ncbi_rerun_check_seconds(
+                mycomap_ncbi_rerun_elapsed_seconds(ncbi_wait)
+            )
+            job.meta["mycomap_ncbi_rerun_wait"] = ncbi_wait
+            job.save_meta()
+            logger.info(
+                "event=job.deferred Waiting for MycoMap NCBI results "
+                "reason=mycomap_ncbi_rerun resume_in_seconds=%s check=%s",
+                wait_seconds, ncbi_wait.get("ncbi_rerun_checks"),
+            )
+            return Retry(max=get_mycomap_ncbi_rerun_max_checks(), interval=wait_seconds)
 
     # Alan 10/7/26 - The MycoMap panel refreshes first and then runs its normal
     # /api/mycomap import (filters, dedup, BLAST metrics), so gathering the
@@ -1241,7 +1267,13 @@ def _defer_for_inat_rate_limit(job, job_id: str, exc: Exception) -> Optional[Ret
         meta_key, limit = "mycomap_unavailable_deferrals", MYCOMAP_UNAVAILABLE_MAX_DEFERRALS
         wait_seconds = MYCOMAP_UNAVAILABLE_DEFER_SECONDS + random.randint(0, 30)
         service, detail, reason = (
-            "MycoMap", "MycoMap is not answering right now.", "mycomap_unavailable",
+            "MycoMap",
+            # Which site is down and how, when the preparation could tell
+            # (e.g. "MycoMap.com is not responding (Cloudflare error 522 ...),
+            # and MycoMap.org is down for maintenance right now.").
+            str(details.get("mycomap_unavailable_message") or "").strip()
+            or "MycoMap is not answering right now.",
+            "mycomap_unavailable",
         )
     elif cooldown > 0:
         meta_key, limit = "inat_cooldown_waits", INAT_COOLDOWN_MAX_WAITS
@@ -1539,6 +1571,9 @@ def run_phylo_job(job_params: dict) -> dict:
                                 # Each deferred poll re-enters here; reuse this
                                 # job's own copy of the observation between polls.
                                 observation_reuse_owner=job_id,
+                                mycomap_org_sequence_id=tree_preparation.get(
+                                    "mycomap_org_sequence_id"
+                                ),
                             )
                     except PreparationError as exc:
                         deferral = _defer_for_inat_rate_limit(job, job_id, exc)
@@ -1559,13 +1594,15 @@ def run_phylo_job(job_params: dict) -> dict:
                         get_mycomap_bulk_throttle_max_wait_attempts,
                         get_mycomap_creation_discovery_max_attempts,
                         get_mycomap_creation_discovery_poll_interval_seconds,
-                        get_mycomap_ncbi_poll_interval_seconds,
+                        get_mycomap_ncbi_local_fallback_seconds,
                         get_mycomap_ncbi_poll_max_attempts,
                         get_mycomap_ncbi_queue_position,
-                        get_mycomap_ncbi_rerun_wait_seconds,
+                        get_mycomap_ncbi_rerun_max_checks,
                         get_mycomap_org_rerun_poll_interval_seconds,
                         get_mycomap_org_rerun_poll_max_attempts,
                         describe_mycomap_queue_position,
+                        mycomap_ncbi_rerun_elapsed_seconds,
+                        next_mycomap_ncbi_rerun_check_seconds,
                         record_mycomap_queue_position,
                     )
 
@@ -1580,11 +1617,25 @@ def run_phylo_job(job_params: dict) -> dict:
                         wait_seconds = get_mycomap_creation_discovery_poll_interval_seconds(
                             discovery_elapsed
                         )
+                    elif auto_created:
+                        # Alan 11/17/26 - Most auto-created BLASTs have NCBI
+                        # results within a minute, so poll on the same backoff
+                        # as a rebuild (15 s at first, then a quarter of the
+                        # time waited) instead of a flat minute, up to the
+                        # local-fallback time.
+                        ncbi_started = rerun_details.setdefault(
+                            "ncbi_poll_started_at", time.time()
+                        )
+                        wait_seconds = next_mycomap_ncbi_rerun_check_seconds(
+                            max(0.0, time.time() - float(ncbi_started)),
+                            budget_seconds=get_mycomap_ncbi_local_fallback_seconds(),
+                        )
                     else:
                         wait_seconds = (
-                            get_mycomap_ncbi_poll_interval_seconds() if auto_created
-                            else get_mycomap_org_rerun_poll_interval_seconds() if org_rerun
-                            else get_mycomap_ncbi_rerun_wait_seconds()
+                            get_mycomap_org_rerun_poll_interval_seconds() if org_rerun
+                            else next_mycomap_ncbi_rerun_check_seconds(
+                                mycomap_ncbi_rerun_elapsed_seconds(rerun_details)
+                            )
                         )
                     # A bulk job can wait for a creation slot before discovery
                     # or NCBI polling starts. Count that phase separately, with
@@ -1593,13 +1644,25 @@ def run_phylo_job(job_params: dict) -> dict:
                     if throttle_wait:
                         wait_counter_key = "mycomap_throttle_waits"
                         max_retry_attempts = get_mycomap_bulk_throttle_max_wait_attempts()
+                        # Sleep until this job's turn in the line for a slot
+                        # (bulk_mycomap_creation_wait_seconds), not one flat
+                        # minute: a batch's jobs all woke every minute and all
+                        # but one were refused again.
+                        try:
+                            wait_seconds = max(5, int(
+                                rerun_details.get("creation_throttle_wait_seconds")
+                                or wait_seconds
+                            ))
+                        except (TypeError, ValueError):
+                            pass
                     else:
                         wait_counter_key = "mycomap_wait_attempts"
                         max_retry_attempts = (
                             get_mycomap_creation_discovery_max_attempts()
                             + get_mycomap_ncbi_poll_max_attempts()
                             if auto_created else
-                            get_mycomap_org_rerun_poll_max_attempts() if org_rerun else 1
+                            get_mycomap_org_rerun_poll_max_attempts() if org_rerun
+                            else get_mycomap_ncbi_rerun_max_checks()
                         )
                     # Alan 9/23/26 - RQ 2.6.1 only increments number_of_retries on
                     # the immediate-requeue path (Job._handle_retry_result); a
@@ -1628,7 +1691,12 @@ def run_phylo_job(job_params: dict) -> dict:
                     # A rerun deferral never polls, so it has no queue position of
                     # its own -- ask once here, since this message is the only thing
                     # telling the user how long the MycoMap wait is likely to be.
-                    if not auto_created and not creation_pending and (
+                    # A MycoMap.com rebuild that has already been checked on
+                    # resume (mycomap_ncbi_rerun_still_pending) recorded the
+                    # position then; asking again would double every poll.
+                    if not auto_created and not creation_pending and not (
+                        rerun_details.get("ncbi_rerun_checks")
+                    ) and (
                         not org_rerun or "ncbi" in (rerun_details.get("org_wait_sources") or [])
                     ):
                         rerun_details = record_mycomap_queue_position(
@@ -1652,8 +1720,16 @@ def run_phylo_job(job_params: dict) -> dict:
                             rerun_details, first=announced_position is None
                         )
                         rerun_details["ncbi_queue_position_announced"] = current_position
+                    # A MycoMap.com rebuild is polled with a backoff rather than
+                    # one fixed wait; announce it once, not on every check.
+                    announce_wait = (
+                        org_rerun or creation_pending
+                        or rerun_details.get("creation_throttled")
+                        or (auto_created
+                            and not int(rerun_details.get("ncbi_poll_attempt") or 0))
+                        or (not auto_created and wait_attempts == 1)
+                    )
                     if auto_created:
-                        poll_attempt = int(rerun_details.get("ncbi_poll_attempt") or 0)
                         if rerun_details.get("creation_throttled"):
                             waiting_message = (
                                 "Waiting for a MycoMap BLAST slot. Dikarya keeps "
@@ -1682,7 +1758,8 @@ def run_phylo_job(job_params: dict) -> dict:
                                 waiting_message = (
                                     "MycoMap BLAST was created from the selected Mushroom "
                                     "Observer ITS sequence. NCBI results are not ready yet; "
-                                    f"check {poll_attempt + 1} will run in one minute."
+                                    f"checking again in {wait_seconds} seconds, then less "
+                                    "often the longer it takes."
                                 )
                             else:
                                 url_note = (
@@ -1693,8 +1770,9 @@ def run_phylo_job(job_params: dict) -> dict:
                                 waiting_message = (
                                     "MycoMap BLAST was created from the observation's DNA "
                                     f"Barcode ITS and {url_note}. "
-                                    f"NCBI results are not ready yet; check {poll_attempt + 1} "
-                                    "will run in one minute."
+                                    "NCBI results are not ready yet; checking again in "
+                                    f"{wait_seconds} seconds, then less often the longer "
+                                    "it takes."
                                 )
                     elif org_rerun:
                         org_sources = " and ".join(
@@ -1708,11 +1786,12 @@ def run_phylo_job(job_params: dict) -> dict:
                         )
                     else:
                         waiting_message = (
-                            "MycoMap NCBI BLAST was queued. This tree will resume "
-                            f"in about {max(1, round(wait_seconds / 60))} minute"
-                            f"{'s' if max(1, round(wait_seconds / 60)) != 1 else ''}; "
-                            "other tree jobs can run while it waits."
+                            "MycoMap NCBI BLAST rebuild was queued. Most finish "
+                            "within a few minutes; this tree checks again in "
+                            f"{wait_seconds} seconds, then less often the longer it "
+                            "takes. Other tree jobs can run while it waits."
                         )
+
 
                     db_job = Job.query.get(job_id)
                     if db_job:
@@ -1755,7 +1834,8 @@ def run_phylo_job(job_params: dict) -> dict:
 
                     for warning in refresh_warnings:
                         publish_overview(job_id, warning, icon=STATE_FAILED)
-                    publish_overview(job_id, waiting_message)
+                    if announce_wait:
+                        publish_overview(job_id, waiting_message)
                     if queue_message:
                         publish_overview(job_id, queue_message)
                     publish_job_queued(job_id)
@@ -2033,14 +2113,41 @@ def run_phylo_job(job_params: dict) -> dict:
                         json.dump(blast_result, f, indent=2)
 
                     fasta_path = blast_result.get("fasta_path")
-                    if fasta_path:
-                        with open(fasta_path, "r") as src, open(job_dir / "blast" / "blast_sequences.fasta", "w") as dst:
-                            dst.write(src.read())
-                        with open(fasta_path, "r") as src:
-                            input_raw_path.write_text(src.read(), encoding="utf-8")
-                        logger.info(f"Replaced input FASTA with BLAST-expanded dataset from {fasta_path}")
-                    
                     hit_count = blast_result.get("sequence_count", 0)
+                    if fasta_path:
+                        with open(fasta_path, "r") as src:
+                            hits_fasta = src.read()
+                        (job_dir / "blast" / "blast_sequences.fasta").write_text(
+                            hits_fasta, encoding="utf-8"
+                        )
+                        # Zero hits (fresh or cached as an empty .fasta): one
+                        # sequence cannot make a tree, so fail here, at BLAST,
+                        # with a message the user can act on.
+                        if not hit_count or fasta_record_count(hits_fasta) == 0:
+                            raise ValueError(
+                                "BLAST found no similar sequences in GenBank for "
+                                "this query, so there is nothing to build a tree "
+                                "with. Check that the sequence is DNA and long "
+                                "enough to search (short fragments rarely match), "
+                                "or add related sequences yourself and submit "
+                                "them together."
+                            )
+                        if input_type == "accession_list":
+                            # blast_from_accessions already merged the query
+                            # accessions into the cached set.
+                            merged_fasta = hits_fasta
+                        else:
+                            # The cache file is shared by query hash, so the
+                            # user's own record is added here, first, rather
+                            # than written into the cache. Exact-duplicate
+                            # cleanup keeps the first copy, i.e. the user's.
+                            merged_fasta = sequence.rstrip("\n") + "\n" + hits_fasta
+                        input_raw_path.write_text(merged_fasta, encoding="utf-8")
+                        logger.info(
+                            "Expanded input FASTA with %s BLAST hit(s) from %s",
+                            hit_count, fasta_path,
+                        )
+
                     blast_detail = f"BLAST complete: {hit_count} related sequences found"
                     publish_step_done(job_id, STEP_BLAST, blast_detail)
                     update_step_meta(job, STEP_BLAST, {"state": STATE_DONE, "detail": blast_detail})
@@ -2060,7 +2167,12 @@ def run_phylo_job(job_params: dict) -> dict:
 
             # Final guard: alignment requires input_raw.fasta
             if not input_raw_path.exists() or input_raw_path.stat().st_size == 0:
-                raise FileNotFoundError(f"Missing or empty input FASTA: {input_raw_path}")
+                logger.error("Missing or empty input FASTA: %s", input_raw_path)
+                raise FileNotFoundError(
+                    "This job's input sequences were missing or empty when "
+                    "processing started. Return to Tree Builder and submit the "
+                    "sequences again. If this repeats, report the job ID."
+                )
 
             # After input is finalized: ensure enough sequences to build alignment/tree
             final_fasta = input_raw_path.read_text(encoding="utf-8", errors="replace")
@@ -2552,7 +2664,26 @@ def run_phylo_job(job_params: dict) -> dict:
 
             require_valid_pipeline_outputs(job_dir, job_params, logger)
 
-            tree_detail = f"Tree built using {_tree_method_display(tree_method)}"
+            # Alan 12/3/26 - A tree built from a Tree Builder BLAST search treats the
+            # searched sequence as its sequence of interest. Never fails the job.
+            try:
+                from app.services.tree_edit_service import (
+                    apply_blast_query_sequence_of_interest,
+                )
+                blast_query_tip = apply_blast_query_sequence_of_interest(
+                    job_dir, job_params.get("sequence_metadata"),
+                )
+                if blast_query_tip:
+                    logger.info("event=job.blast_query_sequence_of_interest set=true")
+            except Exception as exc:
+                from app.services.log_context import log_degradation
+                log_degradation(
+                    logger, "blast_query_soi_failed",
+                    "Tree built, but its BLAST query could not be made the sequence of interest",
+                    exception=type(exc).__name__,
+                )
+
+            tree_detail =f"Tree built using {_tree_method_display(tree_method)}"
             publish_step_done(job_id, STEP_TREE, tree_detail)
             update_step_meta(job, STEP_TREE, {"state": STATE_DONE, "detail": tree_detail})
 
@@ -2678,11 +2809,27 @@ def run_phylo_job(job_params: dict) -> dict:
                             "Posted Phylogenetic Tree link to iNaturalist observation.",
                             icon=STATE_DONE,
                         )
-                    else:
+                    elif (inat_result.get("status") == "skipped"
+                          and inat_result.get("skipped_reason")):
+                        # A deliberate skip (the observation already has a tree
+                        # link, or the user asked to keep it) used to be
+                        # announced as a failed update.
                         publish_overview(
                             job_id,
-                            "Tree built; iNaturalist update did not succeed "
-                            "(tree is still available).",
+                            "Tree built. The observation's existing Phylogenetic "
+                            "Tree link on iNaturalist was left unchanged.",
+                            icon=STATE_DONE,
+                        )
+                    else:
+                        # Say why when iNaturalist gave a reason (an observer
+                        # who accepts no fields from others, a rate limit).
+                        inat_reason = str(inat_result.get("user_message") or "").strip()
+                        publish_overview(
+                            job_id,
+                            "Tree built, but its link could not be added to the "
+                            "iNaturalist observation. "
+                            + (f"{inat_reason} " if inat_reason else "")
+                            + "The tree is still available.",
                             icon=STATE_FAILED,
                         )
             except Exception as _inat_err:

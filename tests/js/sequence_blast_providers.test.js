@@ -61,6 +61,9 @@ function harness(fetchResult) {
         showStatus(message, level) { statuses.push({ message, level }); },
         reportWorkflowFailure(action, error) { failures.push({ action, error }); },
         httpError(response, message) { return Object.assign(new Error(message), { httpStatus: response.status }); },
+        // The shipped handlers read the queue as sequenceQueue (blastQueryRecord,
+        // markBlastQueryInQueue); expose the same array addSequences fills.
+        sequenceQueue: queue,
         addSequences(sequences) { queue.push(...sequences); return sequences.length; },
         async fetchInBackground(url, options) {
             calls.push({ url, options, body: JSON.parse(options.body) });
@@ -131,7 +134,8 @@ test('MycoMap Paste shortcut queues returned metrics and saves its MycoMap.org p
     assert.deepEqual(h.opened, ['mycomap_blast']);
     assert.equal(h.calls[0].url, '/api/mycomap/blast');
     assert.equal(h.calls[0].body.query, DNA);
-    assert.deepEqual(h.queue, [hit]);
+    // The searched sequence is queued first, under its own header, as the sequence of interest.
+    assert.deepEqual(JSON.parse(JSON.stringify(h.queue)), [{ name: 'my_query', sequence: DNA, organism: '', blast_query: true }, hit]);
     assert.equal(h.run('lastMycomapBlastUrl'), 'https://mycomap.org/mycoblast/123');
     assert.equal(h.run('importFilterDetails.mycomap.counts.contaminant'), 1);
     assert.equal(h.run('importFilterDetails.mycomap.filtered_records[0].name'), 'excluded contaminant');
@@ -153,7 +157,7 @@ test('failure preserves pasted and provider input, restores buttons and permits 
     assert.match(h.statuses.at(-1).message, /MycoMap is temporarily unavailable/);
     await h.nodes.paste_mycomap_blast_btn.click();
     assert.equal(h.calls.length, 2);
-    assert.equal(h.queue.length, 1);
+    assert.deepEqual(h.queue.map(seq => seq.name), ['BLAST Query', 'retry hit']);
 });
 
 test('one running request guards both providers and shortcuts even after input changes', async () => {
@@ -210,7 +214,7 @@ test('a timed-out NCBI search offers Continue and preserves the same query and s
     assert.equal(h.nodes.blast_query.value, DNA);
     await h.nodes.blast_btn.click();
     assert.deepEqual(h.calls[0].body, h.calls[1].body);
-    assert.equal(h.queue[0].name, 'continued result');
+    assert.deepEqual(h.queue.map(seq => seq.name), ['BLAST Query', 'continued result']);
 });
 
 test('a pending NCBI response returns control without queueing or reporting an error', async () => {
@@ -226,7 +230,7 @@ test('a pending NCBI response returns control without queueing or reporting an e
     assert.equal(h.failures.at(-1).error.expected, true);
     await h.nodes.blast_btn.click();
     assert.deepEqual(h.calls[0].body, h.calls[1].body);
-    assert.equal(h.queue[0].name, 'continued result');
+    assert.deepEqual(h.queue.map(seq => seq.name), ['BLAST Query', 'continued result']);
 });
 
 test('known MycoMap refusal disables both entry points and keeps NCBI available', async () => {
@@ -241,4 +245,28 @@ test('known MycoMap refusal disables both entry points and keeps NCBI available'
     assert.equal(h.nodes.paste_blast_btn.disabled, false);
     await h.run("runBlastSearch('mycomap_blast')");
     assert.equal(h.calls.length, 0);
+});
+
+test('MycoMap search still running NCBI queues local hits now and NCBI hits when they arrive', async () => {
+    const local = { name: 'MycoMap#1 local hit', sequence: DNA, hit_source: 'local' };
+    const ncbi = { name: 'OP739129 ncbi hit', sequence: DNA, hit_source: 'ncbi' };
+    const h = harness(attempt => [
+        response({ sequences: [local], ncbi_pending: true, ncbi_result_id: '743893',
+            mycomap_blast_url: 'https://mycomap.org/mycoblast/743893' }),
+        response({ status: 'pending', ncbi_pending: true, ncbi_result_id: '743893' }),
+        response({ status: 'success', sequences: [ncbi], ncbi_pending: false }),
+    ][attempt - 1]);
+    h.run('setTimeout = fn => fn();');
+    h.nodes.mycomap_blast_min_identity.value = '95';
+    await h.input('mycomap_blast_query', DNA);
+    await h.nodes.mycomap_blast_btn.click();
+    for (let i = 0; i < 20 && h.calls.length < 3; i += 1) await new Promise(resolve => setImmediate(resolve));
+    for (let i = 0; i < 5; i += 1) await new Promise(resolve => setImmediate(resolve));
+    assert.equal(h.calls.length, 3);
+    assert.deepEqual(h.calls[1].body, { ncbi_result_id: '743893', min_identity: '95', max_sequences: '50' });
+    assert.deepEqual(h.queue.map(seq => seq.name), ['BLAST Query', local.name, ncbi.name]);
+    assert.equal(h.queue[0].blast_query, true);
+    assert.match(h.statuses.at(-1).message, /NCBI results arrived: added 1 new sequence/);
+    // Collecting the NCBI half never holds the one-search-at-a-time guard.
+    assert.equal(h.run('blastRunning'), false);
 });

@@ -7,6 +7,8 @@ import pytest
 
 from app.services import mycomap_org_service as org
 from app.services.mycomap_service import (
+    describe_mycomap_url_problem, normalize_mycomap_url,
+    parse_mycomap_org_sequence_url,
     parse_mycomap_result_reference, resolve_mycomap_result_reference,
 )
 
@@ -21,16 +23,128 @@ def test_org_result_paths(url, kind):
 
 
 @pytest.mark.parametrize("url", [
-    "http://mycomap.org/mycoblast/1",
     "https://mycomap.org.evil.test/mycoblast/1",
     "https://evil@mycomap.org/mycoblast/1",
+    "https://evil@mycomap.org/mycoblast/1?x=1",
     "https://mycomap.org:8443/mycoblast/1",
     "https://mycomap.org/mycoblast/nope",
     "https://mycomap.org/other/1",
-    "https://mycomap.org/mycoblast/1?redirect=evil",
+    "https://mycomap.org/other/1?x=1",
+    "https://mycomap.org/blast-results/0",
+    "https://evil.test/?q=mycomap.org/mycoblast/1",
 ])
 def test_org_rejects_unsupported_urls(url):
     assert parse_mycomap_result_reference(url) is None
+
+
+@pytest.mark.parametrize("url,expected,fixes", [
+    # 2026-11-18: the right path, refused four times for its suffix.
+    ("https://mycomap.org/blast-results/135863438/817035?tab=ncbi",
+     "https://mycomap.org/blast-results/135863438/817035", ["query"]),
+    ("https://mycomap.org/mycoblast/1#local", "https://mycomap.org/mycoblast/1", ["fragment"]),
+    ("https://mycomap.org/mycoblast/1?redirect=evil", "https://mycomap.org/mycoblast/1", ["query"]),
+    ("http://mycomap.org/mycoblast/1", "https://mycomap.org/mycoblast/1", ["https"]),
+    ("mycomap.org/mycoblast/1", "https://mycomap.org/mycoblast/1", ["scheme"]),
+    ("  <https://mycomap.org/mycoblast/1>. ", "https://mycomap.org/mycoblast/1", ["wrapping"]),
+])
+def test_repairable_org_links_are_normalized_not_rejected(url, expected, fixes):
+    normalized, applied = normalize_mycomap_url(url)
+    assert (normalized, applied) == (expected, fixes)
+    # The reference carries the canonical URL, which is what gets fetched/stored.
+    assert parse_mycomap_result_reference(url)["url"] == expected
+
+
+def test_com_links_keep_their_query():
+    url = "https://mycomap.com/index.php?controller=blast&do=results&db=ncbi&id=12"
+    assert normalize_mycomap_url(url) == (url, [])
+
+
+@pytest.mark.parametrize("url,reason", [
+    ("https://www.inaturalist.org/observations/1", "wrong_host"),
+    ("https://mycomap.org/other/363822", "org_unsupported_path"),
+    ("https://mycomap.org/blast-results/0", "observation_zero"),
+    ("https://evil@mycomap.org/mycoblast/1", "credentials_or_port"),
+    ("https://mycomap.com/somewhere/else", "com_unsupported_path"),
+    ("not a link", "not_a_url"),
+])
+def test_rejections_name_their_reason(url, reason):
+    assert describe_mycomap_url_problem(normalize_mycomap_url(url)[0])[0] == reason
+
+
+def _rows(*ids, observation=135863438):
+    return [{"id": i, "inatObservationId": observation, "scientificName": f"Entoloma {i}"}
+            for i in ids]
+
+
+def test_an_observation_link_uses_its_only_sequence():
+    reference = parse_mycomap_result_reference("https://mycomap.org/blast-results/135863438")
+    assert reference["kind"] == "observation"
+    metadata = {"inatObservationId": 135863438,
+                "blastMetadata": {"MM_Blast_Link": "https://mycomap.com/path/view/715504"}}
+    with (
+        patch.object(org, "observation_rows",
+                     return_value={"inat:135863438": _rows(817035), "mo:135863438": []}),
+        patch.object(org, "_json", return_value=metadata) as read,
+    ):
+        assert org.resolve_result_id(reference) == "715504"
+    read.assert_called_once_with("sequence-metadata/817035")
+
+
+def test_an_observation_with_several_sequences_lists_their_links():
+    reference = parse_mycomap_result_reference("https://mycomap.org/blast-results/135863438/")
+    with patch.object(org, "observation_rows",
+                      return_value={"inat:135863438": _rows(817035, 817047), "mo:135863438": []}):
+        with pytest.raises(org.OrgResultError) as caught:
+            org.resolve_result_id(reference)
+    assert caught.value.status == 400 and not caught.value.retryable
+    assert "https://mycomap.org/blast-results/135863438/817047" in str(caught.value)
+
+
+def test_an_observation_with_no_sequences_is_a_404():
+    reference = parse_mycomap_result_reference("https://mycomap.org/blast-results/42")
+    with patch.object(org, "observation_rows", return_value={"inat:42": [], "mo:42": []}):
+        with pytest.raises(org.OrgResultError) as caught:
+            org.resolve_result_id(reference)
+    assert caught.value.status == 404
+
+
+def test_observation_zero_matches_a_sequence_with_no_observation():
+    metadata = {"blastMetadata": {"MM_Blast_Link": "https://mycomap.com/path/view/627080"}}
+    with patch.object(org, "_json", return_value=metadata):
+        result = resolve_mycomap_result_reference(
+            "https://mycomap.org/admin/blast-results/0/761935"
+        )
+    assert result["result_id"] == "627080"
+
+
+def test_a_sequence_page_is_one_sequence_not_a_blast_result():
+    # 2026-12-08: read as the BLAST run on it, /sequences/909151 imported 50 hits.
+    assert parse_mycomap_result_reference("https://mycomap.org/sequences/909151") is None
+    assert parse_mycomap_org_sequence_url("https://mycomap.org/sequences/909151/?tab=x") == "909151"
+    assert parse_mycomap_org_sequence_url("mycomap.org/sequences/909151") == "909151"
+    for url in ("https://mycomap.org/sequences/0",
+                "https://mycomap.org.evil.test/sequences/1",
+                "https://evil@mycomap.org/sequences/1",
+                "https://mycomap.org/mycoblast/1",
+                "https://mycomap.com/sequences/1"):
+        assert parse_mycomap_org_sequence_url(url) is None, url
+
+
+def test_fetch_sequence_labels_it_like_a_local_hit():
+    row = {"id": "909151", "scientificName": "Psilocybe cokeriana",
+           "title": "B04-MICH12130-MP341365-1.v1 ric=21", "inatObservationId": None,
+           "moObservationId": None, "sequence": "acgt-nnACGT", "flags": ["low-ric"],
+           "location": ""}
+    with patch.object(org, "_json", return_value={"sequences": [row]}) as read:
+        entry = org.fetch_sequence("909151")
+    read.assert_called_once_with("mycomap/sequences/batch?ids=909151")
+    assert entry["name"] == "MycoMap#909151 Psilocybe cokeriana"
+    assert entry["sequence"] == "ACGTNNACGT"
+    assert entry["mycomap_record_url"] == "https://mycomap.org/sequences/909151"
+    with patch.object(org, "_json", return_value={"sequences": []}):
+        with pytest.raises(org.OrgResultError) as caught:
+            org.fetch_sequence("1")
+    assert caught.value.status == 404
 
 
 def test_observation_link_resolves_through_sequence_metadata():

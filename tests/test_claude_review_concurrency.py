@@ -430,3 +430,90 @@ def test_lock_fake_rejects_invalid_lua_calls(bad_call):
     with pytest.raises(AssertionError):
         redis.eval(script.replace(good_call, bad_call), 1, 'lock', 'owner')
     assert redis.get('lock') == 'owner'
+
+
+# ---------------------------------------------------------------------------
+# Waiting out a busy reviewer (2026-11-18: four 503s, then "Review failed: 429")
+# ---------------------------------------------------------------------------
+
+def test_a_busy_refusal_says_when_the_oldest_review_should_finish():
+    redis = _FakeRedis()
+    redis.zsets[SLOT_KEY] = {"first": redis.now - 60, "second": redis.now - 10}
+    redis.zrange = lambda key, start, stop, withscores=False: sorted(
+        redis.zsets[key].items(), key=lambda item: item[1])[start:stop + 1]
+
+    with (
+        patch.object(Config, "CLAUDE_REVIEW_MAX_CONCURRENT", 2),
+        _with_redis(redis),
+        pytest.raises(service.TreeAnalysisBusy) as caught,
+    ):
+        service._acquire_slot()
+
+    # The oldest review started 60 s ago and typically takes 90 s (a second
+    # may pass between seeding the registry and refusing the request).
+    assert caught.value.retry_after_seconds in (29, 30)
+
+
+def test_a_busy_estimate_never_turns_a_refusal_into_a_pass():
+    # The fake has no zrange: the estimate fails, the refusal must still stand.
+    redis = _FakeRedis()
+    redis.zsets[SLOT_KEY] = {"first": redis.now - 5, "second": redis.now - 3}
+    with (
+        patch.object(Config, "CLAUDE_REVIEW_MAX_CONCURRENT", 2),
+        _with_redis(redis),
+        pytest.raises(service.TreeAnalysisBusy) as caught,
+    ):
+        service._acquire_slot()
+    assert caught.value.retry_after_seconds == service.BUSY_RETRY_MIN_SECONDS
+
+
+def test_endpoint_answers_503_with_retry_after_when_every_slot_is_busy(tmp_path):
+    response, status = _call_endpoint(
+        tmp_path, service.TreeAnalysisBusy("Claude is reviewing other trees right now.", 25)
+    )
+
+    assert status == 503
+    assert response.headers["Retry-After"] == "25"
+    assert response.get_json()["busy"] is True
+
+
+def test_waiting_answers_do_not_use_up_the_per_minute_allowance():
+    app = Flask(__name__)
+    with app.app_context():
+        def answer(status, retry_after=None):
+            response = app.response_class(status=status)
+            if retry_after:
+                response.headers["Retry-After"] = retry_after
+            return response
+
+        assert not routes._review_attempt_counts(answer(503, "25"))
+        assert not routes._review_attempt_counts(answer(409, "270"))
+        # A 503 with no Retry-After (feature off) and every real outcome count.
+        assert routes._review_attempt_counts(answer(503))
+        assert routes._review_attempt_counts(answer(200))
+        assert routes._review_attempt_counts(answer(502))
+
+
+def test_the_review_rate_limit_answers_in_json_with_retry_after():
+    app = Flask(__name__)
+    limit = type("Limit", (), {"reset_at": time.time() + 42})()
+    with app.test_request_context("/api/job/abcd/analysis/review", method="POST"):
+        response = routes._review_rate_limit_response(limit)
+    assert response.status_code == 429
+    assert 40 <= int(response.headers["Retry-After"]) <= 42
+    assert "Try again in" in response.get_json()["error"]
+
+
+def test_other_internal_api_limits_answer_in_json_but_pages_and_v1_do_not():
+    from app.extensions import _json_rate_limit_response
+
+    app = Flask(__name__)
+    limit = type("Limit", (), {"reset_at": time.time() + 300})()
+    with app.test_request_context("/api/genbank/accessions", method="POST"):
+        response = _json_rate_limit_response(limit)
+        assert response.status_code == 429
+        assert response.get_json()["error"].startswith("Too many requests")
+        assert "5 minutes" in response.get_json()["error"]
+    for path in ("/tree", "/api/v1/jobs"):
+        with app.test_request_context(path):
+            assert _json_rate_limit_response(limit) is None

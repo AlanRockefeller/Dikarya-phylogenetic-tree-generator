@@ -53,6 +53,9 @@ SCANNER_MARKERS = (
     # Appliance / webmail credential probes seen daily against this host.
     "/+cscoe+", "/remote/login", "/dana-na", "/global-protect", "/ecp/",
     "/onvif", "/device_service", "/mcp",
+    # Alan 12/3/26 - Config/manifest and Kubernetes secret probes from the
+    # 2026-12-02 credential sweeps; Dikarya serves none of these names.
+    "/appsettings.json", "/package.json", "/api/v1/namespaces/",
 )
 
 # Exact paths that only a scanner asks for. Exact matches, not prefixes: Dikarya
@@ -431,8 +434,8 @@ def classify_request_failure(
     ``job_id`` is the id extracted from the path when ``job_id_valid`` applies;
     only that value is tested for a documentation placeholder.
 
-    ``query`` is inspected for injection markers but is never returned and must
-    never be logged: it carries user input. ``app_segments`` is the set of
+    ``query`` is inspected for injection markers but is never returned; the
+    caller logs it itself when that helps. ``app_segments`` is the set of
     first path segments the Flask URL map actually serves, so a real page that
     404s is not mistaken for a scanner probe.
     """

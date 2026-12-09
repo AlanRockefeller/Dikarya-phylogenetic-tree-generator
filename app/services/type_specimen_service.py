@@ -11,9 +11,10 @@ Three sources, merged per accession:
   the Podaxis inyoensis holotype that GenBank files as P. pistillaris, is one.
   ``mycomap_org_service.curated_genbank_rows()`` hands every answer it gets to
   ``remember_mycomap_curation()``, which appends to
-  ``mycomap_curation_types.jsonl``; the refresh script re-asks about recent
-  jobs' accessions weekly, because a curator can set or clear the flag at any
-  time. Only a positive flag with a trusted ``typeBasis`` marks a tip (see
+  ``mycomap_curation_types.jsonl``. A curator can set or clear the flag at any
+  time; the refresh script's ``curation`` pass re-asks about recent jobs'
+  accessions, but only when run by hand (it left the weekly run on
+  2026-11-18). Only a positive flag with a trusted ``typeBasis`` marks a tip (see
   ``TRUSTED_CURATION_BASES``): ``isType: false`` means "not designated on
   MycoMap", not "not a type" (GenBank holotypes answer false), and the
   ``source`` basis is a keyword match that flags "RFLP type 52".

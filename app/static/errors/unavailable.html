@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<!-- Served by nginx (ops/nginx/dikarya, error_page 502 504) while Gunicorn is
+     restarting or too slow to answer, so Flask cannot render anything. The same
+     design as templates/errors/error.html, by hand: change the two together.
+     Every asset is under /static/, which nginx serves itself, so this page
+     loads fully while Dikarya is down. -->
+<html lang="en">
+<head>
+    <script>
+        // Same theme rule as partials/site_theme.html: "light"/"dark" or absent (System).
+        (function () {
+            var stored = null;
+            try { stored = localStorage.getItem('theme'); } catch (_) {}
+            var dark = stored === 'dark' || (stored !== 'light' && window.matchMedia
+                && window.matchMedia('(prefers-color-scheme: dark)').matches);
+            if (dark) {
+                document.documentElement.classList.add('dark');
+                document.documentElement.setAttribute('data-theme', 'dark');
+            }
+        })();
+    </script>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="robots" content="noindex">
+    <title>Restarting… back in a moment — Dikarya</title>
+    <link rel="icon" type="image/png" href="/static/favicon.ico/favicon-96x96.png" sizes="96x96">
+    <link rel="stylesheet" href="/static/vendor/display-fonts.css">
+    <link rel="stylesheet" href="/static/vendor/journal-fonts.css">
+    <link rel="stylesheet" href="/static/css/error_pages.css?v=5">
+</head>
+<body data-wait-for-health="1" data-retry-after="4">
+    <header class="ep-top">
+        <a class="ep-brand" href="/">Dikarya<span>.</span></a>
+    </header>
+
+    <main class="ep-main">
+        <section class="ep-card" aria-labelledby="ep-title">
+            <svg class="ep-art" viewBox="0 0 300 175" role="img" aria-label="A tree drawing itself in">
+                <path class="br draw" d="M20 85 H60 V45 H130 V25 H250"/>
+                <path class="br draw d2" d="M60 85 V125 H150 V105 H250"/>
+                <path class="br draw d2" d="M130 45 V65 H250"/>
+                <path class="br draw d3" d="M150 125 V145 H250"/>
+                <circle class="tip pop" cx="250" cy="25" r="6"/>
+                <circle class="tip pop" cx="250" cy="65" r="6"/>
+                <circle class="tip pop" cx="250" cy="105" r="6"/>
+                <circle class="tip pop" cx="250" cy="145" r="6"/>
+            </svg>
+
+            <p class="ep-code">Restarting</p>
+            <h1 class="ep-title" id="ep-title">Re-rooting… back in a moment.</h1>
+            <p class="ep-text">Dikarya didn't answer just now. Usually it is restarting,
+                which takes a few seconds, and jobs that are already running carry on.</p>
+            <p class="ep-text">This page reloads by itself as soon as Dikarya is back.</p>
+            <p class="ep-status" id="ep-status" role="status" aria-live="polite"></p>
+
+            <div class="ep-actions">
+                <button type="button" class="ep-btn ep-btn-primary" data-reload>Try again</button>
+                <a class="ep-btn" href="/">Home</a>
+            </div>
+        </section>
+    </main>
+
+    <footer class="ep-foot">Dikarya · fungal phylogenetics</footer>
+    <script src="/static/js/error_pages.js?v=4"></script>
+</body>
+</html>

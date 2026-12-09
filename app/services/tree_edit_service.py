@@ -274,6 +274,11 @@ def load_tree_state(job_dir: Path) -> Dict:
             except Exception as e:
                 state["is_midpoint_rooted"] = False
                 logging.warning(f"Default midpoint rooting skipped/failed: {e}")
+            # A tip labelled as the outgroup beats the midpoint: the submitter
+            # has said where the root is (job 0xrr).
+            labeled = root_on_labeled_outgroup(job_dir, state)
+            if labeled is not None:
+                state = labeled
 
         save_tree_state(job_dir, state)
         return state
@@ -2946,6 +2951,122 @@ def _recompute_tree_staged(
         "metadata": metadata
     }
 
+# A tip whose label says it is the outgroup ("OR987208 ... OUTGROUP", job 0xrr).
+# Whole word only, so "outgrouping" or an accession that happens to contain the
+# letters never matches.
+_OUTGROUP_LABEL_RE = re.compile(r"(?<![a-z])out[ _-]?groups?(?![a-z])", re.IGNORECASE)
+
+
+def labeled_outgroup_tips(tree_json: Dict, tip_names) -> List[str]:
+    """Tips (by tree name) whose displayed label marks them as the outgroup.
+
+    The displayed label is the rename when there is one, so a user can also mark
+    a tip by renaming it. Returned in tree order.
+    """
+    renames = tree_json.get("renames") or {}
+    pruned = set(tree_json.get("pruned_taxa") or [])
+    found = []
+    for name in tip_names:
+        if not name or name in pruned:
+            continue
+        display = renames.get(name) or name
+        if _OUTGROUP_LABEL_RE.search(display) or _OUTGROUP_LABEL_RE.search(name):
+            found.append(name)
+    return found
+
+
+def root_on_labeled_outgroup(job_dir: Path, tree_json: Dict) -> Optional[Dict]:
+    """Root on the tip(s) labelled as the outgroup, or return None.
+
+    Several labelled tips are rooted on as one clade when they form one in the
+    unrooted tree; otherwise on the first of them, with a warning. Works on a
+    copy, so None (nothing labelled, or the reroot failed) leaves tree_json as
+    it was. The result is recorded as an Auto root, so a recompute re-runs Auto
+    and finds the label again.
+    """
+    if not HAS_BIOPYTHON:
+        return None
+    try:
+        tree = _read_editable_tree(job_dir, tree_json, "reroot")
+    except Exception:
+        return None
+    terminals = [c for c in tree.get_terminals() if c.name]
+    tips = labeled_outgroup_tips(tree_json, [c.name for c in terminals])
+    if not tips or len(tips) >= len(terminals) - 1:
+        return None
+
+    warnings: List[str] = []
+    trial = copy_json_tree(tree_json)
+    try:
+        by_name = {c.name: c for c in terminals}
+        if len(tips) == 1:
+            reroot_preserving_support(tree, lambda: tree.root_with_outgroup(by_name[tips[0]]))
+        else:
+            # Root on an ingroup tip first, so the outgroup's common ancestor is
+            # a real clade unless the outgroup is not monophyletic.
+            wanted = set(tips)
+            anchor = next(c for c in terminals if c.name not in wanted)
+            reroot_preserving_support(tree, lambda: tree.root_with_outgroup(anchor))
+            mrca = tree.common_ancestor([by_name[t] for t in tips])
+            if {c.name for c in mrca.get_terminals()} == wanted:
+                reroot_preserving_support(tree, lambda: tree.root_with_outgroup(mrca))
+            else:
+                warnings.append(
+                    f"The {len(tips)} sequences labelled as outgroup do not form one "
+                    f"clade; rooted on {tips[0]}."
+                )
+                first = next(c for c in tree.get_terminals() if c.name == tips[0])
+                reroot_preserving_support(tree, lambda: tree.root_with_outgroup(first))
+                tips = [tips[0]]
+        _group_outgroup_at_root(tree, set(tips))
+        _split_root_branch(tree)
+    except Exception as exc:
+        logger.warning("Rooting on the labelled outgroup failed for %s: %s", job_dir, exc)
+        return None
+    # A failed write must not leave a rerooted Newick beside the old NEXUS and
+    # an unchanged tree state: put back whatever was there before.
+    written = [job_dir / "tree" / name for name in ("tree_pruned.newick", "tree_pruned.nexus")]
+    try:
+        before = {path: (path.read_bytes() if path.is_file() else None) for path in written}
+    except OSError as exc:
+        # Without a snapshot a failed write could not be undone, so do not start.
+        logger.warning("Rooting on the labelled outgroup skipped for %s: "
+                       "could not snapshot the tree files: %s", job_dir, exc)
+        return None
+    try:
+        trial = _write_rerooted_tree(job_dir, trial, tree, tips[0])
+    except Exception as exc:
+        logger.warning("Rooting on the labelled outgroup failed for %s: %s", job_dir, exc)
+        for path, content in before.items():
+            try:
+                if content is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    path.write_bytes(content)
+            except OSError as restore_exc:
+                logger.warning("Could not restore %s after a failed reroot: %s",
+                               path, restore_exc)
+        return None
+
+    trial["root_mode"] = "auto"
+    trial["root_target"] = tips[0]
+    trial["is_midpoint_rooted"] = False
+    trial["needs_sequence_of_interest"] = False
+    trial["rooting_info"] = {
+        "query_tip": trial.get("sequence_of_interest"),
+        "chosen_root_target": tips[0],
+        "chosen_by": "auto",
+        "reason": "labeled_outgroup",
+        "warnings": warnings,
+        "candidate_count": len(tips),
+        "rejected_count": 0,
+        "root_clade": {"rooted_on": "labeled_outgroup", "tip_count": len(tips)},
+    }
+    from app.services.log_context import sanitize_log_text
+    logger.info("Rooted on the labelled outgroup: %s", sanitize_log_text(", ".join(tips)))
+    return trial
+
+
 def apply_rooting_mode(job_dir: Path, tree_json: Dict, mode: str,
                         target: Optional[str] = None,
                         sequence_of_interest: Optional[str] = None) -> Dict:
@@ -3023,6 +3144,13 @@ def apply_rooting_mode(job_dir: Path, tree_json: Dict, mode: str,
         }
         return tree_json
 
+    # A tip labelled as the outgroup is the user's own answer to "where is the
+    # root?", so Auto takes it before guessing one from the sequence of interest.
+    if mode == "auto":
+        labeled = root_on_labeled_outgroup(job_dir, tree_json)
+        if labeled is not None:
+            return labeled
+
     # auto or most_divergent_hit
     choice = choose_auto_root_target(job_dir, tree_json, mode=mode)
 
@@ -3089,7 +3217,13 @@ def apply_auto_root_default(job_dir: Path, tree_json: Dict, focal_tip: str,
     """
     if not focal_tip:
         return tree_json
-    if (tree_json.get("root_mode") or "") not in ("", "MIDPOINT"):
+    # A build-time root on a labelled outgroup is also a default: re-running
+    # Auto with the focal tip keeps that root and records the focal tip.
+    labeled_default = (
+        (tree_json.get("root_mode") or "") == "auto"
+        and (tree_json.get("rooting_info") or {}).get("reason") == "labeled_outgroup"
+    )
+    if (tree_json.get("root_mode") or "") not in ("", "MIDPOINT") and not labeled_default:
         return tree_json
     trial = copy_json_tree(tree_json)
     trial["sequence_of_interest"] = focal_tip
@@ -3099,6 +3233,55 @@ def apply_auto_root_default(job_dir: Path, tree_json: Dict, focal_tip: str,
     except Exception:
         logger.warning("Auto-root default failed for %s", job_dir, exc_info=True)
         return tree_json
+
+
+# Alan 12/3/26 - A Tree Builder BLAST search flags its query in sequence_metadata
+# (`blast_query: true`); the tree built from it treats that tip as the sequence
+# of interest, as iNat/MO-sourced trees treat their source observation.
+def apply_blast_query_sequence_of_interest(job_dir: Path,
+                                           sequence_metadata: Any) -> Optional[str]:
+    """Make the flagged BLAST query tip the tree's sequence of interest.
+
+    Runs once, right after the tree is built. Returns the tip name, or None when
+    there is no single flagged row, it matches no single tip, or the state
+    already names a sequence of interest (never replaced). Auto root becomes
+    the default through apply_auto_root_default(), the same policy as a
+    single-tip iNat highlight; if that cannot apply, the tip is still recorded.
+    """
+    from app.services.tree_rooting_service import _tree_tip_set
+
+    rows = [row for row in (sequence_metadata or [])
+            if isinstance(row, dict) and row.get("blast_query") is True]
+    if len(rows) != 1:
+        return None
+    wanted = [str(rows[0].get(key) or "").strip() for key in ("fasta_header", "name")]
+    wanted = [name for name in wanted if name]
+    if not wanted:
+        return None
+
+    with tree_state_lock(job_dir):
+        state = load_tree_state(job_dir)
+        if not state or not isinstance(state.get("tree_structure"), dict):
+            return None
+        if state.get("sequence_of_interest"):
+            return None
+        tips = _tree_tip_set(state)
+        tip = next((name for name in wanted if name in tips), None)
+        if tip is None:
+            # Header sanitization can leave only the leading ID; accept that
+            # only when it names exactly one tip.
+            first = wanted[0].split()[0]
+            matches = [name for name in tips if name.split() and name.split()[0] == first]
+            tip = matches[0] if len(matches) == 1 else None
+        if tip is None:
+            return None
+        state = apply_auto_root_default(job_dir, state, tip, source="blast_query")
+        if state.get("sequence_of_interest") != tip:
+            state = set_sequence_of_interest(state, tip, source="blast_query")
+        # apply_rooting_mode() records its own "user_selected"; say where it came from.
+        state["sequence_of_interest_source"] = "blast_query"
+        save_tree_state(job_dir, state)
+        return tip
 
 
 def set_sequence_of_interest(tree_json: Dict, tip_name: Optional[str],

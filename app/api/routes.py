@@ -27,6 +27,7 @@ from app.services.fasta_utils import (
     check_fasta_size_limits,
     is_genbank_accession,
     is_insdc_master_accession,
+    refseq_underscore_suggestion,
 )
 from app.services.tree_parameter_validation import (
     normalize_inherited_iqtree_ufboot_count,
@@ -45,6 +46,7 @@ from app.services.its_extraction_service import (
     resolve_min_length as resolve_its_min_length,
 )
 from app.services.access_control import check_job_access
+from app.services.log_context import sanitize_log_text
 from app.services.request_diagnostics import note_request_failure
 from app.services.tree_undo_service import (
     UndoUnavailable,
@@ -66,7 +68,9 @@ CLIENT_LOG_MAX_STR = 120
 def check_fasta_input():
     """Validate before queueing and offer an explicit formatting preview."""
     from app.services.fasta_utils import analyze_dna_fasta
-    from app.services.fasta_input_service import record_fasta_rejection, propose_fasta_repair
+    from app.services.fasta_input_service import (
+        apply_unambiguous_fasta_repairs, record_fasta_rejection, propose_fasta_repair,
+    )
     data = request.get_json(silent=True)
     if not isinstance(data, dict) or not isinstance(data.get("sequence"), str):
         return jsonify({"error": "Provide FASTA text in the sequence field."}), 400
@@ -76,19 +80,39 @@ def check_fasta_input():
     analysis = analyze_dna_fasta(text)
     accessions, invalid = _parse_genbank_accession_tokens(text)
     is_accession_list = bool(accessions) and not invalid
-    diagnostic = None
-    # An accession list is valid input here (the dialog offers to fetch it),
-    # not a rejected FASTA, so it gets no WARNING and no archive.
-    if not analysis["valid"] and not is_accession_list:
-        diagnostic = record_fasta_rejection(text, analysis, source=source, filename=filename)
     # analyze_dna_fasta stops before its per-character scan on oversized input;
     # the repair proposal's line scans would not, so skip it there too.
     oversized = any(issue.get("code") in _FASTA_SIZE_ISSUE_CODES
                     for issue in analysis["issues"])
+    # Another file format entirely (an SVG tree, a PDF, a Newick tree, ...):
+    # there is nothing to repair into FASTA, and the line-based repairs read
+    # every '>' closing a tag as a header with stray text before it.
+    other_format = bool(analysis["issues"]) and analysis["issues"][0].get("code") == "not_fasta"
+    unrepairable = oversized or other_format
+    # Formatting with exactly one reading (a header pasted onto the end of a
+    # sequence line, spreadsheet quotation marks, ...) is fixed for the user
+    # when that alone makes the input valid; "valid" still describes the text
+    # as sent, so a page from before this change shows its preview as before.
+    auto_repair = None
+    if not analysis["valid"] and not is_accession_list and not unrepairable:
+        auto_repair = apply_unambiguous_fasta_repairs(text)
+    diagnostic = None
+    # An accession list is valid input here (the dialog offers to fetch it),
+    # not a rejected FASTA, so it gets no WARNING and no archive. Neither does
+    # input the automatic repairs made valid: nothing was refused.
+    if auto_repair:
+        logger.info(
+            "event=fasta.auto_repaired source=%s kinds=%s changes=%s records=%s bases=%s",
+            source, ",".join(auto_repair["kinds"]), len(auto_repair["changes"]),
+            auto_repair["record_count"], auto_repair["total_bases"],
+        )
+    elif not analysis["valid"] and not is_accession_list:
+        diagnostic = record_fasta_rejection(text, analysis, source=source, filename=filename)
     return jsonify({**analysis, "diagnostic_id": diagnostic,
                     "input_kind": "accessions" if is_accession_list else "fasta",
                     "accession_count": len(accessions) if not invalid else 0,
-                    "repair": None if oversized else propose_fasta_repair(text)})
+                    "repair": None if unrepairable else propose_fasta_repair(text),
+                    "auto_repair": auto_repair})
 
 
 # The issue codes analyze_dna_fasta() reports for check_fasta_size_limits().
@@ -104,14 +128,35 @@ def _server_error(exc, *, where=""):
     versions, or message text from the underlying error.
     """
     from flask import g
-    request_id = g.request_id
+    from app.services.error_responses import (
+        DATABASE_RETRY_AFTER_SECONDS, DATABASE_UNAVAILABLE_CODE,
+        DATABASE_UNAVAILABLE_MESSAGE, is_database_unavailable, server_error_message,
+    )
+    request_id = getattr(g, "request_id", "")
+    # Alan 12/8/26 - PostgreSQL restarting (a package upgrade) is not a bug and
+    # the same request succeeds a minute later: say so, with Retry-After, and
+    # log it as the expected outage it is. Job 40ck got "Internal server error".
+    if is_database_unavailable(exc):
+        note_request_failure(DATABASE_UNAVAILABLE_CODE)
+        logger.warning(
+            "event=http.database_unavailable where=%s exception=%s detail=%s",
+            where or "unknown", type(exc).__name__,
+            sanitize_log_text(str(getattr(exc, "orig", None) or exc), 200),
+        )
+        return jsonify({
+            "status": "error",
+            "code": DATABASE_UNAVAILABLE_CODE,
+            "error": DATABASE_UNAVAILABLE_MESSAGE,
+            "retry_after": DATABASE_RETRY_AFTER_SECONDS,
+            "request_id": request_id,
+        }), 503, {"Retry-After": str(DATABASE_RETRY_AFTER_SECONDS)}
     logger.exception(
         "event=http.unhandled_error where=%s exception=%s",
         where or "unknown", type(exc).__name__,
     )
     return jsonify({
         "status": "error",
-        "error": "Internal server error",
+        "error": server_error_message(request_id),
         "request_id": request_id,
     }), 500
 
@@ -148,6 +193,21 @@ def client_log():
     """Record sanitized client-side diagnostics that never include raw form data."""
     data = request.get_json(silent=True) or {}
     event = _client_log_value(data.get("event"), 60)
+    # Fixed reason codes from normalizeMycomapUrl() in the Tree Builder. Anything
+    # else is dropped rather than echoed into the log.
+    fixes = ",".join(
+        fix for fix in str(data.get("fixes") or "").split(",")[:8]
+        if fix in {"wrapping", "scheme", "https", "query", "fragment"}
+    ) or "-"
+    if event == "mycomap_url_normalized":
+        # A link the page repaired and then accepted: INFO, so it is counted
+        # without landing in errors.log.
+        logger.info(
+            "client_event=%s fixes=%s hostname=%s referrer_path=%s",
+            event, fixes, _client_log_value(data.get("hostname"), 120),
+            sanitize_log_text(urlsplit(request.headers.get("Referer") or "").path, 200),
+        )
+        return jsonify({"status": "ok"})
     if event != "mycomap_url_rejected":
         return jsonify({"status": "ignored"})
 
@@ -161,7 +221,8 @@ def client_log():
 
     logger.warning(
         "client_event=%s reason=%s url_length=%s hostname=%s path_prefix=%s "
-        "has_r_id=%s starts_with_required_prefix=%s user_agent=%s referrer_path=%s",
+        "has_r_id=%s starts_with_required_prefix=%s has_query=%s has_fragment=%s "
+        "fixes=%s user_agent=%s referrer_path=%s",
         event,
         _client_log_value(data.get("reason"), 80),
         url_length,
@@ -169,8 +230,11 @@ def client_log():
         _client_log_value(data.get("path_prefix"), 120),
         bool(data.get("has_r_id")),
         bool(data.get("starts_with_required_prefix")),
+        bool(data.get("has_query")),
+        bool(data.get("has_fragment")),
+        fixes,
         _client_log_value(request.headers.get("User-Agent"), 200),
-        urlsplit(request.headers.get("Referer") or "").path[:200],
+        sanitize_log_text(urlsplit(request.headers.get("Referer") or "").path, 200),
     )
     return jsonify({"status": "ok"})
 
@@ -327,6 +391,10 @@ def _normalize_sequence_metadata(raw_items):
             value = " ".join(str(raw.get(field) or "").split())[:limit]
             if value:
                 row[field] = value
+        # Alan 12/3/26 - The sequence a Tree Builder BLAST search was run with; the
+        # worker makes that tip the tree's sequence of interest. Stored only when set.
+        if raw.get("blast_query") is True:
+            row["blast_query"] = True
         row["blast_metrics_available"] = bool(raw.get("blast_metrics_available")) or any(
             row[field] is not None
             for field in ("identity", "query_cover", "subject_cover")
@@ -1113,6 +1181,36 @@ def _parse_genbank_accession_tokens(value):
     return accessions, invalid
 
 
+def _refseq_underscore_hint(accessions):
+    """" Did you mean NR_153255?" for RefSeq accessions typed without their
+    underscore, or "" when none of ``accessions`` is that typo."""
+    suggestions = [suggestion for suggestion in
+                   (refseq_underscore_suggestion(accession) for accession in accessions)
+                   if suggestion]
+    if not suggestions:
+        return ""
+    return (f" Did you mean {', '.join(suggestions[:10])}? RefSeq accessions have an "
+            "underscore after the two letters.")
+
+
+def _invalid_accession_error(invalid):
+    return (f"Invalid GenBank accession(s): {', '.join(invalid[:10])}."
+            + _refseq_underscore_hint(invalid[:10]))
+
+
+def _genbank_not_found_error(skipped):
+    """Name the accessions NCBI did not resolve (and any RefSeq typo among
+    them), or None when nothing was skipped as not found."""
+    missing = [item["accession"] for item in skipped or []
+               if item.get("reason") == "not_found"]
+    if not missing:
+        return None
+    shown = ", ".join(missing[:10])
+    if len(missing) > 10:
+        shown += f" and {len(missing) - 10} more"
+    return f"NCBI has no sequence for {shown}." + _refseq_underscore_hint(missing[:10])
+
+
 def _master_accession_error(accessions):
     """A user-facing rejection when a WGS/TSA/TLS *project* accession was entered.
 
@@ -1564,11 +1662,15 @@ def _fetch_genbank_sequences_for_queue(accessions, max_sequence_bp=MAX_CUSTOM_GE
             # here rather than in the length/empty branches above. Name it for
             # what it is; "not_found" would send the user looking for a typo in
             # an accession that exists.
-            skipped.append({
+            item = {
                 "accession": accession,
                 "reason": "master_record" if is_insdc_master_accession(accession)
                 else "not_found"
-            })
+            }
+            suggestion = refseq_underscore_suggestion(accession)
+            if item["reason"] == "not_found" and suggestion:
+                item["suggestion"] = suggestion
+            skipped.append(item)
 
     return sequences, skipped
 
@@ -1609,11 +1711,153 @@ def mycomap_search_availability():
     return response
 
 
-def _run_mycomap_blast_request(data):
-    from app.services.mycomap_org_service import OrgResultError, search_from_query
+def _project_entries(raw):
+    """The project names/IDs a request sent: a list, or text one per line."""
+    if isinstance(raw, str):
+        raw = raw.splitlines()
+    if not isinstance(raw, list):
+        return []
+    return [str(item).strip()[:200] for item in raw[:20]
+            if isinstance(item, (str, int)) and str(item).strip()]
+
+
+def _project_problem_message(problems):
+    parts = []
+    for problem in problems:
+        names = [f"\"{c['name']}\" (#{c['id']})" for c in problem.get("candidates") or []]
+        if problem["reason"] == "ambiguous":
+            parts.append(f"More than one MycoMap project is named \"{problem['entry']}\"; "
+                         f"enter its number instead: {', '.join(names)}.")
+        elif names:
+            parts.append(f"No MycoMap project is named \"{problem['entry']}\". "
+                         f"Did you mean {' or '.join(names)}?")
+        else:
+            parts.append(f"No MycoMap project is named \"{problem['entry']}\".")
+    return " ".join(parts)
+
+
+@bp.post('/mycomap/projects/resolve')
+@limiter.limit("30 per minute; 300 per hour")
+def resolve_mycomap_projects():
+    """Check MycoMap project names for the project-limited MycoMap BLAST.
+
+    Alan 12/6/26 - Answers only project IDs and names, never MycoMap.com's
+    member data.
+    """
+    from app.services.mycomap_project_blast_service import (
+        ProjectSearchError, resolve_projects,
+    )
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"status": "error", "error": "Provide a JSON object."}), 400
+    entries = _project_entries(data.get("projects"))
+    try:
+        resolved, problems = resolve_projects(entries)
+    except ProjectSearchError as exc:
+        return jsonify({"status": "error", "error": str(exc),
+                        "retryable": exc.retryable}), exc.status
+    except Exception as exc:
+        return _server_error(exc, where="mycomap_project_resolve")
+    return jsonify({
+        "status": "success", "projects": resolved, "problems": problems,
+        "message": _project_problem_message(problems),
+    })
+
+
+@bp.post('/mycomap/project-blast')
+@limiter.limit("10 per minute; 200 per hour")
+def run_mycomap_project_blast():
+    """BLAST one sequence against the sequences of chosen MycoMap projects."""
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"status": "error", "error": "Provide a JSON object."}), 400
+    return _run_in_background_if_asked(
+        "mycomap_project_blast", _run_mycomap_project_blast_request, data)
+
+
+def _run_mycomap_project_blast_request(data):
+    from app.services.fasta_utils import clean_dna_sequence
+    from app.services.mycomap_project_blast_service import (
+        MAX_PROJECTS_PER_SEARCH, ProjectSearchError, resolve_projects, search_projects,
+    )
 
     query = data.get('query')
     if not isinstance(query, str) or not query.strip():
+        return jsonify({"status": "error", "error": "Enter one sequence or GenBank accession."}), 400
+    entries = _project_entries(data.get('projects'))
+    if not entries:
+        return jsonify({"status": "error", "error": "Enter at least one MycoMap project."}), 400
+    if len(entries) > MAX_PROJECTS_PER_SEARCH:
+        return jsonify({"status": "error", "error": (
+            f"Search at most {MAX_PROJECTS_PER_SEARCH} MycoMap projects at a time.")}), 400
+    try:
+        min_identity = float(data.get('min_identity', 90))
+        if not math.isfinite(min_identity):
+            raise ValueError
+        min_identity = max(50.0, min(100.0, min_identity))
+        max_sequences = max(1, min(500, int(data.get('max_sequences', 50))))
+    except (TypeError, ValueError, OverflowError):
+        return jsonify({"status": "error", "error": "Enter valid identity and result limits."}), 400
+
+    try:
+        query = query.strip()
+        if _GENBANK_ACCESSION_RE.match(query.upper()):
+            fetched, _skipped = _fetch_genbank_sequences_for_queue([query.upper()])
+            if not fetched:
+                return jsonify({"status": "error",
+                                "error": f"GenBank accession {query} could not be fetched."}), 400
+            sequence = fetched[0]["sequence"]
+        else:
+            # As MycoMap BLAST does: two records would be cleaned into one
+            # chimeric query rather than refused.
+            if sum(line.lstrip().startswith(">") for line in query.splitlines()) > 1:
+                return jsonify({"status": "error", "error": (
+                    "MycoMap project BLAST searches one sequence at a time; "
+                    "paste a single FASTA record.")}), 400
+            sequence = clean_dna_sequence(query, min_length=50)
+        if not sequence or not 50 <= len(sequence) <= 20000:
+            return jsonify({"status": "error", "error": (
+                "Use one GenBank accession or a DNA sequence of 50–20,000 bp.")}), 400
+
+        resolved, problems = resolve_projects(entries)
+        if problems:
+            note_request_failure("mycomap_project_not_found")
+            return jsonify({"status": "error", "error": _project_problem_message(problems),
+                            "problems": problems, "retryable": False}), 400
+        result = search_projects(
+            sequence, [p["id"] for p in resolved],
+            min_identity=min_identity, max_sequences=max_sequences, time_budget=240,
+        )
+    except ProjectSearchError as exc:
+        logger.warning("event=mycomap_project.search_failed status=%s", exc.status)
+        return jsonify({"status": "error", "error": str(exc),
+                        "retryable": exc.retryable}), exc.status
+    except Exception as exc:
+        return _server_error(exc, where="mycomap_project_blast")
+
+    names = ", ".join(f"\"{p['name']}\"" for p in result["projects"])
+    count = len(result["sequences"])
+    return jsonify({
+        "status": "success",
+        "sequences": result["sequences"],
+        "projects": result["projects"],
+        "searched_sequence_count": result["searched_sequence_count"],
+        "warnings": result["warnings"],
+        "message": (f"Searched {result['searched_sequence_count']:,} sequences in {names}; "
+                    f"found {count} at {min_identity:g}% identity or more."),
+    })
+
+
+def _run_mycomap_blast_request(data):
+    from app.services.mycomap_org_service import (
+        OrgResultError, ncbi_search_results, search_from_query,
+    )
+
+    # Alan 12/3/26 - A follow-up for the NCBI half of an earlier search, which
+    # MycoMap.org had not finished when that search returned its local hits.
+    ncbi_result_id = data.get('ncbi_result_id')
+    query = data.get('query')
+    if ncbi_result_id is None and (not isinstance(query, str) or not query.strip()):
         return jsonify({"status": "error", "error": "Enter one sequence or GenBank accession."}), 400
     try:
         min_identity = float(data.get('min_identity', 90))
@@ -1625,12 +1869,37 @@ def _run_mycomap_blast_request(data):
         return jsonify({"status": "error", "error": "Enter valid identity and result limits."}), 400
 
     try:
-        result = search_from_query(
-            query, min_identity=min_identity, max_sequences=max_sequences,
-            time_budget=200,
-        )
+        if ncbi_result_id is not None:
+            result = ncbi_search_results(
+                ncbi_result_id, min_identity=min_identity,
+                max_sequences=max_sequences, time_budget=60,
+            )
+            if "ncbi" in result.get("pending_sources", []):
+                # 200, not 202: a background request answers 202 while it runs.
+                return jsonify({
+                    "status": "pending", "ncbi_pending": True,
+                    "ncbi_queue_position": result.get("ncbi_queue_position"),
+                    "ncbi_result_id": result["result_id"],
+                })
+        else:
+            result = search_from_query(
+                query, min_identity=min_identity, max_sequences=max_sequences,
+                time_budget=200,
+            )
+        ncbi_pending = "ncbi" in result.get("pending_sources", [])
+        if ncbi_pending and not result.get("sequences"):
+            # No local hit passed the cutoff and NCBI is still running: the
+            # shared import would call that "still pending" and fail.
+            return jsonify({
+                "status": "success", "sequences": [], "ncbi_count": 0, "local_count": 0,
+                "ncbi_pending": True, "ncbi_result_id": result["result_id"],
+                "ncbi_queue_position": result.get("ncbi_queue_position"),
+                "mycomap_blast_url": result["result_url"], "warnings": [],
+                "message": "MycoMap BLAST found no local sequences; NCBI results are still running.",
+            })
         payload, err = gather_mycomap_sequences_for_queue(
-            result['result_url'], include_ncbi=False, include_local=True,
+            result['result_url'], include_ncbi=True,
+            include_local=ncbi_result_id is None,
             fetch_time_budget=20,
             prefetched_org_result=result,
         )
@@ -1639,6 +1908,16 @@ def _run_mycomap_blast_request(data):
             return jsonify(body), status
         payload['mycomap_blast_url'] = result['result_url']
         payload['warnings'] = result.get('warnings', [])
+        # Alan 12/3/26 - Name what came from where, and say when NCBI is still
+        # running so the page can collect it with ncbi_result_id.
+        payload['ncbi_pending'] = ncbi_pending
+        if ncbi_pending:
+            payload['ncbi_result_id'] = result['result_id']
+        if (result.get('failed_sources') or []) and 'ncbi' in result['failed_sources']:
+            payload['warnings'].append(
+                "MycoMap.org could not supply its NCBI results for this search; "
+                "only the hits that could be loaded were added."
+            )
         payload['message'] = (
             f"MycoMap BLAST complete. Found {len(payload['sequences'])} related sequences."
         )
@@ -1790,7 +2069,8 @@ def _run_blast_request(data):
         if can_resume and request.headers.get("X-Dikarya-BLAST-Pending") == "1":
             message = (
                 "NCBI is still working on this search. Your search is saved; "
-                "click Continue NCBI BLAST to check for results."
+                "click Continue NCBI BLAST to check for results. If NCBI has "
+                "stalled on it, Continue starts a fresh search automatically."
             )
             logger.info("event=blast.pending rid=%s", getattr(g, "blast_rid", "-"))
             return jsonify({"status": "pending", "can_resume": True,
@@ -1825,7 +2105,7 @@ def fetch_genbank_accessions():
     if invalid:
         return jsonify({
             "status": "error",
-            "error": f"Invalid GenBank accession(s): {', '.join(invalid[:10])}"
+            "error": _invalid_accession_error(invalid)
         }), 400
 
     if not accessions:
@@ -1860,7 +2140,8 @@ def fetch_genbank_accessions():
 
             return jsonify({
                 "status": "error",
-                "error": "No GenBank sequences found for the provided accession(s).",
+                "error": (_genbank_not_found_error(skipped)
+                          or "No GenBank sequences found for the provided accession(s)."),
                 "skipped": skipped,
                 "max_sequence_bp": MAX_CUSTOM_GENBANK_SEQUENCE_BP
             }), 404
@@ -2005,6 +2286,49 @@ def _fill_missing_genbank_locations(sequences, deadline=None):
     return filled
 
 
+def _log_mycomap_url_rejection(url, reason):
+    """One WARNING per refused MycoMap link: the reason code, the host and the
+    path's shape with its numbers collapsed. Never the query or the full URL."""
+    try:
+        parts = urlsplit(url or "")
+        host = sanitize_log_text(parts.hostname or "-", 80)
+        path_shape = sanitize_log_text(re.sub(r"\d+", "<n>", parts.path or "/"), 80)
+    except ValueError:
+        host, path_shape = "-", "-"
+    logger.warning("event=mycomap.url_rejected reason=%s host=%s path_shape=%s",
+                   reason, host, path_shape)
+
+
+def _resolve_legacy_mycomap_link(url, status_check_deadline=None):
+    """Follow an older mycomap.com do=results link to the BLAST MycoMap ran on
+    that sequence record. Returns (current_url, None) or (url, (body, status))."""
+    from app.services.mycomap_service import resolve_legacy_mycomap_results_url
+    resolution_warnings = []
+    legacy = resolve_legacy_mycomap_results_url(
+        url, warnings=resolution_warnings,
+        status_check_deadline=status_check_deadline,
+    )
+    if legacy:
+        return legacy["url"], None
+    if resolution_warnings:
+        return url, ({
+            "status": "error",
+            "error": (
+                "MycoMap could not be reached to resolve that older-style link; "
+                "please try again shortly"
+            ),
+            "retryable": True,
+        }, 502)
+    return url, ({
+        "status": "error",
+        "error": (
+            "That older-style MycoMap link points to a sequence that has no "
+            "BLAST search yet. Open it on MycoMap, start a BLAST search from "
+            "it, and paste that search's URL here."
+        ),
+    }, 404)
+
+
 def gather_mycomap_sequences_for_queue(url, include_ncbi=True, include_local=True,
                                        filter_conflicting_local_fasta=False,
                                        allow_identical_sequences_different_locations=True,
@@ -2037,11 +2361,13 @@ def gather_mycomap_sequences_for_queue(url, include_ncbi=True, include_local=Tru
         }, 400)
 
     from app.services.mycomap_service import (
+        describe_mycomap_url_problem,
         fetch_mycomap_blast_metrics,
         _looks_unfinished,
         fetch_mycomap_fasta,
         get_mycomap_ncbi_queue_status,
         improve_mycomap_sequence_name,
+        normalize_mycomap_url,
         parse_mycomap_ncbi_fasta_header,
         prefer_local_mycomap_taxa,
         uniquify_mycomap_sequence_names,
@@ -2050,6 +2376,13 @@ def gather_mycomap_sequences_for_queue(url, include_ncbi=True, include_local=Tru
         validate_mycomap_url,
     )
     from app.services.fasta_utils import clean_dna_sequence
+
+    # Repair a link that arrived wrapped, without https:// or with a query or
+    # fragment its page added, instead of refusing it; every later step (and
+    # the provenance URL stored on the job) then sees the canonical form.
+    url, url_fixes = normalize_mycomap_url(url)
+    if url_fixes:
+        logger.info("event=mycomap.url_normalized fixes=%s", ",".join(url_fixes))
 
     filter_conflicting_local_fasta = coerce_bool(
         filter_conflicting_local_fasta, default=False
@@ -2091,13 +2424,11 @@ def gather_mycomap_sequences_for_queue(url, include_ncbi=True, include_local=Tru
     # Alan 9/22/26 - MycoMap's older do=results links name a sequence record,
     # not a BLAST; follow them to the BLAST MycoMap already ran on it.
     from app.services.mycomap_service import (
-        parse_legacy_mycomap_results_url, resolve_legacy_mycomap_results_url,
+        parse_legacy_mycomap_results_url,
     )
     if parse_legacy_mycomap_results_url(url):
-        resolution_warnings = []
-        legacy = resolve_legacy_mycomap_results_url(
+        url, legacy_error = _resolve_legacy_mycomap_link(
             url,
-            warnings=resolution_warnings,
             # An interactive request has a time budget. Bound the status checks
             # by time rather than to one: one check could only ever find the
             # oldest search, and would hand back an unchecked (possibly still
@@ -2107,32 +2438,14 @@ def gather_mycomap_sequences_for_queue(url, include_ncbi=True, include_local=Tru
                 time.monotonic() + 5 if fetch_time_budget is not None else None
             ),
         )
-        if not legacy:
-            if resolution_warnings:
-                return None, ({
-                    "status": "error",
-                    "error": (
-                        "MycoMap could not be reached to resolve that older-style link; "
-                        "please try again shortly"
-                    ),
-                    "retryable": True,
-                }, 502)
-            return None, ({
-                "status": "error",
-                "error": (
-                    "That older-style MycoMap link points to a sequence that has no "
-                    "BLAST search yet. Open it on MycoMap, start a BLAST search from "
-                    "it, and paste that search's URL here."
-                ),
-            }, 404)
-        url = legacy["url"]
+        if legacy_error:
+            return None, legacy_error
 
     reference = parse_mycomap_result_reference(url)
     if not reference:
-        return None, ({
-            "status": "error",
-            "error": "Invalid MycoMap results URL. Use a mycomap.org result page or a legacy mycomap.com BLAST Search page.",
-        }, 400)
+        reason, message = describe_mycomap_url_problem(url)
+        _log_mycomap_url_rejection(url, reason)
+        return None, ({"status": "error", "error": message, "reason": reason}, 400)
     provider = reference["provider"]
     blast_id = reference.get("result_id")
     if provider == "org" and not blast_id:
@@ -2581,6 +2894,7 @@ def fetch_mycomap_sequence_record():
     """
     from app.services.mycomap_service import (
         fetch_mycomap_sequence,
+        parse_mycomap_org_sequence_url,
         validate_mycomap_sequence_url,
     )
     from app.services.fasta_utils import clean_dna_sequence
@@ -2589,6 +2903,32 @@ def fetch_mycomap_sequence_record():
     url = (data.get('url') or '').strip()
     if not url:
         return jsonify({"status": "error", "error": "Missing MycoMap sequence URL."}), 400
+
+    # Alan 12/8/26 - A MycoMap.org sequence page (/sequences/<id>) names one
+    # sequence too; import that sequence, not the BLAST MycoMap ran on it.
+    org_sequence_id = parse_mycomap_org_sequence_url(url)
+    if org_sequence_id:
+        from app.services import mycomap_org_service as org
+        try:
+            entry = org.fetch_sequence(org_sequence_id)
+        except org.OrgResultError as exc:
+            status = exc.status if exc.status in (404, 429) else 502
+            return jsonify({"status": "error", "error": str(exc)}), status
+        except Exception as e:
+            return _server_error(e, where="mycomap_org_sequence")
+        cleaned = clean_dna_sequence(entry['sequence'])
+        if not cleaned:
+            return jsonify({
+                "status": "error",
+                "error": f"MycoMap.org sequence {org_sequence_id} contains no usable DNA characters.",
+            }), 422
+        entry['sequence'] = cleaned
+        return jsonify({
+            "status": "success",
+            "sequences": [entry],
+            "message": (f"Fetched 1 sequence ({len(cleaned)} bp) from MycoMap.org "
+                        f"sequence {org_sequence_id}"),
+        })
 
     sequence_id = validate_mycomap_sequence_url(url)
     if not sequence_id:
@@ -2704,7 +3044,7 @@ def start_mycomap_blast_refresh():
     """
     Refresh an existing Mycomap BLAST result (local always, NCBI optionally)
     and gather its sequences for the queue. Runs as a background job because
-    an NCBI rebuild can take about 10 minutes to become available.
+    an NCBI rebuild can take minutes to become available.
 
     Request: {
         "url": "<mycomap URL>",
@@ -2722,12 +3062,29 @@ def start_mycomap_blast_refresh():
     if not url:
         return jsonify({"status": "error", "error": "No URL provided"}), 400
 
-    from app.services.mycomap_service import parse_mycomap_result_reference
+    from app.services.mycomap_service import (
+        describe_mycomap_url_problem, normalize_mycomap_url, parse_legacy_mycomap_results_url,
+        parse_mycomap_result_reference,
+    )
+    url, url_fixes = normalize_mycomap_url(url)
+    if url_fixes:
+        logger.info("event=mycomap.url_normalized fixes=%s", ",".join(url_fixes))
+    # Alan 11/29/26 - An older index.php?...do=results link was refused here
+    # ("not a BLAST search") although /api/mycomap and the iNat flow both follow
+    # it to the BLAST MycoMap already ran (2026-11-24: refused twice, then the
+    # same link worked through the iNat flow). Resolve it the same way.
+    resolved_url = None
+    if parse_legacy_mycomap_results_url(url):
+        resolved_url, legacy_error = _resolve_legacy_mycomap_link(
+            url, status_check_deadline=time.monotonic() + 5)
+        if legacy_error:
+            body, status = legacy_error
+            return jsonify(body), status
+        url = resolved_url
     if not parse_mycomap_result_reference(url):
-        return jsonify({
-            "status": "error",
-            "error": "Invalid MycoMap results URL.",
-        }), 400
+        reason, message = describe_mycomap_url_problem(url)
+        _log_mycomap_url_rejection(url, reason)
+        return jsonify({"status": "error", "error": message, "reason": reason}), 400
 
     rebuild_ncbi, rebuild_ncbi_valid = coerce_bool(data.get('rebuild_ncbi'), default=False)
     if not rebuild_ncbi_valid:
@@ -2751,9 +3108,44 @@ def start_mycomap_blast_refresh():
             "include_local": include_local,
             "refresh_only": refresh_only,
         })
-        return jsonify({"status": "success", "job_id": job_id})
+        response = {"status": "success", "job_id": job_id}
+        if resolved_url:
+            response["resolved_url"] = resolved_url
+        return jsonify(response)
     except Exception as e:
         return _server_error(e, where="mycomap_refresh")
+
+
+@bp.route('/mycomap/hit-counts', methods=['POST'])
+@limiter.limit("30 per minute; 600 per hour")
+def mycomap_saved_hit_counts():
+    """How many local and NCBI hits a MycoMap.org result already holds.
+
+    Request: {"url": "<mycomap.org result link>"}
+    Response: {"status": "success", "counts": {"local": 87, "ncbi": 100}}
+
+    The Tree Builder uses this to default its refresh hit limits to what
+    MycoBLAST already returned. mycomap.com results answer empty counts.
+    """
+    data = request.get_json(silent=True) or {}
+    url = str(data.get('url') or '').strip()
+    from app.services.mycomap_service import (
+        normalize_mycomap_url, resolve_mycomap_result_reference,
+    )
+    from app.services.mycomap_org_service import OrgResultError, saved_hit_counts
+    url, _fixes = normalize_mycomap_url(url)
+    try:
+        reference = resolve_mycomap_result_reference(url)
+        if not reference:
+            return jsonify({"status": "error", "error": "Invalid MycoMap URL."}), 400
+        if reference["provider"] != "org":
+            return jsonify({"status": "success", "counts": {}})
+        counts = saved_hit_counts(reference["result_id"])
+    except OrgResultError as exc:
+        return jsonify({"status": "error", "error": str(exc)}), getattr(exc, "status", None) or 502
+    except Exception as e:
+        return _server_error(e, where="mycomap_hit_counts")
+    return jsonify({"status": "success", "counts": counts})
 
 
 @bp.route('/mycomap/refresh/<job_id>', methods=['GET'])
@@ -2886,6 +3278,18 @@ def inaturalist_tree():
     ncbi_limit, ncbi_limit_error = _mycomap_rerun_limit_from_request(data, "ncbi")
     if ncbi_limit_error:
         return jsonify({"status": "error", "error": ncbi_limit_error}), 422
+    # The MycoMap.org sequence chosen in the preview when the observation has
+    # no DNA field on iNaturalist and MycoMap.org holds several.
+    org_sequence_id = data.get('mycomap_org_sequence_id')
+    if org_sequence_id in (None, ""):
+        org_sequence_id = None
+    elif not re.fullmatch(r"\d{1,12}", str(org_sequence_id).strip()):
+        return jsonify({
+            "status": "error",
+            "error": "mycomap_org_sequence_id must be a MycoMap.org sequence number.",
+        }), 422
+    else:
+        org_sequence_id = str(org_sequence_id).strip()
     try:
         parsed = parse_inaturalist_tree_input(raw)
         if parsed.get("type") == "single_observation":
@@ -2898,6 +3302,7 @@ def inaturalist_tree():
                 mycomap_local_limit=local_limit,
                 mycomap_ncbi_limit=ncbi_limit,
                 public_base_url=request.url_root,
+                mycomap_org_sequence_id=org_sequence_id,
             )
             return jsonify(result), 202
         if rebuild_ncbi_blast or recreate_existing_tree or keep_existing_tree_url:
@@ -4289,6 +4694,25 @@ def save_clade_annotations(job_id):
             except AnnotationValidationError as exc:
                 # Nothing has been mutated at this point, so the previously saved
                 # configuration is still intact on disk.
+                # Alan 12/7/26 - These used to log only reason=bad_request (smmt,
+                # 2026-12-05). http.request_failed now carries the code and the
+                # message itself; this line adds the field and the counts.
+                note_request_failure(exc.code)
+                raw_layers = data.get("layers", data.get(ANNOTATION_LAYERS_KEY))
+                raw_annotations = data.get(
+                    "annotations", data.get(CLADE_ANNOTATIONS_KEY)
+                )
+                logger.warning(
+                    "event=annotation.save_rejected code=%s field=%s "
+                    "layers_sent=%s annotations_sent=%s layers_saved=%s "
+                    "annotations_saved=%s",
+                    exc.code,
+                    (exc.field or "-").replace(" ", "_"),
+                    len(raw_layers) if isinstance(raw_layers, list) else "-",
+                    len(raw_annotations) if isinstance(raw_annotations, list) else "-",
+                    len(state.get(ANNOTATION_LAYERS_KEY) or []),
+                    len(state.get(CLADE_ANNOTATIONS_KEY) or []),
+                )
                 return jsonify({"status": "error", "error": str(exc)}), 400
 
             before = (
@@ -5796,8 +6220,43 @@ def download_alignment_inspection(job_id):
     return response
 
 
+def _review_attempt_counts(response):
+    """Should this answer use up one of the requester's reviews?
+
+    A "wait and ask again" answer (503 with Retry-After: every slot is busy;
+    409: this tree's review is already running) costs nothing and the viewer
+    retries it on its own. Counted, those retries turned a short wait into the
+    4-per-minute 429 on 2026-11-18. The 120-per-hour ceiling below still counts
+    them, so a client looping on them is bounded.
+    """
+    return not (response.status_code in (409, 503)
+                and "Retry-After" in response.headers)
+
+
+def _review_rate_limit_response(request_limit):
+    """The per-requester review limit, as JSON the viewer can show.
+
+    Flask-Limiter's own 429 is a short HTML page, which the viewer could not
+    parse and reported as "Review failed: 429".
+    """
+    retry_after = max(1, int(request_limit.reset_at - time.time()))
+    wait = (f"{retry_after} seconds" if retry_after < 120
+            else f"{math.ceil(retry_after / 60)} minutes")
+    response = jsonify({
+        "status": "error",
+        "error": ("You have asked for several Claude reviews in a short time. "
+                  f"Try again in {wait}."),
+        "retry_after": retry_after,
+    })
+    response.status_code = 429
+    response.headers["Retry-After"] = str(retry_after)
+    return response
+
+
 @bp.route('/job/<job_id>/analysis/review', methods=['POST'])
-@limiter.limit("4 per minute; 40 per hour")
+@limiter.limit("4 per minute; 40 per hour", deduct_when=_review_attempt_counts,
+               on_breach=_review_rate_limit_response)
+@limiter.limit("120 per hour", on_breach=_review_rate_limit_response)
 def claude_review(job_id):
     """Have Claude assess this job's alignment and tree and report back.
 
@@ -5821,6 +6280,7 @@ def claude_review(job_id):
         return jsonify({"status": "error", "error": "Job not found"}), 404
 
     from app.services.tree_analysis_service import (
+        TreeAnalysisBusy,
         TreeAnalysisDailyLimit,
         TreeAnalysisError,
         TreeAnalysisInProgress,
@@ -5894,6 +6354,14 @@ def claude_review(job_id):
         response = jsonify({"status": "error", "error": str(exc)})
         response.headers["Retry-After"] = str(exc.retry_after_seconds)
         return response, 429
+    except TreeAnalysisBusy as exc:
+        # Every slot is in use. Retry-After is when the oldest running review
+        # should finish; the viewer waits that long and asks again by itself.
+        note_request_failure("claude_review_busy")
+        response = jsonify({"status": "error", "error": str(exc), "busy": True,
+                            "retry_after": exc.retry_after_seconds})
+        response.headers["Retry-After"] = str(exc.retry_after_seconds)
+        return response, 503
     except TreeAnalysisUnavailable as exc:
         # Out of capacity or misconfigured: a retry may well succeed, so this is
         # deliberately not the same status as a dataset we cannot review at all.
@@ -6634,7 +7102,7 @@ def add_sequences_to_job(job_id):
             if invalid:
                 return jsonify({
                     "status": "error",
-                    "error": f"Invalid GenBank accession(s): {', '.join(invalid[:10])}"
+                    "error": _invalid_accession_error(invalid)
                 }), 400
             
             master_error = _master_accession_error(accessions)
@@ -6682,7 +7150,9 @@ def add_sequences_to_job(job_id):
                     "error": "No sequences were added because all fetched GenBank records exceeded the size limit.",
                     "skipped": skipped
                 }), 400
-            return jsonify({"status": "error", "error": "No valid sequences found in input"}), 400
+            not_found = _genbank_not_found_error(skipped) if is_accession_input else None
+            return jsonify({"status": "error", "error": not_found or "No valid sequences found in input",
+                            **({"skipped": skipped} if not_found else {})}), 400
 
         # The create-job path already applies these shared per-record, total-base
         # and record-count ceilings. Adding to an existing tree writes straight

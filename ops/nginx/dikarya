@@ -10,9 +10,27 @@
 # Taken on 2026-11-08 from the installed file whose sha256 was
 # bf064bb9408142d04719b5b7433b32416d409e70e5c5659aff845392a5fd1815; the only
 # change then was the /amanitaceae/ headers block.
+# 2026-12-03: limit_req_status 429 added to both /labels limit_req locations
+# (the installed file was identical to this one before that edit).
+# 2026-12-08: the TrypLabs include copied back from the installed file, then the
+# 502/504 error page (map + error_page + two internal locations) added.
+
+# 2026-12-08: Dikarya's own page (or JSON, under /api/) instead of nginx's bare
+# "502 Bad Gateway" while Gunicorn is restarting or too slow. The files are
+# app/static/errors/unavailable.{html,json}; the page polls /health and reloads
+# itself. Only `location /` uses it: the SSE stream and /labels (a separate app)
+# keep nginx's defaults. The status stays 502/504. /api/v1/ gets its documented
+# {"error": {...}} envelope (unavailable_v1.json); the rest of /api/ the flat one
+# the Tree Builder reads. Regexes are tried in order, so v1 must come first.
+map $uri $dikarya_unavailable_page {
+    ~^/api/v1/  /__dikarya_unavailable_v1.json;
+    ~^/api/  /__dikarya_unavailable.json;
+    default  /__dikarya_unavailable.html;
+}
 
 server {
     server_name dikarya.us www.dikarya.us;
+    include snippets/tryplabs-staging.conf;  # TrypLabs staging, 2026-12-08 (~alan/tryplabs-staging-nginx-20261208.sh)
 
     client_max_body_size 200M;
 
@@ -52,6 +70,9 @@ server {
 
     location = /labels {
         limit_req zone=labels_req burst=20 nodelay;
+        # nginx answers a rate-limited request 503 by default, which reads as
+        # an outage in every log and monitor; 429 says what happened.
+        limit_req_status 429;
         client_max_body_size 4m;
         proxy_pass http://127.0.0.1:5000;
         proxy_set_header X-Request-ID $request_id;
@@ -86,6 +107,7 @@ server {
         # Sheds bursts before they reach the single Gunicorn worker.  The app
         # applies its own per-IP limits behind this.
         limit_req zone=labels_req burst=20 nodelay;
+        limit_req_status 429;
         # The app rejects bodies over 2 MB; this stops nginx buffering 200 MB
         # first.  The 200M vhost default still applies to the other apps.
         client_max_body_size 4m;
@@ -166,6 +188,36 @@ server {
         proxy_buffers 16 32k;
         proxy_busy_buffers_size 64k;
         client_body_buffer_size 128k;
+        # 2026-12-08: see the map at the top of this file.
+        error_page 502 504 $dikarya_unavailable_page;
+    }
+
+    # Targets of error_page only (internal): never reachable by URL. No
+    # add_header here, because a location with its own add_header drops the
+    # server-level ones (HSTS). No caching headers are needed either: the
+    # response keeps its 502/504 status, which browsers do not cache.
+    location = /__dikarya_unavailable.html {
+        internal;
+        alias /var/www/dikarya/app/static/errors/unavailable.html;
+        default_type text/html;
+    }
+
+    location = /__dikarya_unavailable.json {
+        internal;
+        alias /var/www/dikarya/app/static/errors/unavailable.json;
+        default_type application/json;
+    }
+
+    location = /__dikarya_unavailable_v1.json {
+        internal;
+        alias /var/www/dikarya/app/static/errors/unavailable_v1.json;
+        default_type application/json;
+        # The v1 Error schema requires request_id: fill in nginx's own
+        # per-request id (Gunicorn never answered, so it has none). No
+        # add_header here -- see above.
+        sub_filter '"request_id": ""' '"request_id": "$request_id"';
+        sub_filter_types application/json;
+        sub_filter_once on;
     }
 
     location /static/ {

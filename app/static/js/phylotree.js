@@ -11076,13 +11076,19 @@
     // Alan 11/9/26 - A curator record (MycoMap ID such as "df-47-72-9127") has no
     // public sequence page, so the resolver can only find it through an
     // observation in its label; without one the link would always fail.
-    const recordId = String(record.mycomap_record_id || "").trim();
+    // Alan 11/29/26 - Older jobs saved no mycomap_record_id, only the label
+    // ("MycoMap#df-40-46-1030 ..."), so the link was offered and answered 422
+    // (job 4cff). Read the id off the label when the metadata lacks it.
+    const labelRecordId = (getRecordLabelText(node).match(/^MycoMap#(\S+)/i) || [])[1] || "";
+    const recordId = String(record.mycomap_record_id || labelRecordId || "").trim();
     if (recordId && !/^\d+$/.test(recordId) && !record.mycomap_sequence_id) {
-      const label = getRecordLabelText(node);
-      if (!extractINaturalistObservationNumber(label) &&
-          !/\bMO\s*#?\s*[0-9]{5,6}\b|mushroomobserver\.org\//i.test(label)) {
-        return null;
-      }
+      // Look where the resolver looks: the saved name, the displayed (renamed)
+      // name and the record's display label, so a reference added by a rename counts.
+      const labels = [getRecordLabelText(node), node?.data?.name, node?.name, record.display_label]
+        .map(value => String(value || "").replace(/\s+/g, " ").trim())
+        .filter(Boolean);
+      const hasReference = labels.some(label => extractObservationRecordReference(label));
+      if (!hasReference) return null;
     }
     // Alan 11/8/26 - Send the saved tip name, not the normalized one. Normalization
     // is for matching provenance; the resolver identifies the actual saved tip, so
@@ -11203,7 +11209,16 @@
     const clickedTargets = extractRecordTargets(node);
     const observationKinds = new Set(["inaturalist", "mushroom-observer"]);
     const seen = new Set();
-    const selectedObservationTargets = (Array.isArray(selectedNodes) ? selectedNodes : [])
+    // Alan 12/3/26 - Offer the selection's observations only when the clicked tip is one of the
+    // selected tips; right-clicking a tip outside the selection opens that tip's own record.
+    const selectedList = Array.isArray(selectedNodes) ? selectedNodes : [];
+    // Identity is the saved tip name as-is: normalizing would equate "_R_x" with "x".
+    const tipId = n => String(n?.data?.__original_name || n?.data?.original_name ||
+      n?.data?.name || n?.name || "");
+    const clickedName = tipId(node);
+    const clickedInSelection = selectedList.some(selected => selected === node ||
+      (clickedName && tipId(selected) === clickedName));
+    const selectedObservationTargets = (clickedInSelection ? selectedList : [])
       .filter(isLeafNode)
       .flatMap(extractRecordTargets)
       .filter(target => target && observationKinds.has(target.kind))

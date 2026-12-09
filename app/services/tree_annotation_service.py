@@ -160,7 +160,22 @@ _LAYER_OPTIONAL_STYLE_FIELDS = frozenset({"default_highlight_opacity"})
 
 
 class AnnotationValidationError(ValueError):
-    """Raised for any malformed annotation payload; surfaces as HTTP 400."""
+    """Raised for any malformed annotation payload; surfaces as HTTP 400.
+
+    The message is shown to the user and also logged (with the request's
+    ``http.request_failed`` line). ``code`` is a fixed slug and ``field`` the
+    name of the field that failed, so rejections can be counted and grouped.
+    """
+
+    def __init__(self, message, code="annotation_invalid", field=None):
+        super().__init__(message)
+        self.code = code
+        self.field = field
+
+
+def _bad_field(what: str, kind: str, message: str) -> AnnotationValidationError:
+    """A field-level rejection; ``what`` is always one of our own field names."""
+    return AnnotationValidationError(message, code=f"annotation_{kind}", field=what)
 
 
 def _has_control_chars(value: str) -> bool:
@@ -169,16 +184,16 @@ def _has_control_chars(value: str) -> bool:
 
 def _require_id(value: Any, what: str) -> str:
     if not isinstance(value, str):
-        raise AnnotationValidationError(f"{what} id must be a string")
+        raise _bad_field(what, "wrong_type", f"{what} id must be a string")
     value = value.strip()
     if not value:
-        raise AnnotationValidationError(f"{what} id is required")
+        raise _bad_field(what, "missing", f"{what} id is required")
     if len(value) > MAX_ID_LENGTH:
-        raise AnnotationValidationError(
+        raise _bad_field(what, "too_long",
             f"{what} id is too long (maximum {MAX_ID_LENGTH} characters)"
         )
     if not _ID_RE.match(value):
-        raise AnnotationValidationError(
+        raise _bad_field(what, "bad_chars",
             f"{what} id may only contain letters, digits, '_', '-', '.' and ':'"
         )
     return value
@@ -186,23 +201,23 @@ def _require_id(value: Any, what: str) -> str:
 
 def _require_text(value: Any, what: str, max_length: int) -> str:
     if not isinstance(value, str):
-        raise AnnotationValidationError(f"{what} must be a string")
+        raise _bad_field(what, "wrong_type", f"{what} must be a string")
     value = value.strip()
     if not value:
-        raise AnnotationValidationError(f"{what} is required")
+        raise _bad_field(what, "missing", f"{what} is required")
     if len(value) > max_length:
-        raise AnnotationValidationError(
+        raise _bad_field(what, "too_long",
             f"{what} is too long (maximum {max_length} characters)"
         )
     if _has_control_chars(value):
-        raise AnnotationValidationError(f"{what} contains control characters")
+        raise _bad_field(what, "control_chars", f"{what} contains control characters")
     return value
 
 
 def _require_multiline_label(value: Any) -> str:
     """Validate a plain-text annotation label while retaining intentional lines."""
     if not isinstance(value, str):
-        raise AnnotationValidationError("Annotation label must be a string")
+        raise _bad_field("Annotation label", "wrong_type", "Annotation label must be a string")
     value = (
         value.replace("\r\n", "\n")
         .replace("\r", "\n")
@@ -210,15 +225,15 @@ def _require_multiline_label(value: Any) -> str:
         .strip()
     )
     if not value:
-        raise AnnotationValidationError("Annotation label is required")
+        raise _bad_field("Annotation label", "missing", "Annotation label is required")
     if len(value) > MAX_LABEL_LENGTH:
-        raise AnnotationValidationError(
+        raise _bad_field("Annotation label", "too_long",
             f"Annotation label is too long (maximum {MAX_LABEL_LENGTH} characters)"
         )
     if any((ord(ch) < 32 and ch not in "\n\t") or ord(ch) == 127 for ch in value):
-        raise AnnotationValidationError("Annotation label contains control characters")
+        raise _bad_field("Annotation label", "control_chars", "Annotation label contains control characters")
     if value.count("\n") + 1 > MAX_LABEL_LINES:
-        raise AnnotationValidationError(
+        raise _bad_field("Annotation label", "too_many_lines",
             f"Annotation label may contain at most {MAX_LABEL_LINES} lines"
         )
     # Tabs have browser- and SVG-dependent widths and were normalized above.
@@ -229,16 +244,16 @@ def _require_bool(value: Any, what: str, default: bool = True) -> bool:
     if value is None:
         return default
     if not isinstance(value, bool):
-        raise AnnotationValidationError(f"{what} must be true or false")
+        raise _bad_field(what, "wrong_type", f"{what} must be true or false")
     return value
 
 
 def _validate_font_family(value: Any, what: str) -> str:
     if not isinstance(value, str):
-        raise AnnotationValidationError(f"{what} must be a string")
+        raise _bad_field(what, "wrong_type", f"{what} must be a string")
     resolved = _FONT_FAMILY_LOOKUP.get(value.strip().casefold())
     if not resolved:
-        raise AnnotationValidationError(
+        raise _bad_field(what, "not_allowed",
             f"{what} must be one of: " + ", ".join(ALLOWED_FONT_FAMILIES)
         )
     return resolved
@@ -255,22 +270,22 @@ def _require_finite_number(value: Any, what: str) -> float:
     """
     # bool is an int subclass; reject it explicitly so True does not become 1.
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise AnnotationValidationError(f"{what} must be a number")
+        raise _bad_field(what, "wrong_type", f"{what} must be a number")
     try:
         # A JSON integer literal has no size limit, and float() of a 400-digit
         # int raises OverflowError rather than returning inf.
         number = float(value)
     except (OverflowError, ValueError):
-        raise AnnotationValidationError(f"{what} must be a finite number")
+        raise _bad_field(what, "not_finite", f"{what} must be a finite number")
     if not math.isfinite(number):
-        raise AnnotationValidationError(f"{what} must be a finite number")
+        raise _bad_field(what, "not_finite", f"{what} must be a finite number")
     return number
 
 
 def _validate_font_size(value: Any, what: str) -> int:
     size = int(round(_require_finite_number(value, what)))
     if size < MIN_FONT_SIZE or size > MAX_FONT_SIZE:
-        raise AnnotationValidationError(
+        raise _bad_field(what, "out_of_range",
             f"{what} must be between {MIN_FONT_SIZE} and {MAX_FONT_SIZE} pixels"
         )
     return size
@@ -278,12 +293,12 @@ def _validate_font_size(value: Any, what: str) -> int:
 
 def _validate_choice(value: Any, what: str, allowed: Sequence[str]) -> str:
     if not isinstance(value, str):
-        raise AnnotationValidationError(f"{what} must be a string")
+        raise _bad_field(what, "wrong_type", f"{what} must be a string")
     normalized = value.strip().casefold()
     for candidate in allowed:
         if candidate == normalized:
             return candidate
-    raise AnnotationValidationError(f"{what} must be one of: " + ", ".join(allowed))
+    raise _bad_field(what, "not_allowed", f"{what} must be one of: " + ", ".join(allowed))
 
 
 def _validate_color(value: Any, what: str) -> str:
@@ -294,17 +309,17 @@ def _validate_color(value: Any, what: str) -> str:
     ``fill``/``stroke``.
     """
     if not isinstance(value, str):
-        raise AnnotationValidationError(f"{what} must be a string")
+        raise _bad_field(what, "wrong_type", f"{what} must be a string")
     value = value.strip()
     if not _HEX_COLOR_RE.match(value):
-        raise AnnotationValidationError(f"{what} must be a hex color such as #1f2937")
+        raise _bad_field(what, "bad_color", f"{what} must be a hex color such as #1f2937")
     return value.lower()
 
 
 def _validate_opacity(value: Any, what: str) -> float:
     opacity = _require_finite_number(value, what)
     if opacity < 0 or opacity > 1:
-        raise AnnotationValidationError(f"{what} must be between 0 and 1")
+        raise _bad_field(what, "out_of_range", f"{what} must be between 0 and 1")
     return opacity
 
 
@@ -399,7 +414,7 @@ def apply_annotation_config(tree_json: Dict[str, Any],
 
 def _normalize_layer(raw: Any, index: int) -> Dict[str, Any]:
     if not isinstance(raw, dict):
-        raise AnnotationValidationError("Each annotation layer must be an object")
+        raise AnnotationValidationError("Each annotation layer must be an object", code="annotation_layer_not_object")
 
     layer: Dict[str, Any] = {
         "id": _require_id(raw.get("id"), "Layer"),
@@ -457,10 +472,11 @@ def _normalize_layer(raw: Any, index: int) -> Dict[str, Any]:
 
 def _normalize_layers(raw_layers: Any) -> List[Dict[str, Any]]:
     if not isinstance(raw_layers, list):
-        raise AnnotationValidationError("'layers' must be a list")
+        raise AnnotationValidationError("'layers' must be a list", code="annotation_layers_not_list")
     if len(raw_layers) > MAX_LAYERS:
         raise AnnotationValidationError(
-            f"No more than {MAX_LAYERS} annotation layers are supported"
+            f"No more than {MAX_LAYERS} annotation layers are supported",
+            code="annotation_too_many_layers",
         )
 
     layers = [_normalize_layer(raw, index) for index, raw in enumerate(raw_layers)]
@@ -468,7 +484,9 @@ def _normalize_layers(raw_layers: Any) -> List[Dict[str, Any]]:
     seen: Set[str] = set()
     for layer in layers:
         if layer["id"] in seen:
-            raise AnnotationValidationError(f"Duplicate layer id: {layer['id']}")
+            raise AnnotationValidationError(
+                f"Duplicate layer id: {layer['id']}", code="annotation_duplicate_layer_id"
+            )
         seen.add(layer["id"])
 
     # Deterministic, gap-free ordering. Ties keep submission order so a client
@@ -486,7 +504,7 @@ def _normalize_annotation(raw: Any, layer_ids: Set[str],
                           resolvable: Set[str],
                           ambiguous: Set[str]) -> Dict[str, Any]:
     if not isinstance(raw, dict):
-        raise AnnotationValidationError("Each annotation must be an object")
+        raise AnnotationValidationError("Each annotation must be an object", code="annotation_not_object")
 
     annotation: Dict[str, Any] = {
         "id": _require_id(raw.get("id"), "Annotation"),
@@ -500,22 +518,26 @@ def _normalize_annotation(raw: Any, layer_ids: Set[str],
     }
     if annotation["layer_id"] not in layer_ids:
         raise AnnotationValidationError(
-            f"Annotation '{annotation['label']}' references an unknown layer"
+            f"Annotation '{annotation['label']}' references an unknown layer",
+            code="annotation_unknown_layer",
         )
 
     members = raw.get("member_tip_ids")
     if not isinstance(members, list):
-        raise AnnotationValidationError("member_tip_ids must be a list")
+        raise AnnotationValidationError("member_tip_ids must be a list", code="annotation_members_not_list")
     if len(members) > MAX_MEMBERS_PER_ANNOTATION:
         raise AnnotationValidationError(
-            f"An annotation may contain at most {MAX_MEMBERS_PER_ANNOTATION} members"
+            f"An annotation may contain at most {MAX_MEMBERS_PER_ANNOTATION} members",
+            code="annotation_too_many_members",
         )
 
     normalized_members: List[str] = []
     seen_members: Set[str] = set()
     for member in members:
         if not isinstance(member, str):
-            raise AnnotationValidationError("member_tip_ids must contain only strings")
+            raise AnnotationValidationError(
+                "member_tip_ids must contain only strings", code="annotation_member_not_string"
+            )
         member = member.strip()
         if not member:
             continue
@@ -524,27 +546,35 @@ def _normalize_annotation(raw: Any, layer_ids: Set[str],
         if member in ambiguous:
             raise AnnotationValidationError(
                 f"'{member}' names more than one tip in this tree, so an annotation "
-                "cannot be bound to it. Rename the duplicate tips first."
+                "cannot be bound to it. Rename the duplicate tips first.",
+                code="annotation_member_ambiguous",
             )
         if member not in resolvable:
             raise AnnotationValidationError(
-                f"'{member}' is not a tip in the current tree"
+                f"'{member}' is not a tip in the current tree",
+                code="annotation_member_not_in_tree",
             )
         seen_members.add(member)
         normalized_members.append(member)
 
     if not normalized_members:
         raise AnnotationValidationError(
-            f"Annotation '{annotation['label']}' has no members in the current tree"
+            f"Annotation '{annotation['label']}' has no members in the current tree",
+            code="annotation_no_members",
         )
     annotation["member_tip_ids"] = normalized_members
     # An explicitly selected specimen/taxon group need not be one rooted clade.
     # Legacy annotations retain their topology-based validity rules.
     if raw.get("membership_mode") is not None:
         if raw["membership_mode"] != "selection":
-            raise AnnotationValidationError("Unknown annotation membership mode")
+            raise AnnotationValidationError(
+                "Unknown annotation membership mode", code="annotation_bad_membership_mode"
+            )
         if annotation["annotation_type"] not in ("clade_line", "clade_highlight"):
-            raise AnnotationValidationError("Selected groups require a clade line or highlight")
+            raise AnnotationValidationError(
+                "Selected groups require a clade line or highlight",
+                code="annotation_selection_wrong_type",
+            )
         annotation["membership_mode"] = "selection"
 
     # null / missing means "inherit from the layer", so keep the key present and
@@ -569,13 +599,15 @@ def _normalize_annotation(raw: Any, layer_ids: Set[str],
         slot = _require_finite_number(slot, "Annotation automatic highlight slot")
         if slot != int(slot):
             raise AnnotationValidationError(
-                "Annotation automatic highlight slot must be a whole number"
+                "Annotation automatic highlight slot must be a whole number",
+                code="annotation_out_of_range", field="Annotation automatic highlight slot",
             )
         slot = int(slot)
         if slot < 0 or slot > MAX_HIGHLIGHT_SLOT:
             raise AnnotationValidationError(
                 "Annotation automatic highlight slot must be between 0 and "
-                f"{MAX_HIGHLIGHT_SLOT}"
+                f"{MAX_HIGHLIGHT_SLOT}",
+                code="annotation_out_of_range", field="Annotation automatic highlight slot",
             )
         annotation["automatic_highlight_slot"] = slot
     return annotation
@@ -594,12 +626,15 @@ def _require_collection(payload: Dict[str, Any], name: str, alias: str) -> Any:
         if key in payload:
             value = payload[key]
             if value is None:
-                raise AnnotationValidationError(f"'{name}' must be a list")
+                raise AnnotationValidationError(
+                    f"'{name}' must be a list", code="annotation_collection_null"
+                )
             return value
     raise AnnotationValidationError(
         f"'{name}' is required. This endpoint replaces the complete annotation "
         "configuration, so send both 'layers' and 'annotations'; use an empty "
-        "list to clear one of them."
+        "list to clear one of them.",
+        code="annotation_collection_missing",
     )
 
 
@@ -613,7 +648,7 @@ def normalize_annotation_config(tree_json: Dict[str, Any],
     erase the half it forgot to mention.
     """
     if not isinstance(payload, dict):
-        raise AnnotationValidationError("Request body must be a JSON object")
+        raise AnnotationValidationError("Request body must be a JSON object", code="annotation_body_not_object")
 
     raw_layers = _require_collection(payload, "layers", ANNOTATION_LAYERS_KEY)
     raw_annotations = _require_collection(
@@ -624,17 +659,19 @@ def normalize_annotation_config(tree_json: Dict[str, Any],
     layer_ids = {layer["id"] for layer in layers}
 
     if not isinstance(raw_annotations, list):
-        raise AnnotationValidationError("'annotations' must be a list")
+        raise AnnotationValidationError("'annotations' must be a list", code="annotation_annotations_not_list")
     if len(raw_annotations) > MAX_ANNOTATIONS:
         raise AnnotationValidationError(
-            f"No more than {MAX_ANNOTATIONS} annotations are supported"
+            f"No more than {MAX_ANNOTATIONS} annotations are supported",
+            code="annotation_too_many_annotations",
         )
 
     resolvable, ambiguous = build_leaf_identity_map(tree_json)
     if raw_annotations and not resolvable and not ambiguous:
         raise AnnotationValidationError(
             "The tree structure for this job is unavailable, so annotation "
-            "membership cannot be verified"
+            "membership cannot be verified",
+            code="annotation_tree_unavailable",
         )
 
     annotations = [
@@ -646,7 +683,8 @@ def normalize_annotation_config(tree_json: Dict[str, Any],
     for annotation in annotations:
         if annotation["id"] in seen:
             raise AnnotationValidationError(
-                f"Duplicate annotation id: {annotation['id']}"
+                f"Duplicate annotation id: {annotation['id']}",
+                code="annotation_duplicate_id",
             )
         seen.add(annotation["id"])
 

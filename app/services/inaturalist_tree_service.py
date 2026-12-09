@@ -383,6 +383,52 @@ class InatDeadlineExceeded(InatTreeError):
         super().__init__(message, status=504, details=details)
 
 
+# iNaturalist's words when an observer's account settings keep everyone else
+# from adding observation fields to their observations.
+_INAT_FIELDS_REFUSED_TEXT = "does not accept fields from others"
+INAT_FIELDS_REFUSED_CODE = "inat_fields_refused"
+
+
+def _inat_fields_refused_error() -> InatTreeError:
+    return InatTreeError(
+        "This observation's owner does not accept observation fields from other "
+        "people (an iNaturalist account setting), so only they can add the link.",
+        status=400, failure_code=INAT_FIELDS_REFUSED_CODE,
+    )
+
+
+def _inat_error_text(http_error) -> str:
+    """iNaturalist's own explanation from an error response body, or "".
+
+    Its errors arrive as ``{"error": "..."}``, ``{"error": {"original":
+    {"error": "..."}}}`` or ``{"error": {"original": {"errors": ["..."]}}}``.
+    Bounded and reduced to one printable line: it is shown to users and logged.
+    """
+    try:
+        body = json.loads(http_error.read().decode("utf-8", "replace") or "{}")
+    except Exception:
+        return ""
+    found: List[str] = []
+
+    def collect(node, depth=0):
+        if depth > 5 or len(found) >= 3:
+            return
+        if isinstance(node, str):
+            if node.strip() and node.strip() not in found:
+                found.append(node.strip())
+        elif isinstance(node, list):
+            for item in node:
+                collect(item, depth + 1)
+        elif isinstance(node, dict):
+            for key in ("errors", "error", "original", "message"):
+                if key in node:
+                    collect(node[key], depth + 1)
+
+    collect(body)
+    text = " ".join("; ".join(found).split())
+    return "".join(ch for ch in text if ch.isprintable())[:200]
+
+
 def remaining_seconds(deadline: Optional[float]) -> Optional[float]:
     """Seconds left before a monotonic ``deadline``; ``None`` when unbounded.
 
@@ -703,7 +749,12 @@ def _http_request(url: str, *, method: str = "GET", body: Optional[Dict[str, Any
                     time.sleep(delay)
                     waited += delay
                     continue
-            logger.warning("iNat %s %s failed: HTTP %s", method, url, e.code)
+            # A 4xx carries iNaturalist's reason ("Observation user does not
+            # accept fields from others"); without it the user and the log only
+            # ever saw a bare status number.
+            detail = _inat_error_text(e) if 400 <= e.code < 500 and e.code != 429 else ""
+            logger.warning("iNat %s %s failed: HTTP %s%s", method, url, e.code,
+                           f" ({detail})" if detail else "")
             if e.code == 429:
                 _start_inat_cooldown()
                 raise InatTreeError(
@@ -721,8 +772,11 @@ def _http_request(url: str, *, method: str = "GET", body: Optional[Dict[str, Any
                     f"your data -- please try again shortly.",
                     status=502,
                 )
+            if _INAT_FIELDS_REFUSED_TEXT in detail.lower():
+                raise _inat_fields_refused_error()
             raise InatTreeError(
-                f"iNaturalist API returned HTTP {e.code}.",
+                f"iNaturalist API returned HTTP {e.code}"
+                + (f": {detail.rstrip('.')}." if detail else "."),
                 status=400,
             )
         except urllib.error.URLError as e:
@@ -1294,6 +1348,125 @@ def _message_for_scope_counts(scope: Dict[str, Any], counts: Dict[str, Any]) -> 
     return f"Found {label}, but no matching observations are ready for tree building."
 
 
+MYCOMAP_ORG_OBSERVATION_LOOKUP_SECONDS = 10.0
+
+
+def _mycomap_org_sequences_for_observation(observation_id) -> Optional[List[Dict[str, str]]]:
+    """The MycoMap.org sequences with BLAST results for an iNat observation.
+
+    Alan 12/7/26 - Observations 310670397 and 135863438 had no DNA field on
+    iNaturalist, and the user was told to add one to an observation that was
+    not theirs. 135863438's sequence was on MycoMap.org all along, and the user
+    found mycomap.org/blast-results/135863438/817035 by hand. Returns one entry
+    per sequence that has a BLAST (``url`` is the per-sequence results link),
+    ``[]`` when MycoMap.org has none, and None when it could not be asked.
+    """
+    from app.services.mycomap_org_service import (
+        ORG_SITE, OrgResultError, _clean_text, _row_blast_id, observation_rows,
+    )
+
+    reference = f"inat:{int(observation_id)}"
+    try:
+        rows = observation_rows(
+            [reference],
+            deadline=time.monotonic() + MYCOMAP_ORG_OBSERVATION_LOOKUP_SECONDS,
+        ).get(reference) or []
+    except (OrgResultError, InatDeadlineExceeded) as exc:
+        logger.warning(
+            "event=inat_tree.mycomap_org_lookup_failed observation_id=%s reason=%s",
+            observation_id, exc,
+        )
+        return None
+    sequences = []
+    for row in rows:
+        sequence_id = str(row.get("id") or "").strip()
+        if not re.fullmatch(r"\d{1,12}", sequence_id) or not _row_blast_id(row):
+            continue
+        sequences.append({
+            "sequence_id": sequence_id,
+            "url": f"{ORG_SITE}/blast-results/{int(observation_id)}/{sequence_id}",
+            "name": _clean_text(row.get("scientificName") or row.get("name") or "", 60),
+            # The first word of MycoMap's title tells sibling sequences apart
+            # (e.g. "...-1.v1.merged-RiC31" vs "...-2.v1-RiC16").
+            "title": _clean_text((str(row.get("title") or "").split() or [""])[0], 100),
+            "length": len(re.sub(r"[^A-Za-z]", "", str(row.get("sequence") or ""))),
+        })
+    logger.info(
+        "event=inat_tree.mycomap_org_lookup observation_id=%s sequences=%s with_blast=%s",
+        observation_id, len(rows), len(sequences),
+    )
+    return sequences
+
+
+def _choose_mycomap_org_sequence(observation_id, org_sequences,
+                                 sequence_id=None) -> Optional[Dict[str, str]]:
+    """The MycoMap.org sequence a tree should use, or None when none is decided.
+
+    A ``sequence_id`` the user picked in the preview must still be one of the
+    observation's sequences with BLAST results; without one, only a lone
+    sequence is used. Several and no choice means the user has to pick.
+    """
+    if sequence_id not in (None, ""):
+        wanted = str(sequence_id).strip()
+        if org_sequences is None:
+            raise InatTreeError(
+                "MycoMap.org could not be reached to check the chosen sequence. "
+                "Try again in a minute.",
+                status=503, failure_code="inat_tree_mycomap_org_unavailable",
+            )
+        for item in org_sequences or []:
+            if item["sequence_id"] == wanted:
+                return item
+        raise InatTreeError(
+            f"MycoMap.org no longer lists sequence {wanted} with BLAST results for "
+            f"observation {observation_id}. Preview the observation again and choose "
+            "another.",
+            status=422, failure_code="inat_tree_mycomap_org_choice_invalid",
+        )
+    if org_sequences and len(org_sequences) == 1:
+        return org_sequences[0]
+    return None
+
+
+def _mycomap_org_choice_payload(org_sequences) -> List[Dict[str, Any]]:
+    """The preview's list of sequences to choose from (nothing user-private)."""
+    return [
+        {key: item.get(key) for key in ("sequence_id", "url", "name", "title", "length")}
+        for item in (org_sequences or [])[:MYCOMAP_ORG_MAX_CHOICES]
+    ]
+
+
+MYCOMAP_ORG_MAX_CHOICES = 20
+
+
+def _no_sequence_message(observation_id, org_sequences) -> str:
+    """Why an observation cannot start a tree, without assuming it is the user's."""
+    if org_sequences:
+        def describe(item):
+            parts = [part for part in (
+                item.get("title") or item.get("name"),
+                f"{item['length']} bp" if item.get("length") else "",
+            ) if part]
+            return item["url"] + (f" ({', '.join(parts)})" if parts else "")
+
+        listed = "; ".join(describe(item) for item in org_sequences[:8])
+        more = f", and {len(org_sequences) - 8} more" if len(org_sequences) > 8 else ""
+        return (
+            f"iNaturalist observation {observation_id} has no DNA Barcode ITS or "
+            f"Mycomap BLAST Results field, but MycoMap.org has {len(org_sequences)} "
+            "sequences for it, so Dikarya cannot tell which one to use. Choose one "
+            f"in the preview, or paste one of these into the MycoMap BLAST box: {listed}{more}."
+        )
+    return (
+        f"iNaturalist observation {observation_id} has no DNA Barcode ITS or Mycomap "
+        "BLAST Results field, and MycoMap.org has no sequence for it either"
+        + (" (or could not be reached)" if org_sequences is None else "")
+        + ". If you have the sequence, paste it into the Tree Builder as FASTA. "
+        "If the observation is yours, adding a DNA Barcode ITS field to it lets "
+        "this one-click tree work. A GenBank accession alone cannot start this workflow."
+    )
+
+
 def preview_inaturalist_tree_input(raw_input: str,
                                    resolved_type: Optional[str] = None,
                                    user=None,
@@ -1303,14 +1476,30 @@ def preview_inaturalist_tree_input(raw_input: str,
         observation_id = int(parsed["observation_id"])
         observation = fetch_observation(observation_id)
         has_mycomap = _has_nonempty_field(observation, MYCOMAP_BLAST_FIELD_NAME)
-        has_its = _has_nonempty_field(observation, DNA_BARCODE_ITS_FIELD_NAME)
+        from app.services.fasta_utils import clean_dna_sequence
+        # The same test submission applies: an ITS field holding no usable
+        # DNA must not hide the MycoMap.org sequence choice.
+        has_its = bool(clean_dna_sequence(observation_barcode_value(observation) or ""))
         tree_url = (
             extract_observation_field_value(
                 observation, PHYLOGENETIC_TREE_FIELD_NAME
             ) or ""
         ).strip()
         has_tree = bool(tree_url)
-        can_recreate_tree = bool(has_tree and (has_mycomap or has_its))
+        org_sequences = None
+        org_url = None
+        org_choices: List[Dict[str, Any]] = []
+        if not (has_mycomap or has_its):
+            org_sequences = _mycomap_org_sequences_for_observation(observation_id)
+            chosen = _choose_mycomap_org_sequence(observation_id, org_sequences)
+            if chosen:
+                org_url = chosen["url"]
+            elif org_sequences and len(org_sequences) > 1:
+                org_choices = _mycomap_org_choice_payload(org_sequences)
+        has_org = bool(org_url)
+        needs_org_choice = bool(org_choices)
+        can_recreate_tree = bool(has_tree and (has_mycomap or has_its or has_org
+                                               or needs_org_choice))
         if can_recreate_tree:
             message = (
                 f"Found observation {observation_id}. It already has a "
@@ -1318,12 +1507,29 @@ def preview_inaturalist_tree_input(raw_input: str,
                 "to build a new tree and replace the field's current URL, or "
                 "Keep existing URL to leave the field alone."
             )
+            if needs_org_choice:
+                message += (
+                    f" MycoMap.org has {len(org_sequences)} sequences for it; "
+                    "choose the one to build the tree from."
+                )
         elif has_tree:
             message = (
                 f"Found observation {observation_id}. It already has a "
                 "Phylogenetic Tree field, but it cannot be re-created because "
                 "the observation has neither Mycomap BLAST Results nor a DNA "
                 "Barcode ITS field."
+            )
+        elif needs_org_choice:
+            message = (
+                f"Found observation iNat # {observation_id}. It has no DNA field "
+                f"on iNaturalist, but MycoMap.org has {len(org_sequences)} sequences "
+                "for it. Choose the one to build the tree from."
+            )
+        elif has_org:
+            message = (
+                f"Found observation iNat # {observation_id}. It has no DNA field "
+                "on iNaturalist, but MycoMap.org has its sequence; Dikarya will "
+                f"build the tree from those BLAST results ({org_url})."
             )
         elif has_mycomap:
             message = (
@@ -1337,13 +1543,9 @@ def preview_inaturalist_tree_input(raw_input: str,
                 "to iNaturalist, and build the tree when NCBI results are ready."
             )
         else:
-            message = (
-                f"Found observation {observation_id}, but it has neither a "
-                "Mycomap BLAST Results field nor a DNA Barcode ITS field. "
-                "Add a DNA Barcode ITS sequence or a public MycoMap results URL "
-                "to the observation, then try again."
-            )
-        eligible = bool(not has_tree and (has_mycomap or has_its))
+            message = _no_sequence_message(observation_id, org_sequences)
+        eligible = bool(not has_tree and (has_mycomap or has_its or has_org
+                                          or needs_org_choice))
         return {
             "status": "success",
             "type": "single_observation",
@@ -1353,13 +1555,20 @@ def preview_inaturalist_tree_input(raw_input: str,
             "will_create_mycomap_blast": bool(
                 has_its and not has_mycomap
             ),
+            "mycomap_org_results_url": org_url,
+            # Several MycoMap.org sequences: the create request must send the
+            # chosen one's sequence_id as mycomap_org_sequence_id.
+            "mycomap_org_sequences": org_choices,
+            "needs_mycomap_org_choice": needs_org_choice,
             "has_phylogenetic_tree": has_tree,
             "phylogenetic_tree_url": tree_url or None,
             "can_recreate_phylogenetic_tree": can_recreate_tree,
             "eligible_tree_count": 1 if eligible else 0,
             "total_matching_observations": 1,
             "skipped_existing_tree_count": 1 if has_tree else 0,
-            "skipped_missing_mycomap_count": 0 if has_mycomap or has_its else 1,
+            "skipped_missing_mycomap_count": (
+                0 if has_mycomap or has_its or has_org or needs_org_choice else 1
+            ),
             "message": message,
         }
 
@@ -1430,6 +1639,11 @@ def extract_observation_field_value(observation: Dict[str, Any], field_name: str
 _LOOKUP_CACHE_KEY = "dikarya:inat:lookup:{}"
 FIELD_ID_CACHE_SECONDS = 30 * 24 * 60 * 60
 TAXON_GENUS_CACHE_SECONDS = 24 * 60 * 60
+# An observation whose owner refused a field write, with the account setting
+# ("observer" or "curators") it was refused under. The setting is re-read from
+# iNaturalist before every write, so this only has to outlast one job.
+_FIELDS_REFUSED_KEY = "fields_refused:{}"
+FIELDS_REFUSED_CACHE_SECONDS = 7 * 24 * 60 * 60
 
 
 def _cached_lookup(name: str) -> Optional[str]:
@@ -1493,6 +1707,17 @@ def set_observation_field_value(observation_id: int, field_name: str, value: str
     from app.services.inaturalist_oauth_service import get_api_jwt
     jwt = get_api_jwt()
     obs = fetch_observation(observation_id)
+    # A job writes twice (the MycoMap URL, then the tree link). When the first
+    # was refused because of the observer's account setting, the second would
+    # be too; skip it for as long as the observation still reports the setting
+    # it was refused under.
+    fields_by = str(
+        ((obs.get("user") or {}).get("preferences") or {})
+        .get("prefers_observation_fields_by") or ""
+    )
+    refused_key = _FIELDS_REFUSED_KEY.format(int(observation_id))
+    if fields_by and _cached_lookup(refused_key) == fields_by:
+        raise _inat_fields_refused_error()
     existing = find_observation_field_value_record(obs, field_name)
     field_id = (
         int(existing.get('observation_field', {}).get('id'))
@@ -1511,13 +1736,21 @@ def set_observation_field_value(observation_id: int, field_name: str, value: str
     _forget_reused_observation(observation_id)
     if existing and existing.get('uuid'):
         url = f"{INAT_API_BASE}/observation_field_values/{existing['uuid']}"
-        return _http_request(url, method='PUT', body=body, bearer=jwt) or {}
+        method = 'PUT'
     elif existing and existing.get('id'):
         url = f"{INAT_API_BASE}/observation_field_values/{existing['id']}"
-        return _http_request(url, method='PUT', body=body, bearer=jwt) or {}
+        method = 'PUT'
     else:
         url = f"{INAT_API_BASE}/observation_field_values"
-        return _http_request(url, method='POST', body=body, bearer=jwt) or {}
+        method = 'POST'
+    try:
+        return _http_request(url, method=method, body=body, bearer=jwt) or {}
+    except InatTreeError as exc:
+        # Remembered only under a setting other than "anyone", so a refusal
+        # iNaturalist's own data does not explain is always tried again.
+        if exc.failure_code == INAT_FIELDS_REFUSED_CODE and fields_by not in ("", "anyone"):
+            _store_lookup(refused_key, fields_by, FIELDS_REFUSED_CACHE_SECONDS)
+        raise
 
 
 # ---------------------------------------------------------------------------
@@ -1568,6 +1801,88 @@ def _report_progress(progress, message: str, icon: str = "running") -> None:
         logger.debug("progress callback failed for message: %s", message, exc_info=True)
 
 
+def _describe_com_fetch_failure(error_text) -> str:
+    """Say what went wrong when mycomap.com could not deliver a BLAST's results."""
+    from app.services.mycomap_service import (
+        MYCOMAP_COM_OUTAGE_STATUSES, describe_mycomap_com_outage,
+    )
+    text = " ".join(str(error_text or "").split())
+    code = re.search(r"\bHTTP(?: Error)? (\d{3})\b", text)
+    if code and int(code.group(1)) in MYCOMAP_COM_OUTAGE_STATUSES:
+        return describe_mycomap_com_outage(int(code.group(1)))
+    if not code and ("timed out" in text.lower() or "network error" in text.lower()):
+        return describe_mycomap_com_outage()
+    return ("MycoMap.com could not deliver this search's BLAST results"
+            + (f" ({text[:200]})" if text else ""))
+
+
+def _mycomap_sites_down_error(com_problem: str, org_problem: str) -> "InatTreeError":
+    """The error for "neither MycoMap site can supply this tree right now".
+
+    It carries the marker that makes the worker wait and retry rather than
+    fail, plus the sentence its status line shows while it waits. The message
+    itself is what the user reads if the wait runs out.
+    """
+    org_problem = " ".join(str(org_problem or "").split()).rstrip(".")
+    situation = f"{com_problem}, and {org_problem}."
+    return InatTreeError(
+        f"{situation} Nothing was changed; rebuild this tree once MycoMap is back.",
+        status=503,
+        details={"mycomap_unavailable": True,
+                 "mycomap_unavailable_message": situation},
+    )
+
+
+def _switch_to_mycomap_org(observation_id, com_blast_id, com_problem: str, progress=None):
+    """Find MycoMap.org's copy of mycomap.com search r<com_blast_id>.
+
+    Alan 11/30/26 - mycomap.com returned Cloudflare 522s for hours and every
+    iNat tree failed (ma7v, 1c9p, xoqe), although MycoMap.org mirrors the same
+    sequences and BLAST results. Returns ``(org_url, org_reference)``; when
+    MycoMap.org cannot stand in, raises an InatTreeError the worker waits out.
+    """
+    from app.services.mycomap_org_service import OrgResultError, mirror_of_com_blast
+    from app.services.mycomap_service import resolve_mycomap_result_reference
+
+    try:
+        sequence_id = mirror_of_com_blast(f"inat:{observation_id}", com_blast_id)
+        if not sequence_id:
+            raise _mycomap_sites_down_error(
+                com_problem,
+                f"MycoMap.org has no copy of this BLAST search (r{com_blast_id}) "
+                "to use instead",
+            )
+        org_url = f"https://mycomap.org/blast-results/{observation_id}/{sequence_id}"
+        org_reference = resolve_mycomap_result_reference(org_url)
+    except OrgResultError as exc:
+        raise _mycomap_sites_down_error(com_problem, str(exc)) from exc
+    logger.warning(
+        "event=mycomap.com_unavailable_using_org observation_id=%s com_blast_id=%s "
+        "org_sequence_id=%s org_result_id=%s reason=%s",
+        observation_id, com_blast_id, sequence_id, org_reference["result_id"], com_problem,
+    )
+    _report_progress(
+        progress,
+        f"{com_problem}. Using MycoMap.org's copy of the same BLAST search "
+        f"(r{com_blast_id}) instead.",
+    )
+    return org_url, org_reference
+
+
+def _record_mycomap_org_fallback(details: Dict[str, Any], com_url, org_url,
+                                 com_blast_id, com_problem: str) -> None:
+    """Remember the switch, so a resumed pass stays on MycoMap.org, and say so."""
+    details["mycomap_org_fallback"] = {
+        "com_url": com_url, "org_url": org_url,
+        "com_blast_id": str(com_blast_id), "reason": com_problem,
+    }
+    warning = (f"{com_problem}, so this tree was built from MycoMap.org's copy "
+               f"of the same BLAST search (r{com_blast_id}).")
+    details["warnings"] = list(dict.fromkeys(
+        list(details.get("warnings") or []) + [warning]
+    ))
+
+
 def _refresh_mycomap_blast_results(blast_id: str, *, rebuild_ncbi_blast: bool = False,
                                    rebuild_local_blast: bool = True,
                                    mycomap_local_limit=None,
@@ -1581,6 +1896,7 @@ def _refresh_mycomap_blast_results(blast_id: str, *, rebuild_ncbi_blast: bool = 
     result set. An explicitly requested NCBI refresh remains strict.
     """
     from app.services.mycomap_service import (
+        MycoMapComUnavailable,
         MycoMapRerunError,
         rerun_mycomap_result,
         resolve_mycomap_result_reference,
@@ -1630,6 +1946,11 @@ def _refresh_mycomap_blast_results(blast_id: str, *, rebuild_ncbi_blast: bool = 
                 _report_progress(
                     progress, "MycoMap local BLAST results refreshed.", icon="done"
                 )
+        except MycoMapComUnavailable:
+            # mycomap.com is down, not just refusing the rerun. The saved
+            # results live on the same server, so there is nothing to fall
+            # back to there; prepare_inat_tree_job switches to MycoMap.org.
+            raise
         except (MycoMapRerunError, OrgResultError) as exc:
             warning = (
                 "MycoMap local BLAST could not be refreshed; Dikarya will use "
@@ -1646,6 +1967,10 @@ def _refresh_mycomap_blast_results(blast_id: str, *, rebuild_ncbi_blast: bool = 
         )
         result["ncbi"] = rerun_mycomap_result(reference, "ncbi", ncbi_limit)
         result["ncbi_status"] = "queued"
+        if reference["provider"] != "org":
+            # Starts the clock for mycomap_ncbi_rerun_still_pending()'s
+            # backing-off checks (MycoMap.org reruns have their own wait).
+            result["ncbi_rerun_requested_at"] = time.time()
     result["provider"] = reference["provider"]
     result["result_id"] = reference["result_id"]
     if reference["provider"] == "org":
@@ -1693,6 +2018,28 @@ def _refresh_mycomap_blast_results(blast_id: str, *, rebuild_ncbi_blast: bool = 
 
 
 DNA_BARCODE_ITS_FIELD_NAME = "DNA Barcode ITS"
+# Alan 11/29/26 - iNaturalist's generic "DNA Barcode" field (id 3949) holds a
+# barcode on some observations that have no "DNA Barcode ITS" (2026-11-23:
+# 336100524, a 617 bp ITS, was refused as having no sequence).
+DNA_BARCODE_FIELD_NAME = "DNA Barcode"
+
+
+def observation_barcode_value(observation: Dict[str, Any]) -> Optional[str]:
+    """The observation's raw barcode text: its DNA Barcode ITS when that holds
+    usable DNA, else its generic DNA Barcode when that does, else whatever the
+    ITS field holds (so an unusable ITS value is still reported as such)."""
+    from app.services.fasta_utils import clean_dna_sequence
+    its = extract_observation_field_value(observation, DNA_BARCODE_ITS_FIELD_NAME)
+    if its and clean_dna_sequence(its):
+        return its
+    generic = extract_observation_field_value(observation, DNA_BARCODE_FIELD_NAME)
+    if generic and clean_dna_sequence(generic):
+        logger.info("event=inat.barcode_from_generic_field field=%s",
+                    DNA_BARCODE_FIELD_NAME)
+        return generic
+    return its
+
+
 GENBANK_ACCESSION_RE = re.compile(r"^[A-Z]{1,3}_?[0-9]{5,9}(?:\.[0-9]+)?$")
 
 
@@ -1808,7 +2155,7 @@ def _maybe_add_inat_its_sequence(observation: Dict[str, Any], observation_id: in
     When ``matched_name`` is set the existing record is left in place
     (no duplicate); the highlighter colors it blue using this metadata.
     """
-    raw_its = extract_observation_field_value(observation, DNA_BARCODE_ITS_FIELD_NAME)
+    raw_its = observation_barcode_value(observation)
     if not raw_its:
         return None, None
     from app.services.fasta_utils import clean_dna_sequence
@@ -2248,6 +2595,7 @@ def _create_mycomap_blast_from_observation(observation: Dict[str, Any],
     from app.services.fasta_utils import clean_dna_sequence
     from app.services.mycomap_service import (
         advance_mycomap_creation_discovery,
+        bulk_mycomap_creation_wait_seconds,
         MycoMapCreateError,
         create_mycomap_blast,
         find_mycomap_blast_by_known_id,
@@ -2260,7 +2608,7 @@ def _create_mycomap_blast_from_observation(observation: Dict[str, Any],
         validate_mycomap_rerun_limit,
     )
 
-    raw_its = extract_observation_field_value(observation, DNA_BARCODE_ITS_FIELD_NAME)
+    raw_its = observation_barcode_value(observation)
     cleaned_its = clean_dna_sequence(raw_its or "") or ""
     if not cleaned_its:
         _observation_failure(observation, observation_id, "missing_or_unusable_its")
@@ -2385,9 +2733,11 @@ def _create_mycomap_blast_from_observation(observation: Dict[str, Any],
         if throttle:
             allowed, reason = reserve_bulk_mycomap_creation(job_title)
             if not allowed:
+                throttle_wait_seconds = bulk_mycomap_creation_wait_seconds(job_title)
                 logger.info(
-                    "event=mycomap.bulk_creation_throttled observation=%s reason=%s",
-                    observation_id, reason,
+                    "event=mycomap.bulk_creation_throttled observation=%s reason=%s "
+                    "wait_seconds=%s",
+                    observation_id, reason, throttle_wait_seconds,
                 )
                 return {
                     "local_limit": mycomap_local_limit,
@@ -2399,6 +2749,7 @@ def _create_mycomap_blast_from_observation(observation: Dict[str, Any],
                     "creation_pending": True,
                     "creation_throttled": True,
                     "creation_throttle_reason": reason,
+                    "creation_throttle_wait_seconds": throttle_wait_seconds,
                     "creation_attempts": creation_attempts,
                     "creation_discovery_attempt": 0,
                     "creation_discovery_elapsed_seconds": 0,
@@ -2516,9 +2867,7 @@ def _reuse_existing_mycomap_blast(observation: Dict[str, Any], observation_id: i
     from app.services.fasta_utils import clean_dna_sequence
     from app.services.mycomap_service import find_existing_mycomap_blast_for_sequence
 
-    cleaned_its = clean_dna_sequence(
-        extract_observation_field_value(observation, DNA_BARCODE_ITS_FIELD_NAME) or ""
-    ) or ""
+    cleaned_its = clean_dna_sequence(observation_barcode_value(observation) or "") or ""
     if not cleaned_its:
         return None
     try:
@@ -2649,7 +2998,16 @@ def _poll_auto_created_mycomap_ncbi_results(
         return True, details
     details = record_mycomap_queue_position(details, queue_position)
 
-    elapsed_seconds = attempt * get_mycomap_ncbi_poll_interval_seconds()
+    # Alan 11/17/26 - The worker now polls on a backoff (15 s at first), so
+    # count elapsed time on the wall clock it started; jobs that began their
+    # NCBI wait before that keep the old one-minute-per-attempt estimate.
+    started = details.get("ncbi_poll_started_at")
+    try:
+        elapsed_seconds = (time.time() - float(started)) if started else None
+    except (TypeError, ValueError):
+        elapsed_seconds = None
+    if elapsed_seconds is None:
+        elapsed_seconds = attempt * get_mycomap_ncbi_poll_interval_seconds()
     fallback_seconds = get_mycomap_ncbi_local_fallback_seconds()
     deep_backlog = (
         queue_position is not None
@@ -2695,7 +3053,7 @@ def _poll_auto_created_mycomap_ncbi_results(
     if attempt >= max_attempts:
         raise InatTreeError(
             "MycoMap NCBI BLAST results were not available after "
-            f"{max_attempts} one-minute checks.",
+            f"{max_attempts} checks.",
             status=504,
         )
     return False, details
@@ -3178,6 +3536,7 @@ def prepare_inat_tree_job(observation_id: int, *, include_ncbi: bool = True,
                           progress=None,
                           throttle_mycomap_creation: bool = False,
                           observation_reuse_owner: Optional[str] = None,
+                          mycomap_org_sequence_id: Optional[str] = None,
                           ) -> Dict[str, Any]:
     """Fetch, refresh, and import an iNaturalist observation's MycoMap input.
 
@@ -3187,7 +3546,9 @@ def prepare_inat_tree_job(observation_id: int, *, include_ncbi: bool = True,
     """
     from app.api.routes import gather_mycomap_sequences_for_queue
     from app.services.mycomap_service import (
+        MycoMapComUnavailable,
         MycoMapRerunError,
+        describe_mycomap_com_outage,
         fetch_mycomap_result_title,
         parse_mycomap_result_reference,
         resolve_mycomap_result_reference,
@@ -3244,6 +3605,33 @@ def prepare_inat_tree_job(observation_id: int, *, include_ncbi: bool = True,
                 and mycomap_rerun_details.get("provider") != "org"
                 and validate_mycomap_url(legacy_created_url, quiet=True)):
             mycomap_url = legacy_created_url
+    org_fallback = (mycomap_rerun_details or {}).get("mycomap_org_fallback") or {}
+    if skip_mycomap_refresh and org_fallback.get("org_url"):
+        # An earlier pass switched to MycoMap.org while mycomap.com was down;
+        # finish against the search that pass actually started.
+        mycomap_url = org_fallback["org_url"]
+    from app.services.fasta_utils import clean_dna_sequence as _clean_dna
+    if (not mycomap_url
+            and not _clean_dna(observation_barcode_value(observation) or "")):
+        # No DNA field on iNaturalist: use MycoMap.org's sequence -- the one
+        # the user chose in the preview, or the only one it holds.
+        org_sequences = _mycomap_org_sequences_for_observation(observation_id)
+        if org_sequences is None and mycomap_org_sequence_id:
+            # The choice was validated when the job was created; MycoMap.org
+            # being briefly unreachable now must not lose it.
+            chosen_org = {"url": (f"https://mycomap.org/blast-results/"
+                                  f"{int(observation_id)}/{int(mycomap_org_sequence_id)}")}
+        else:
+            chosen_org = _choose_mycomap_org_sequence(
+                observation_id, org_sequences, mycomap_org_sequence_id,
+            )
+        if chosen_org:
+            mycomap_url = chosen_org["url"]
+            _report_progress(
+                progress,
+                "The observation has no DNA field on iNaturalist; using "
+                f"MycoMap.org's sequence and BLAST results ({mycomap_url}).",
+            )
     if not mycomap_url:
         saved_created_url = str(
             (mycomap_rerun_details or {}).get("created_mycomap_url") or ""
@@ -3293,7 +3681,11 @@ def prepare_inat_tree_job(observation_id: int, *, include_ncbi: bool = True,
         from app.services.mycomap_service import is_mycomap_org_url
         if is_mycomap_org_url(mycomap_url):
             raise InatTreeError("The observation has an unsupported MycoMap.org results URL. Nothing was created or changed.", status=422)
-        blast_id = validate_mycomap_url(mycomap_url)
+        # A legacy do=results link is resolved just below, so its expected
+        # "no r<digits>" miss is not worth a WARNING in errors.log.
+        from app.services.mycomap_service import parse_legacy_mycomap_results_url
+        blast_id = validate_mycomap_url(
+            mycomap_url, quiet=bool(parse_legacy_mycomap_results_url(mycomap_url)))
     if not blast_id and not org_reference:
         # Alan 9/22/26 - A legacy do=results link names a Sequences/GenBank
         # record, not a BLAST (see resolve_legacy_mycomap_results_url). Follow
@@ -3331,9 +3723,7 @@ def prepare_inat_tree_job(observation_id: int, *, include_ncbi: bool = True,
         # observation still has its ITS barcode, recover automatically by
         # creating a current search and replacing the field when it appears.
         from app.services.fasta_utils import clean_dna_sequence
-        raw_its = extract_observation_field_value(
-            observation, DNA_BARCODE_ITS_FIELD_NAME,
-        )
+        raw_its = observation_barcode_value(observation)
         # A prior pass may already have created a replacement search. Reuse it
         # when resuming instead of starting the same work twice.
         saved_created_url = str(
@@ -3390,15 +3780,32 @@ def prepare_inat_tree_job(observation_id: int, *, include_ncbi: bool = True,
     if skip_mycomap_refresh:
         mycomap_rerun_details = dict(mycomap_rerun_details or {})
     else:
+        refresh_options = dict(
+            rebuild_local_blast=bool(include_local),
+            rebuild_ncbi_blast=bool(rebuild_ncbi_blast),
+            mycomap_local_limit=mycomap_local_limit,
+            mycomap_ncbi_limit=mycomap_ncbi_limit,
+            progress=progress,
+        )
         try:
             mycomap_rerun_details = _refresh_mycomap_blast_results(
-                blast_id,
-                rebuild_local_blast=bool(include_local),
-                rebuild_ncbi_blast=bool(rebuild_ncbi_blast),
-                mycomap_local_limit=mycomap_local_limit,
-                mycomap_ncbi_limit=mycomap_ncbi_limit,
-                progress=progress,
-                mycomap_url=mycomap_url,
+                blast_id, mycomap_url=mycomap_url, **refresh_options,
+            )
+        except MycoMapComUnavailable as e:
+            com_problem = describe_mycomap_com_outage(e.http_status)
+            com_url, com_blast_id = mycomap_url, blast_id
+            mycomap_url, org_reference = _switch_to_mycomap_org(
+                observation_id, com_blast_id, com_problem, progress,
+            )
+            blast_id = org_reference["result_id"]
+            try:
+                mycomap_rerun_details = _refresh_mycomap_blast_results(
+                    blast_id, mycomap_url=mycomap_url, **refresh_options,
+                )
+            except (MycoMapRerunError, OrgResultError) as org_exc:
+                raise _mycomap_sites_down_error(com_problem, str(org_exc)) from org_exc
+            _record_mycomap_org_fallback(
+                mycomap_rerun_details, com_url, mycomap_url, com_blast_id, com_problem,
             )
         except (MycoMapRerunError, OrgResultError) as e:
             if isinstance(e, OrgResultError) and e.status == 502 and e.retryable:
@@ -3432,6 +3839,16 @@ def prepare_inat_tree_job(observation_id: int, *, include_ncbi: bool = True,
                 "mycomap_rerun_details": mycomap_rerun_details,
             }
 
+    if skip_mycomap_refresh and not org_reference:
+        from app.services.mycomap_service import mycomap_ncbi_rerun_still_pending
+        if mycomap_ncbi_rerun_still_pending(mycomap_rerun_details, mycomap_url,
+                                            blast_id=blast_id):
+            return {
+                "status": "waiting_for_ncbi", "notes": _build_inat_job_title(observation_id, genus),
+                "inat_genus": genus, "mycomap_blast_url": mycomap_url,
+                "mycomap_rerun_details": mycomap_rerun_details,
+            }
+
     if mycomap_rerun_details.get("auto_created"):
         ncbi_ready, mycomap_rerun_details = _check_auto_created_mycomap_ncbi_results(
             blast_id, mycomap_rerun_details, mycomap_url=mycomap_url
@@ -3450,6 +3867,26 @@ def prepare_inat_tree_job(observation_id: int, *, include_ncbi: bool = True,
     payload, err = gather_mycomap_sequences_for_queue(
         mycomap_url, include_ncbi=include_ncbi, include_local=include_local,
     )
+    if (err is not None and err[1] == 502 and not org_reference
+            and not mycomap_rerun_details.get("mycomap_org_fallback")):
+        # mycomap.com could not deliver the results (down, or its export
+        # failing); MycoMap.org holds the same search under the same number.
+        com_problem = _describe_com_fetch_failure(err[0].get("error"))
+        com_url, com_blast_id = mycomap_url, blast_id
+        mycomap_url, org_reference = _switch_to_mycomap_org(
+            observation_id, com_blast_id, com_problem, progress,
+        )
+        blast_id = org_reference["result_id"]
+        _record_mycomap_org_fallback(
+            mycomap_rerun_details, com_url, mycomap_url, com_blast_id, com_problem,
+        )
+        payload, err = gather_mycomap_sequences_for_queue(
+            mycomap_url, include_ncbi=include_ncbi, include_local=include_local,
+        )
+        if err is not None and err[1] == 502:
+            raise _mycomap_sites_down_error(
+                com_problem, err[0].get("error") or "MycoMap.org is unavailable",
+            )
     if err is not None:
         body, status = err
         if org_reference and status == 502:
@@ -3590,7 +4027,8 @@ def create_job_from_inat_observation(raw_input: str, user=None,
                                       queue_class: str = "high",
                                       source: str = "inaturalist_single_tree",
                                       extra_metrics: Optional[Dict[str, Any]] = None,
-                                      observation_data: Optional[Dict[str, Any]] = None
+                                      observation_data: Optional[Dict[str, Any]] = None,
+                                      mycomap_org_sequence_id: Optional[str] = None,
                                       ) -> Dict[str, Any]:
     """Validate the iNat input and queue preparation for a one-click tree job.
 
@@ -3619,15 +4057,23 @@ def create_job_from_inat_observation(raw_input: str, user=None,
         )
     from app.services.fasta_utils import clean_dna_sequence
     if not (_has_nonempty_field(observation, MYCOMAP_BLAST_FIELD_NAME)
-            or clean_dna_sequence(extract_observation_field_value(
-                observation, DNA_BARCODE_ITS_FIELD_NAME) or "")):
-        _observation_failure(observation, observation_id, "missing_sequence_inputs")
-        raise InatTreeError(
-            "Add a DNA Barcode ITS observation field containing a DNA sequence, "
-            "or a MycoMap BLAST Results field containing the public results URL, "
-            "then try again. A GenBank accession alone cannot start this workflow.",
-            status=422,
+            or clean_dna_sequence(observation_barcode_value(observation) or "")):
+        # The worker asks MycoMap.org again when it prepares the job; here it
+        # only matters that one sequence is decided (alone, or chosen).
+        org_sequences = _mycomap_org_sequences_for_observation(observation_id)
+        chosen_org = _choose_mycomap_org_sequence(
+            observation_id, org_sequences, mycomap_org_sequence_id,
         )
+        if chosen_org:
+            mycomap_org_sequence_id = chosen_org["sequence_id"]
+        else:
+            _observation_failure(observation, observation_id, "missing_sequence_inputs")
+            raise InatTreeError(
+                _no_sequence_message(observation_id, org_sequences),
+                status=422,
+                failure_code=("inat_tree_mycomap_org_ambiguous" if org_sequences
+                              else "inat_tree_missing_sequence_inputs"),
+            )
     initial_genus = _clean_display_text((extra_metrics or {}).get("inat_genus"))
     rq_meta = {
         "queue_class": queue_class,
@@ -3650,6 +4096,9 @@ def create_job_from_inat_observation(raw_input: str, user=None,
             "keep_existing_tree_url": keep_existing_tree_url,
             "mycomap_local_limit": mycomap_local_limit,
             "mycomap_ncbi_limit": mycomap_ncbi_limit,
+            "mycomap_org_sequence_id": (
+                str(mycomap_org_sequence_id) if mycomap_org_sequence_id else None
+            ),
         },
     }
     metrics = _build_inat_tree_metrics(
@@ -4157,6 +4606,9 @@ def post_completed_tree_to_inaturalist(job_id: str, metrics: Dict[str, Any]) -> 
     except InatTreeError as e:
         out["status"] = "failed"
         out["error"] = str(e)[:300]
+        # An InatTreeError's text is written for the user; the other errors
+        # above and below are internal and stay out of the activity feed.
+        out["user_message"] = out["error"]
         logger.warning("iNat write failed for job %s: %s", job_id, out["error"])
         return out
     except Exception as e:  # pragma: no cover - defensive

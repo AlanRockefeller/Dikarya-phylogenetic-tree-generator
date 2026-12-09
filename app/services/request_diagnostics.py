@@ -1,4 +1,4 @@
-"""Request outcomes without copying request bodies or response error text."""
+"""Request outcomes, with the error message the client was shown."""
 
 import logging
 import re
@@ -45,8 +45,18 @@ IMMEDIATE_WARN_REASONS = frozenset({
 _PROBING_VERBS = frozenset({"PUT", "DELETE", "PATCH", "OPTIONS"})
 
 
+# 5xx answers that are capacity working as designed rather than a fault, logged
+# at WARNING. "claude_review_busy" is a 503 the tree viewer waits out and retries
+# by itself, so one user waiting for a review slot writes several of them.
+# database_unavailable: PostgreSQL restarting (see app/services/error_responses.py).
+EXPECTED_SERVER_FAILURE_CODES = frozenset({"claude_review_busy", "database_unavailable"})
+
+
 def note_request_failure(code):
-    """Attach a developer-defined reason code, never a user's input or message."""
+    """Attach a developer-defined reason code (a slug, so failures group).
+
+    The user-facing message is logged separately, from the response body.
+    """
     if has_request_context() and isinstance(code, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,79}", code):
         g.request_failure_code = code
 
@@ -111,8 +121,63 @@ def note_tool_argument_refusal(field, value, logger=None):
     return True
 
 
+def _quoted(value, max_length):
+    """One log-safe, double-quoted field, or ``-`` when there is nothing."""
+    from app.services.log_context import sanitize_log_text
+
+    text = sanitize_log_text(value, max_length)
+    if not text:
+        return "-"
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _redacted_query(query_string):
+    """The query string with every credential-named parameter's value
+    redacted. Names are percent-decoded first, so ``pass%77ord=`` is caught."""
+    from urllib.parse import parse_qsl
+
+    from app.services.log_context import is_credential_name
+
+    if not query_string:
+        return ""
+    pairs = parse_qsl(query_string, keep_blank_values=True)
+    return "&".join(
+        f"{name}=<redacted>" if is_credential_name(name) else f"{name}={value}"
+        for name, value in pairs
+    )
+
+
+def _response_error_message(response):
+    """The ``error``/``message`` a JSON error response carries, or None.
+
+    Only a buffered JSON body is read, and only up to 64 KiB: a streamed
+    response (a download, an SSE stream) would be consumed by reading it.
+    """
+    try:
+        if response.is_streamed or response.direct_passthrough:
+            return None
+        if response.mimetype != "application/json":
+            return None
+        if (response.content_length or 0) > 65536:
+            return None
+        data = response.get_json(silent=True)
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    for key in ("error", "message", "detail"):
+        value = data.get(key)
+        if isinstance(value, str) and value.strip():
+            return value
+        if isinstance(value, dict):
+            inner = value.get("message")
+            if isinstance(inner, str) and inner.strip():
+                return inner
+    return None
+
+
 def _safe_path():
-    """The requested path only -- never the query string, which can carry input."""
+    """The requested path only, for classification and scanner.log."""
     return request.path if has_request_context() else "/"
 
 
@@ -292,7 +357,9 @@ def _collect_signals(app, status, bucket, reason, matched, browser_seen, crowd_v
     from app.services.security_path_crowd import (
         VERDICT_DICTIONARY, VERDICT_SINGLETON,
     )
-    from app.services.security_events import _is_app_surface  # noqa: PLC2701
+    from app.services.security_events import (  # noqa: PLC2701
+        _is_app_surface, _is_scanner_vocabulary,
+    )
 
     signals = []
     path = _safe_path()
@@ -314,10 +381,18 @@ def _collect_signals(app, status, bucket, reason, matched, browser_seen, crowd_v
     # ever requested. The inverse of the rule above, and the reason the crowd
     # count is worth keeping: a scanner cannot produce a singleton, because its
     # dictionary is shared with every other scanner on the internet.
+    #
+    # Except that "never seen before" on one host is not "never seen anywhere":
+    # a long sweep dictionary is full of rare entries (`/api/.git-credentials`,
+    # `/admin/.env`) that no other client happened to ask this host for yet.
+    # A path that carries sweep vocabulary is a scanner's word wherever it is
+    # mounted, so it is not a guess about us (195.178.110.0/24 escalated on
+    # seven of these on 2026-12-02, like 35.189.61.0/24 on 2026-11-07).
     if (
         matched is None
         and crowd_verdict == VERDICT_SINGLETON
         and _is_app_surface(path.lower(), _app_path_segments(app))
+        and not _is_scanner_vocabulary(path.lower())
     ):
         signals.append(("unique_app_shaped_path", path))
 
@@ -542,15 +617,21 @@ def install_request_diagnostics(app):
                 code = "http_error"
         started = getattr(g, "request_started_at", None)
         duration_ms = (time.monotonic() - started) * 1000 if started is not None else 0
-        # A rule has placeholders, not submitted path/query values. Do not
-        # inspect response bodies: errors can echo FASTA, labels or credentials,
-        # and reading a streaming response here could consume a download/SSE.
+        # Alan 12/7/26 - The message the user was shown is logged with the
+        # failure, so a 400 says why instead of just "bad_request". It may quote
+        # submitted text (labels, tip names, search terms); that is allowed now.
+        # The body is only read for a buffered JSON response: a streamed one is
+        # a download or an SSE stream, and reading it here would consume it.
         app.logger.log(
-            logging.ERROR if status >= 500 else logging.WARNING,
+            logging.ERROR if status >= 500 and code not in EXPECTED_SERVER_FAILURE_CODES
+            else logging.WARNING,
             "event=http.request_failed method=%s route=%s status=%s reason=%s "
-            "duration_ms=%.1f request_bytes=%s",
+            "duration_ms=%.1f request_bytes=%s path=%s query=%s error=%s",
             _safe_method(),
             request.url_rule.rule if request.url_rule is not None else "<unmatched>",
             status, code, duration_ms, request.content_length,
+            _quoted(request.path, 300),
+            _quoted(_redacted_query(request.query_string.decode("utf-8", "replace")), 500),
+            _quoted(_response_error_message(response), 1000),
         )
         return response
