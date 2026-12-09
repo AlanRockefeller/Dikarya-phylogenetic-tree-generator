@@ -237,7 +237,12 @@
                     }
                     throw err;
                 }
-                if (!response.ok && isAppRequest && ![400, 401, 403, 404, 409, 422, 429].includes(response.status)) {
+                // Alan 12/3/26 - A 503 carrying Retry-After is the server saying
+                // "busy, ask again then" (Claude review's concurrency ceiling), and
+                // the caller waits it out by itself; only a bare 503 is an outage.
+                const isPlannedWait = response.status === 503 && response.headers.has('Retry-After');
+                if (!response.ok && isAppRequest && !isPlannedWait
+                    && ![400, 401, 403, 404, 409, 422, 429].includes(response.status)) {
                     report('api_non_2xx', {
                         action: path, message: `HTTP ${response.status}`, method,
                         http_status: response.status,

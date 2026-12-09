@@ -711,6 +711,65 @@ def dosage_test():
         abort(404)
 
 
+@bp.route('/test/data')
+def dosage_test_data():
+    """Every measurement behind the estimator, as one readable table."""
+    from app.dosage import service as dosage_service
+
+    try:
+        data = dosage_service.all_measurements()
+    except dosage_service.DosageDataUnavailable:
+        abort(503)
+    return render_template('dosage_data.html', **data)
+
+
+@bp.route('/test/embed/data')
+def dosage_test_data_embed():
+    """The same table in the Novel Health look, linked from /test/embed.
+
+    It opens in its own tab, so it keeps the default X-Frame-Options: DENY;
+    /test/embed stays the only page that may be framed.
+    """
+    from app.dosage import service as dosage_service
+
+    try:
+        data = dosage_service.all_measurements()
+    except dosage_service.DosageDataUnavailable:
+        abort(503)
+    return render_template('dosage_data_embed.html', **data)
+
+
+_FRAME_ANCESTOR_RE = re.compile(r"^https://[a-z0-9.-]+(?::\d{1,5})?$")
+
+
+def _dosage_embed_frame_ancestors():
+    """Origins allowed to frame /test/embed, from DOSAGE_EMBED_FRAME_ANCESTORS.
+
+    Anything that is not a bare https origin is dropped, so a stray path, a
+    wildcard or a quote in the environment can never widen or break the header.
+    """
+    raw = current_app.config.get("DOSAGE_EMBED_FRAME_ANCESTORS") or ""
+    return [token for token in raw.lower().split() if _FRAME_ANCESTOR_RE.match(token)]
+
+
+@bp.route('/test/embed')
+def dosage_test_embed():
+    """The estimator without the Dikarya shell, styled for novel-health.com's iframe."""
+    try:
+        html = render_template(
+            'dosage_embed.html',
+            show_header=request.args.get('header') != '0',
+        )
+    except TemplateNotFound:
+        abort(404)
+    response = current_app.make_response(html)
+    # frame-ancestors replaces X-Frame-Options for this one page;
+    # _set_security_headers() skips its DENY when this is present.
+    sources = " ".join(["'self'", *_dosage_embed_frame_ancestors()])
+    response.headers["Content-Security-Policy"] = f"frame-ancestors {sources}"
+    return response
+
+
 # Session key holding an anonymous visitor's last What's New view, as an ISO
 # timestamp. Deliberately not a database row: see whats_new() below.
 WHATS_NEW_SESSION_KEY = "whats_new_last_viewed"

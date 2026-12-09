@@ -132,6 +132,35 @@ class MycoMapRerunError(Exception):
     """Raised when the MycoMap BLAST rerun API cannot start or complete."""
 
 
+# Alan 11/30/26 - Statuses that mean mycomap.com itself did not answer, as
+# opposed to answering "no": Cloudflare's 52x origin errors (522 = MycoMap's
+# server never responded, which is what jobs ma7v/1c9p/xoqe hit) and gateway
+# errors. Only these send an iNat tree to MycoMap.org's copy of the search.
+MYCOMAP_COM_OUTAGE_STATUSES = frozenset(
+    {502, 503, 504, 520, 521, 522, 523, 524, 525, 526, 530}
+)
+
+
+class MycoMapComUnavailable(MycoMapRerunError):
+    """mycomap.com did not answer at all (outage), rather than refusing."""
+
+    def __init__(self, message, *, http_status=None):
+        super().__init__(message)
+        self.http_status = http_status
+
+
+def describe_mycomap_com_outage(http_status=None) -> str:
+    """One plain clause for the status page: which site is down, and how."""
+    if http_status == 522:
+        return ("MycoMap.com is not responding (Cloudflare error 522: "
+                "MycoMap's server did not answer)")
+    if http_status and 520 <= int(http_status) <= 530:
+        return f"MycoMap.com is not responding (Cloudflare error {http_status})"
+    if http_status:
+        return f"MycoMap.com is not responding (HTTP {http_status})"
+    return "MycoMap.com is not responding (the connection timed out)"
+
+
 class MycoMapCreateError(Exception):
     """Raised when a new MycoMap BLAST search cannot be created."""
 
@@ -2131,13 +2160,23 @@ def rerun_mycomap_blast(blast_id: str, result_type: str = "local",
             key_info.get("length"),
             key_info.get("sha256"),
         )
+        if e.code in MYCOMAP_COM_OUTAGE_STATUSES:
+            raise MycoMapComUnavailable(
+                f"MycoMap BLAST {result_type} rerun failed: "
+                f"{describe_mycomap_com_outage(e.code)}.",
+                http_status=e.code,
+            )
         raise MycoMapRerunError(f"MycoMap BLAST {result_type} rerun failed: {message}")
     except urllib.error.URLError as e:
         logger.error("MycoMap BLAST %s rerun network error for %s: %s", result_type, blast_id, e)
-        raise MycoMapRerunError(f"MycoMap BLAST {result_type} rerun network error.")
+        raise MycoMapComUnavailable(
+            f"MycoMap BLAST {result_type} rerun failed: {describe_mycomap_com_outage()}."
+        )
     except TimeoutError:
         logger.error("MycoMap BLAST %s rerun timed out for %s", result_type, blast_id)
-        raise MycoMapRerunError(f"MycoMap BLAST {result_type} rerun timed out.")
+        raise MycoMapComUnavailable(
+            f"MycoMap BLAST {result_type} rerun failed: {describe_mycomap_com_outage()}."
+        )
     except Exception as e:
         logger.error("Unexpected MycoMap BLAST %s rerun error for %s: %s", result_type, blast_id, e, exc_info=True)
         raise MycoMapRerunError(f"MycoMap BLAST {result_type} rerun failed unexpectedly.")
@@ -2413,10 +2452,15 @@ _MYCOMAP_URL_LEADING_JUNK = "\"'<([{`“‘"
 _MYCOMAP_URL_TRAILING_JUNK = "\"'>)]}`”’.,;:!?"
 _MYCOMAP_BARE_HOST_RE = re.compile(r'(?:www\.)?mycomap\.(?:org|com)/', re.IGNORECASE)
 # The MycoMap.org result pages Dikarya can import, with an optional trailing
-# slash. The last one is an observation's list of sequences, which
+# slash. /blast-results/<n> alone is an observation's list of sequences, which
 # mycomap_org_service.resolve_result_id() narrows to its single sequence.
+# /sequences/<id> is one sequence's own page. It is listed here only so
+# normalize_mycomap_url() repairs it the same way; it is NOT a BLAST result.
+# It imports that one sequence (parse_mycomap_org_sequence_url()), the way a
+# mycomap.com sequence record page does -- 2026-12-08: imported as the BLAST
+# run on it, /sequences/909151 brought in 50 hits instead of the sequence.
 _ORG_RESULT_PATH_RE = re.compile(
-    r'/(?:mycoblast/\d+|(?:admin/)?blast-results/\d{1,12}(?:/\d+)?)/?'
+    r'/(?:mycoblast/\d+|sequences/\d+|(?:admin/)?blast-results/\d{1,12}(?:/\d+)?)/?'
 )
 
 
@@ -2501,6 +2545,12 @@ def describe_mycomap_url_problem(url: str) -> Tuple[str, str]:
         if re.fullmatch(r'/(?:admin/)?blast-results/0/?', parsed.path or ''):
             return "observation_zero", ("That link has no observation or sequence number. Open the "
                                         "sequence on MycoMap.org and paste the link of its BLAST results.")
+        if re.match(r'/find-specimen(?:/|$)', parsed.path or ''):
+            # A search page, not a record: there is nothing to import until the
+            # user picks one of its results. Same reason code, plainer advice.
+            return "org_unsupported_path", ("That is a MycoMap.org specimen search, not a result. Open "
+                                            "the specimen from the search, then its sequence's BLAST "
+                                            f"results, and paste that link, such as {examples}.")
         return "org_unsupported_path", (f"Dikarya cannot import that MycoMap.org page ({path}). Open the "
                                         f"sequence's BLAST results and paste that link, such as {examples}.")
     return "com_unsupported_path", (
@@ -2708,7 +2758,13 @@ def validate_mycomap_url(url: str, *, quiet: bool = False) -> Optional[str]:
         # plate tokens before the final BLAST result ID. The result ID is the
         # last complete r<digits> token in the slug.
         blast_id = loose_matches[-1]
-        logger.info(
+        # Alan 12/1/26 - "<slug>-r<digits>/" is MycoMap's normal result URL, and
+        # this line fired three times per iNat tree job (16,888 lines by
+        # 2026-12-01). Keep INFO only for a shape that really is unusual.
+        standard_slug = re.search(r'-r(\d+)/?\?$', search_text)
+        log = (logger.debug if standard_slug and standard_slug.group(1) == blast_id
+               else logger.info)
+        log(
             "Mycomap URL had no standalone r<digits> segment; using loose match "
             "blast_id=%s from: %s", blast_id, url,
         )
@@ -2734,6 +2790,29 @@ _MYCOMAP_RECORD_ID_RE = re.compile(r'(?:^|[^a-zA-Z0-9])r(\d+)(?:[^0-9]|$)')
 # long enough not to be an accession, primer name, or status string.
 _DNA_LIKE_RE = re.compile(r'^[ACGTURYKMSWBDHVN\-\.\s]+$', re.IGNORECASE)
 MYCOMAP_MIN_SEQUENCE_LENGTH = 50
+
+
+def parse_mycomap_org_sequence_url(url: str) -> Optional[str]:
+    """The sequence id of a MycoMap.org sequence page (/sequences/<id>), else None.
+
+    The link is repaired first (normalize_mycomap_url), and the host must be
+    exactly mycomap.org, over https, with no credentials or port.
+    """
+    if not isinstance(url, str) or not url.strip():
+        return None
+    url, _fixes = normalize_mycomap_url(url)
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        host = (parsed.hostname or '').lower()
+        if parsed.username or parsed.password or parsed.port:
+            return None
+    except (ValueError, TypeError):
+        return None
+    if (host not in MYCOMAP_ORG_HOSTNAMES or parsed.scheme != 'https'
+            or parsed.query or parsed.fragment):
+        return None
+    match = re.fullmatch(r'/sequences/0*([1-9]\d{0,11})/?', parsed.path or '')
+    return match.group(1) if match else None
 
 
 def validate_mycomap_sequence_url(url: str) -> Optional[str]:

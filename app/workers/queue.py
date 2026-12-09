@@ -560,6 +560,47 @@ def get_job_status(job_id: str) -> Dict[str, Any]:
         return {"id": job_id, "status": "error", "error": "Job status unavailable"}
 
 
+def _running_ahead(conn, queue_name: str) -> Dict[str, Any]:
+    """Jobs a worker is executing on this queue right now, for the status page.
+
+    Alan 12/6/26 - A MrBayes job sat "next in line in the bulk queue" for 40
+    minutes behind an hour-long MrBayes run, and its submitter concluded the
+    site had crashed: position alone never said that something was running.
+
+    ``running_since`` is the earliest start (ISO 8601 UTC) rather than an
+    elapsed time, so the SSE stream, which re-sends only on change, does not
+    push an update every poll; the browser counts up from it. Counts and a
+    timestamp only -- nothing about the other jobs' owners or inputs.
+    """
+    from rq.registry import StartedJobRegistry
+
+    result: Dict[str, Any] = {"running": None, "running_since": None}
+    try:
+        registry = StartedJobRegistry(queue_name, connection=conn)
+        ids = registry.get_job_ids()
+        # A registry entry whose job hash has expired is not running anything.
+        jobs = [job for job in RqJob.fetch_many(ids, connection=conn) if job]
+        result["running"] = len(jobs)
+        starts = []
+        for job in jobs:
+            started_at = getattr(job, "started_at", None)
+            if started_at is not None:
+                if started_at.tzinfo is None:
+                    from datetime import timezone
+                    started_at = started_at.replace(tzinfo=timezone.utc)
+                starts.append(started_at)
+        if starts:
+            result["running_since"] = min(starts).isoformat()
+    except Exception as exc:
+        from app.services.log_context import log_degradation_rate_limited
+        log_degradation_rate_limited(
+            logger, "rq_running_ahead_failed",
+            "Running-job lookup failed; the status page shows position only",
+            exception=type(exc).__name__,
+        )
+    return result
+
+
 def get_queue_position(job_id: str) -> Optional[Dict[str, Any]]:
     """Where a queued job stands in its RQ queue, for the status page.
 
@@ -573,6 +614,9 @@ def get_queue_position(job_id: str) -> Optional[Dict[str, Any]]:
       started    -- a worker has picked it up
       other      -- finished, failed or otherwise not waiting
     Each queue has its own worker(s), so only the job's own queue is counted.
+    A queued job also gets ``running`` / ``running_since`` (see
+    ``_running_ahead``): position counts only jobs still waiting, not the one
+    a worker is busy with.
     Nothing here comes from the submission, so it is safe to publish.
     """
     try:
@@ -601,6 +645,7 @@ def get_queue_position(job_id: str) -> Optional[Dict[str, Any]]:
         key = f"rq:queue:{queue_name}"
         index = conn.lpos(key, job_id)
         info["queue_length"] = int(conn.llen(key))
+        info.update(_running_ahead(conn, queue_name))
         if index is None:
             # Enqueued but not in the list yet, or just popped by the worker.
             return info

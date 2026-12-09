@@ -600,31 +600,42 @@ def test_telemetry_dedup_keeps_different_clients_and_failed_requests(tmp_path, c
 
 
 @pytest.mark.parametrize("status", [400, 401, 403, 404, 409, 413, 422, 429, 500, 503])
-def test_failed_requests_have_context_without_payloads(tmp_path, clean_logging, status):
+def test_failed_requests_log_message_and_query_but_not_credentials(tmp_path, clean_logging, status):
+    """Since 2026-12-07 the client-facing message and query string are logged;
+    credentials (Authorization header, token= in the query) still are not, and
+    neither is the request body."""
     from flask import jsonify
 
     app = _make_app(tmp_path)
     capture = _Capture()
     logging.getLogger().addHandler(capture)
-    secret = "private-voucher-and-password"
+    message = 'Tip "Amanita sp. 1"\nis not in the tree'
+    secret = "private-token-value"
+    body_text = "request-body-text"
 
     @app.route("/diagnostic/<job_id>", methods=["POST"])
     def diagnostic(job_id):
-        return jsonify(error=secret), status
+        return jsonify(error=message), status
 
     response = app.test_client().post(
-        f"/diagnostic/{JOB_A}?token={secret}", json={"sequence": secret},
+        f"/diagnostic/{JOB_A}?q=Amanita&token={secret}", json={"sequence": body_text},
         headers={"Authorization": f"Bearer {secret}"},
     )
     assert response.status_code == status
-    assert response.get_json()["error"] == secret
+    assert response.get_json()["error"] == message
     records = [r for r in capture.records if "event=http.request_failed" in r.getMessage()]
     assert len(records) == 1
+    line = records[0].getMessage()
     assert records[0].req == response.headers["X-Request-Id"]
     assert records[0].job == JOB_A
-    assert f"route=/diagnostic/<job_id> status={status}" in records[0].getMessage()
-    assert "duration_ms=" in records[0].getMessage()
+    assert f"route=/diagnostic/<job_id> status={status}" in line
+    assert "duration_ms=" in line
+    # One line: the newline is folded, the quote escaped.
+    assert 'error="Tip \\"Amanita sp. 1\\" is not in the tree"' in line
+    assert "q=Amanita" in line
+    assert "token=<redacted>" in line
     assert secret not in capture.text
+    assert body_text not in capture.text
 
 
 def test_failed_request_logging_skips_scanner_and_static_noise(tmp_path, clean_logging):
@@ -713,7 +724,8 @@ def test_csrf_and_api_reason_codes_reach_failure_log(tmp_path, clean_logging):
     assert "reason=csrf_token_missing" in capture.text
     assert client.get("/diagnostic-code").status_code == 403
     assert "reason=scope_required" in capture.text
-    assert "private detail" not in capture.text
+    # Since 2026-12-07 the message the client was shown is logged with the code.
+    assert 'reason=scope_required' in capture.text and 'error="private detail"' in capture.text
 
 
 def test_failed_login_and_registration_are_visible_despite_200_and_302(tmp_path, clean_logging):

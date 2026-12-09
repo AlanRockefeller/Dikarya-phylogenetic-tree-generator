@@ -8,6 +8,7 @@ import pytest
 from app.services import mycomap_org_service as org
 from app.services.mycomap_service import (
     describe_mycomap_url_problem, normalize_mycomap_url,
+    parse_mycomap_org_sequence_url,
     parse_mycomap_result_reference, resolve_mycomap_result_reference,
 )
 
@@ -60,7 +61,7 @@ def test_com_links_keep_their_query():
 
 @pytest.mark.parametrize("url,reason", [
     ("https://www.inaturalist.org/observations/1", "wrong_host"),
-    ("https://mycomap.org/sequences/363822", "org_unsupported_path"),
+    ("https://mycomap.org/other/363822", "org_unsupported_path"),
     ("https://mycomap.org/blast-results/0", "observation_zero"),
     ("https://evil@mycomap.org/mycoblast/1", "credentials_or_port"),
     ("https://mycomap.com/somewhere/else", "com_unsupported_path"),
@@ -114,6 +115,36 @@ def test_observation_zero_matches_a_sequence_with_no_observation():
             "https://mycomap.org/admin/blast-results/0/761935"
         )
     assert result["result_id"] == "627080"
+
+
+def test_a_sequence_page_is_one_sequence_not_a_blast_result():
+    # 2026-12-08: read as the BLAST run on it, /sequences/909151 imported 50 hits.
+    assert parse_mycomap_result_reference("https://mycomap.org/sequences/909151") is None
+    assert parse_mycomap_org_sequence_url("https://mycomap.org/sequences/909151/?tab=x") == "909151"
+    assert parse_mycomap_org_sequence_url("mycomap.org/sequences/909151") == "909151"
+    for url in ("https://mycomap.org/sequences/0",
+                "https://mycomap.org.evil.test/sequences/1",
+                "https://evil@mycomap.org/sequences/1",
+                "https://mycomap.org/mycoblast/1",
+                "https://mycomap.com/sequences/1"):
+        assert parse_mycomap_org_sequence_url(url) is None, url
+
+
+def test_fetch_sequence_labels_it_like_a_local_hit():
+    row = {"id": "909151", "scientificName": "Psilocybe cokeriana",
+           "title": "B04-MICH12130-MP341365-1.v1 ric=21", "inatObservationId": None,
+           "moObservationId": None, "sequence": "acgt-nnACGT", "flags": ["low-ric"],
+           "location": ""}
+    with patch.object(org, "_json", return_value={"sequences": [row]}) as read:
+        entry = org.fetch_sequence("909151")
+    read.assert_called_once_with("mycomap/sequences/batch?ids=909151")
+    assert entry["name"] == "MycoMap#909151 Psilocybe cokeriana"
+    assert entry["sequence"] == "ACGTNNACGT"
+    assert entry["mycomap_record_url"] == "https://mycomap.org/sequences/909151"
+    with patch.object(org, "_json", return_value={"sequences": []}):
+        with pytest.raises(org.OrgResultError) as caught:
+            org.fetch_sequence("1")
+    assert caught.value.status == 404
 
 
 def test_observation_link_resolves_through_sequence_metadata():

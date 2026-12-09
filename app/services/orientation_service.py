@@ -171,8 +171,19 @@ def looks_self_chimeric(fwd: OrientationStats, rev: OrientationStats) -> bool:
     forward or reverse -- it is a read that contains its own reverse
     complement. That is what a Nanopore hairpin/chimeric read looks like: the
     amplicon, then the same amplicon read back the other way.
+
+    Both 5.8S cores must be good hits (within CORE_MAX_MM). The flanks alone
+    cannot carry the call: ITS1-F matches its own reverse complement one base
+    along at exactly 4 mismatches, so every forward read with an intact ITS1-F
+    site already has a reverse "flank", and one chance 4-mismatch core hit
+    completed the call (job 0kif: 34 of 82 ordinary Xylodon records). Replayed
+    over past jobs this flags 156 records instead of 308; eyqe's UDB07674622
+    and d2sz's ONT read are still flagged.
     """
-    return has_core_and_flank(fwd) and has_core_and_flank(rev)
+    fwd_core = fwd.hit_map.get(CORE_IDX)
+    rev_core = rev.hit_map.get(CORE_IDX)
+    return (has_core_and_flank(fwd) and has_core_and_flank(rev)
+            and fwd_core.mism <= CORE_MAX_MM and rev_core.mism <= CORE_MAX_MM)
 
 
 def decide_orientation(seq: str, max_mm: int = DEFAULT_MAX_MM) -> Tuple[str, OrientationStats, OrientationStats]:

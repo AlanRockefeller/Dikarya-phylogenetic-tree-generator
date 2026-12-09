@@ -44,6 +44,20 @@ def _isolate_ncbi_pacing():
         mycomap_org_service.CURATION_EXEMPT_STATE_KEY = curation_exempt_state
 
 
+@pytest.fixture(autouse=True)
+def _no_mycomap_org_observation_lookup(monkeypatch):
+    """The iNat tree flow asks MycoMap.org for an observation's sequences when
+    iNaturalist has no DNA field; tests that want an answer patch it themselves.
+    The real helper stays reachable as ``_real_mycomap_org_sequences_for_observation``."""
+    from app.services import inaturalist_tree_service
+
+    monkeypatch.setattr(inaturalist_tree_service, "_real_mycomap_org_sequences_for_observation",
+                        inaturalist_tree_service._mycomap_org_sequences_for_observation,
+                        raising=False)
+    monkeypatch.setattr(inaturalist_tree_service, "_mycomap_org_sequences_for_observation",
+                        lambda observation_id: [])
+
+
 @pytest.fixture(autouse=True, scope="session")
 def _isolate_fasta_diagnostic_archives(tmp_path_factory):
     from app.services import fasta_input_service
@@ -54,6 +68,44 @@ def _isolate_fasta_diagnostic_archives(tmp_path_factory):
         yield
     finally:
         fasta_input_service.ARCHIVE_DIR = original
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _isolate_log_files(tmp_path_factory):
+    """Point errors.log and scanner.log at a temporary directory for the run.
+
+    Alan 12/7/26 - create_app() installs the WARNING+ errors.log mirror at
+    Config.ERROR_LOG_PATH and the scanner log at SCANNER_LOG_PATH, which
+    defaults to the same directory -- production var/logs. Every test that
+    built an app and sent a scanner-shaped request therefore wrote into the
+    live scanner.log: 620 of one review window's 3,072 scanner lines came
+    from five pytest runs. Only a handful of modules redirected
+    ERROR_LOG_PATH, and none set SCANNER_LOG_PATH.
+
+    Set on the base Config class (no subclass overrides either) before the
+    first test creates an app. Both installers are idempotent by marker, so
+    the first install decides the file for the whole process; that is why
+    this is session-scoped and autouse. Tests that point ERROR_LOG_PATH at
+    their own tmp_path still do, and restore it to this directory.
+    """
+    from app.config import Config
+
+    log_dir = tmp_path_factory.mktemp("logs")
+    saved = {name: Config.__dict__.get(name, _MISSING)
+             for name in ("ERROR_LOG_PATH", "SCANNER_LOG_PATH")}
+    Config.ERROR_LOG_PATH = log_dir / "errors.log"
+    Config.SCANNER_LOG_PATH = str(log_dir / "scanner.log")
+    try:
+        yield log_dir
+    finally:
+        for name, value in saved.items():
+            if value is _MISSING:
+                delattr(Config, name)
+            else:
+                setattr(Config, name, value)
+
+
+_MISSING = object()
 
 
 @pytest.fixture(autouse=True, scope="session")

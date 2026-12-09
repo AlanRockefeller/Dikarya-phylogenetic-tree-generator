@@ -182,6 +182,76 @@ migration `b7d4e2f1a9c3`. **Config**: `INAT_VOUCHER_OAUTH_REDIRECT_URI`,
 `INAT_TOKEN_ENCRYPTION_KEY`, `VOUCHER_SYNC_*`. **Why not `Job`/SSE**: see the
 Voucher Sync section of `AGENTS.md`.
 
+## Embedded Alkaloid Content Estimator (`/test/embed`)
+
+The estimator at `/test` also exists without the Dikarya shell at
+`/test/embed`, for an iframe on novel-health.com. `templates/dosage_embed.html`
+is a standalone page (no `base_modern.html`) that runs the same
+`static/js/dosage_calculator.js` against the same `/api/dosage/*` endpoints,
+so the two pages must carry the same element IDs;
+`test_both_pages_carry_every_element_the_script_uses` checks that.
+
+**Look.** It loads the vendored Tailwind runtime with novel-health.com's
+palette (taken from its Elementor kit: `#1b2a2d` teal, `#203232`, `#d85820`
+orange, `#89a9af` sage, `#af7ca2` mauve, `#eeecdf` cream) and self-hosted
+Poppins (`css/dosage_embed.css`). The `journal-*` colour names, Tailwind's
+gray/green/blue/amber and the `lg`/`xl` radii are *remapped* rather than
+replaced, because the script writes those classes into the results it
+renders. Body background is transparent so the frame takes the host
+section's colour; `?header=0` drops the page's own title for a host page that
+has one.
+
+**Comparison chart.** Each reported alkaloid gets a chart of where this
+selection's sources sit among every published single-value measurement of
+that alkaloid in the database. `calculate()` returns these values as
+`distribution` (from `_reference_distribution()` in `app/dosage/service.py`),
+already in mg for the amount and material state entered. Excluded: public
+lab aggregation and other combined "overall potency" rows, and mycelium.
+Range-only rows are not dots, because the dataset stores no midpoints. The
+"typical" band (middle half) and the verdict sentence appear only at 20 or
+more values (`DISTRIBUTION_MIN_VALUES`). The chart compares against
+published measurements only, never against dose thresholds.
+
+**Framing.** Every other page sends `X-Frame-Options: DENY`. This one sends
+`Content-Security-Policy: frame-ancestors 'self' <origins>` instead, from
+`DOSAGE_EMBED_FRAME_ANCESTORS` (default `https://novel-health.com
+https://www.novel-health.com`; anything that is not a bare https origin is
+dropped), and `_set_security_headers()` skips its DENY whenever a response
+already names frame-ancestors. Change the env var to allow another site; no
+deploy needed beyond a web restart.
+
+**Host-page snippet.** The frame reports its content height and, when a `[n]`
+reference link is clicked, the offset to scroll to, via `postMessage`
+(`dikarya-dosage:height`, `dikarya-dosage:scroll`). Without the listener it
+still works, at a fixed height with its own scrollbar. Paste this into an
+Elementor HTML widget:
+
+```html
+<iframe id="dikarya-dosage-calculator" src="https://dikarya.us/test/embed"
+  title="Alkaloid Content Estimator" loading="lazy"
+  style="display:block;width:100%;height:1100px;border:0;"></iframe>
+<script>
+(function () {
+  var frame = document.getElementById('dikarya-dosage-calculator');
+  window.addEventListener('message', function (event) {
+    if (event.origin !== 'https://dikarya.us' || event.source !== frame.contentWindow) return;
+    var data = event.data || {};
+    if (data.type === 'dikarya-dosage:height' && data.height > 0) {
+      frame.style.height = data.height + 'px';
+    } else if (data.type === 'dikarya-dosage:scroll' && data.top >= 0) {
+      var top = frame.getBoundingClientRect().top + window.pageYOffset + data.top - 100;
+      window.scrollTo({ top: top, behavior: 'smooth' });
+    }
+  });
+})();
+</script>
+```
+
+Testing it from this host needs Chromium's
+`--disable-features=LocalNetworkAccessChecks`: `/etc/hosts` maps dikarya.us to
+127.0.0.1, so a public page framing it is blocked as a local-network request.
+Real visitors are unaffected.
+
 ## Tree state concurrency (`tree_state.json`)
 
 Every viewer edit — prune, rename, reroot, selection sets, clade annotations —
@@ -452,7 +522,7 @@ than to either implementation alone.
   scales with no middle band, and no `at_least_moderate_percent` is published for
   them.
 - **Support is stratified by the branch it sits on.**
-  `support_by_subtending_branch_length` splits scored splits at 1e-6, so weak
+  `support_by_subtending_branch_length` splits scored splits at `NEAR_ZERO_BRANCH_LENGTH` (1e-5), so weak
   support inside a cluster of near-identical sequences is distinguishable from a
   weakly supported backbone without the model doing the partition itself.
 - **A missing branch length is not a zero one.** `zero_length_terminal_branches`

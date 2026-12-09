@@ -330,12 +330,92 @@ def _split_glued_headers(text):
     return "\n".join(out), changes
 
 
+# Alan 12/3/26 - '> Inocybe_purpureopilea_PZ538060 Holotype GGGTTAC...AAA' on
+# one line was refused as a record with no DNA, and the only repair offered
+# was whitespace normalisation, which left it invalid, so Apply stayed
+# disabled. A header whose record has no sequence lines and whose last word is
+# a long run of DNA has one reading: that word is the sequence. Several DNA
+# words at the end (a sequence pasted in blocks, or a short name word such as
+# 'CAT' before it) leave where the name ends to the user, in the preview.
+SEQUENCE_ON_HEADER_MIN_BASES = 30
+
+
+def _split_sequence_from_header_lines(text, *, automatic=False):
+    """Move DNA pasted onto the end of a header line onto the line below it."""
+    lines = text.split("\n")
+    out = []
+    changes = []
+    for index, raw in enumerate(lines):
+        line = raw.strip()
+        if not line.startswith(">"):
+            out.append(raw)
+            continue
+        later = next((l.strip() for l in lines[index + 1:] if l.strip()), None)
+        if later is not None and not later.startswith(">"):
+            out.append(raw)  # the record already has sequence lines
+            continue
+        tokens = line[1:].split()
+        dna_count = 0
+        for token in reversed(tokens):
+            if not _is_dna(token):
+                break
+            dna_count += 1
+        name_tokens, dna_tokens = tokens[:len(tokens) - dna_count], tokens[len(tokens) - dna_count:]
+        bases = "".join(dna_tokens)
+        if not name_tokens or len(bases) < SEQUENCE_ON_HEADER_MIN_BASES:
+            out.append(raw)
+            continue
+        name = " ".join(name_tokens)
+        # Alan 12/7/26 - A '>' left in the name means several records were
+        # flattened onto one line (a multi-record paste through a single-line
+        # box). Splitting off the last DNA run made one garbage record named
+        # with the whole file and carrying the last record's sequence (jobs
+        # xwlg, 78jb, jdpn, oagc). That is not one reading, so never automatic.
+        if automatic and (dna_count != 1 or "-" in bases or ">" in name):
+            out.append(raw)
+            continue
+        out.extend([">" + name, bases])
+        note = ("" if dna_count == 1 else
+                " Check where the name ends: words that are also DNA symbols were "
+                "moved with the sequence.")
+        changes.append(
+            f"Line {index + 1}: move the {len(bases):,} bases after '>{_shorten(name)}' "
+            f"onto their own line; they were pasted on the header line.{note}")
+    return "\n".join(out), changes
+
+
+# Alan 11/29/26 - A sequence pasted with no header line at all was refused
+# with "No FASTA records were found" behind a preview the user had to Apply
+# (2026-11-23: pasted twice, then given up on in favour of BLAST). One
+# unbroken block of DNA with no '>' anywhere can only be one record, so it is
+# named and added. Blank lines between blocks could mean several sequences,
+# and that stays in the preview. Short input is left alone: a stray word such
+# as "ACT" or "CAT" is not a sequence anybody meant to paste.
+LONE_SEQUENCE_MIN_BASES = 20
+LONE_SEQUENCE_NAME = "sequence_1"
+
+
+def _name_lone_bare_sequence(text):
+    """Give a single header-less DNA block a header, else return None."""
+    if ">" in text:
+        return None
+    lines = text.strip().split("\n")
+    if any(not line.strip() for line in lines) or not _is_dna(text):
+        return None
+    bare = "".join(text.split())
+    if len(bare) < LONE_SEQUENCE_MIN_BASES:
+        return None
+    return f">{LONE_SEQUENCE_NAME}\n{bare}\n"
+
+
 # How the browser describes each automatic repair, as "Fixed the formatting: ...".
 _AUTO_REPAIR_SUMMARY = {
     "bom": "removed a byte-order mark",
     "line_endings": "normalized line endings",
     "spreadsheet_quotes": "removed the quotation marks a spreadsheet added around copied cells",
     "first_header_marker": "added the missing '>' before the first header",
+    "lone_sequence_header": (f"the sequence had no header line, so it was named "
+                             f"{LONE_SEQUENCE_NAME}; you can rename it in the tree viewer"),
 }
 
 
@@ -353,6 +433,15 @@ def apply_unambiguous_fasta_repairs(text):
     changes.extend(glued)
     if glued:
         kinds.append("glued_header")
+    candidate, header_dna = _split_sequence_from_header_lines(candidate, automatic=True)
+    changes.extend(header_dna)
+    if header_dna:
+        kinds.append("sequence_on_header_line")
+    named = _name_lone_bare_sequence(candidate)
+    if named:
+        candidate = named
+        changes.append(f"Add the missing FASTA header: >{LONE_SEQUENCE_NAME}.")
+        kinds.append("lone_sequence_header")
     if not kinds:
         return None
     analysis = analyze_dna_fasta(candidate)
@@ -364,6 +453,12 @@ def apply_unambiguous_fasta_repairs(text):
             "moved a header that was pasted onto the end of a sequence line onto its own line"
             if len(glued) == 1 else
             f"moved {len(glued)} headers that were pasted onto the ends of sequence lines "
+            "onto their own lines")
+    if header_dna:
+        summary.append(
+            "moved the sequence that was pasted on its header line onto its own line"
+            if len(header_dna) == 1 else
+            f"moved {len(header_dna)} sequences that were pasted on their header lines "
             "onto their own lines")
     return {"sequence": candidate, "changes": changes, "summary": summary, "kinds": kinds,
             "record_count": analysis["record_count"], "total_bases": analysis["total_bases"]}
@@ -379,6 +474,8 @@ def propose_fasta_repair(text):
     candidate, changes, _kinds = _unambiguous_repairs(text)
     candidate, header_changes = _repair_header_text_on_sequence_lines(candidate)
     changes.extend(header_changes)
+    candidate, header_dna = _split_sequence_from_header_lines(candidate)
+    changes.extend(header_dna)
     lines = []
     numbered_lines = []
     empty_headers = []

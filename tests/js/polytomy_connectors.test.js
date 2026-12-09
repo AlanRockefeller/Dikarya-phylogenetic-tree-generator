@@ -206,7 +206,7 @@ function loadViewer() {
 const { Viewer, document } = loadViewer();
 
 // root
-//  +- P (0.05, bootstrap 40: weak) = polytomy A(0) B(0) C(0.02) D(1e-7) G(1e-6) H(2e-6)
+//  +- P (0.05, bootstrap 40: weak) = polytomy A(0) B(0) C(0.02) D(1e-7) G(1e-5) H(2e-5)
 //  +- Q (0.03, bootstrap 90)       = bifurcation E(0) F(0.01)
 function buildTree() {
     const node = (id, length, children, support) => {
@@ -216,7 +216,7 @@ function buildTree() {
     };
     const tips = {
         A: node('A', '0'), B: node('B', '0'), C: node('C', '0.02'),
-        D: node('D', '1e-7'), G: node('G', '1e-6'), H: node('H', '2e-6'),
+        D: node('D', '1e-7'), G: node('G', '1e-5'), H: node('H', '2e-5'),
         E: node('E', '0'), F: node('F', '0.01')
     };
     const P = node('P', '0.05', [tips.A, tips.B, tips.C, tips.D, tips.G, tips.H], 40);
@@ -294,8 +294,8 @@ test('a zero-length tip directly on a multifurcation gets a peg', () => {
 
 test('the zero-length floor is ZERO_LENGTH_POLYTOMY_EPSILON, inclusive', () => {
     const { groups } = render(makeViewer(), buildTree());
-    assert.ok(peg(groups.G), '1e-6 is at the floor and counts as zero');
-    assert.strictEqual(peg(groups.H), null, '2e-6 is above the floor');
+    assert.ok(peg(groups.G), '1e-5 is at the floor and counts as zero');
+    assert.strictEqual(peg(groups.H), null, '2e-5 is above the floor');
 });
 
 test('a positive-length child of the same polytomy gets no peg', () => {

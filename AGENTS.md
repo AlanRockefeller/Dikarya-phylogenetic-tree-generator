@@ -377,6 +377,46 @@ Both layouts render one shared shell: a global bar (Journal | Workbench switcher
 - **Gold is reserved** for the active switcher segment, the active-tab underline and badges. Nothing in the navigation is a gold button.
 - **The shell stays below modals.** `.dk-header` is `z-index: 45`: above the tree viewer's sticky status dock (40), below the `z-50`/`z-[60]` modals and the expanded tree view (990). The Label Tools panel is page-level at 46. Do not raise either above 49, or the bar covers the top of every modal and stays clickable behind it.
 
+## Error pages and outages
+
+Since 2026-12-08 Dikarya answers its own errors (before that, Werkzeug's bare
+"Internal Server Error" page and nginx's "502 Bad Gateway").
+
+- **`app/error_pages.py`** handles 404/500/503 for the whole app: JSON under
+  `/api/` (the v1 envelope under `/api/v1/`), `templates/errors/error.html` for
+  a browser, one line of text otherwise. The page is **standalone on purpose**:
+  no layout, no site shell (its My Jobs badge queries the database), no
+  `url_for()`, because the 503 case is exactly when PostgreSQL is gone. A 404
+  renders the same page for every path, so a honeytoken still looks ordinary.
+- **A database outage is a 503, not a 500.** `is_database_unavailable()` in
+  `app/services/error_responses.py` recognises PostgreSQL being unreachable
+  (connection refused, restarting, shutting down) -- and deliberately *not* a
+  statement timeout or deadlock, which stay 500s. Both the app-level handler
+  and the API's `_server_error()` use it, answering `code: database_unavailable`
+  with `Retry-After`, logged at WARNING (`EXPECTED_SERVER_FAILURE_CODES`). Job
+  40ck's submission failed this way during a package upgrade.
+- **The Tree Builder retries a job submission only on that code**
+  (`fetchJobSubmission()` in `sequence_entry.html`, up to 4 minutes, with a
+  countdown). It is safe because the job row is the first write and a refused
+  connection means it never committed. Never extend the retry to 502/504: those
+  may have reached the server first, and a retry would duplicate the job.
+- **The 404 page is an interactive simulation**, not an illustration:
+  `static/js/mycelium_sim.js` grows a dark-field mycelium (tip growth,
+  branching behind septa, anastomosis, nuclear migration, clamp connections
+  after Sci. Rep. 13:10132), loaded only when `kind == 'not_found'`. Its
+  headline is drawn per request from `NOT_FOUND_TITLES` in `app/error_pages.py`.
+  The page stays standalone: the script needs no API and no database.
+- **A plain `abort(503)` is not a database outage** (dosage data missing, a
+  Redis lock): it gets the "busy" page, which never auto-reloads -- `/health`
+  would be fine and the page would reload in a loop.
+- **nginx serves `app/static/errors/unavailable.{html,json}` for 502/504** on
+  `location /` only (`ops/nginx/dikarya`: a `map` on `$uri` picks JSON under
+  `/api/`). nginx cannot render Jinja, so that page is the same design by hand:
+  change it with `errors/error.html`. Both share `static/css/error_pages.css`
+  and `static/js/error_pages.js` (bump `?v=` in both pages), which nginx serves
+  itself, so they load while Gunicorn is down. The outage pages poll `/health`
+  and reload when it answers 200.
+
 ## Claude Review ("Analyze with Claude")
 
 The tree viewer's **Analyze with Claude** button posts to
@@ -477,6 +517,33 @@ The tree viewer's **Analyze with Claude** button posts to
   `EXPECTED_SERVER_FAILURE_CODES`), not ERROR. Every internal `/api/` rate-limit
   breach answers JSON with `Retry-After` (`on_breach` in `app/extensions.py`);
   Flask-Limiter's own HTML 429 surfaced as "Review failed: 429".
+
+## Embedded estimator (`/test/embed`)
+
+`/test/embed` is the Alkaloid Content Estimator without the Dikarya shell,
+styled to match novel-health.com, which frames it. Details and the host-page
+snippet are in `ARCHITECTURE.md`. Rules that matter when editing it:
+
+- **It is the only page that may be framed.** It sends CSP `frame-ancestors`
+  from `DOSAGE_EMBED_FRAME_ANCESTORS`, and `_set_security_headers()` drops
+  `X-Frame-Options: DENY` only for a response that names frame-ancestors. Do
+  not widen this to other routes or put `*` in the list.
+- **`test.html` and `dosage_embed.html` share `dosage_calculator.js`**, so an
+  element ID added to one must be added to the other (a test fails otherwise).
+- **The comparison chart is descriptive, never dosing.** It places the
+  result among published measurements (`_reference_distribution()` in
+  `app/dosage/service.py`); do not add dose thresholds or "effects" bands to
+  it, and do not plot range-only rows as midpoints.
+- **The full data table has two pages, one partial.** `/test/data` (Dikarya
+  shell) and `/test/embed/data` (Novel Health look, linked from the embed and
+  opened in a new tab, so it keeps `X-Frame-Options: DENY`) both render
+  `partials/dosage_data_table.html` from `service.all_measurements()`. The
+  embed head (Tailwind palette remap, fonts) is shared through
+  `partials/dosage_embed_head.html`.
+- **Restyle it through the palette remap, not the script.** The page's
+  `tailwind.config` maps `journal-*`, gray/green/blue/amber and the `lg`/`xl`
+  radii to Novel Health's look; `dosage_calculator.js` keeps writing the same
+  classes for both pages.
 
 ## Voucher Sync (`/voucher-sync`)
 
@@ -612,8 +679,13 @@ When a new CLI version is published:
   (`input_raw.direction_anchor.fasta`, deleted afterwards) with the first
   record ORIENT calls forward moved to the front. `_run_mafft` moves that row
   back afterwards, so the output order is unchanged, and the line is logged as
-  `event=alignment.direction_anchor`. A job whose first record is already
-  forward, or that has no ITS landmark anywhere, runs exactly as before. ORIENT
+  `event=alignment.direction_anchor`. The anchor is the first record with a
+  forward 5.8S core that ORIENT calls forward; when no record has one (a
+  non-ITS marker, e.g. 18S jobs pm5n/olsl), it is the first record ORIENT calls
+  forward with its best forward hit within `CORE_MAX_MM` and no reverse hit
+  that good -- never a lone 4-mismatch hit, because ITS1-F matches its own
+  reverse complement one base along at exactly 4 mismatches. A job whose first
+  record is already forward, or with no such record, runs exactly as before. ORIENT
   itself also calls a record reverse on a strong reverse-strand 5.8S core when
   the forward strand has no motif at all, without needing a primer-site flank.
 - **Quick Tree refuses individual sequences over
@@ -742,6 +814,21 @@ When a new CLI version is published:
   view page and this image: Twitterbot honours robots.txt, so without it no
   tree link showed a card on X. Inspect or redraw one job's card with
   `scripts/dikarya_social_preview.py <job_id> [--out f.png | --force]`.
+- **MycoMap BLAST can be limited to MycoMap.com projects** (the optional
+  project box in the Tree Builder's MycoMap BLAST panel, added 2026-12-06).
+  `app/services/mycomap_project_blast_service.py` resolves names/IDs against
+  `GET /projects/all` (names are not unique, so an ambiguous one is refused
+  with the candidate IDs), downloads each project's sequences into a local
+  BLAST database under `Config.MYCOMAP_PROJECT_CACHE_DIR`
+  (`cache/mycomap_projects`, tree:dikarya 2775, rebuilt after 24 h, a stale
+  build used when MycoMap.com is down), and runs `blastn` here; routes are
+  `POST /api/mycomap/projects/resolve` and `POST /api/mycomap/project-blast`.
+  MycoMap.com wants HTTP Basic auth (key as username) -- `X-API-Key` alone is
+  answered `NO_API_KEY`. Only sequences whose own `projects` list names the
+  project are kept (an observation can have sequences outside it), GenBank
+  records come from NCBI, and projects over `MAX_PROJECT_RECORDS` (30,000) are
+  refused. **Never pass MycoMap.com's project/member objects to the browser**:
+  they carry owner and member e-mail addresses; only `id` and `name` leave.
 - **MycoMap's names always override GenBank's.** MycoMap.org is curated on
   top of GenBank, and a misidentified GenBank record can only be corrected
   there (OP739129 is filed as *Podaxis pistillaris* and is the *P. inyoensis*
@@ -978,6 +1065,14 @@ When a new CLI version is published:
   endpoint that writes tree state but is not undoable must call
   `clear_undo_checkpoint()`, or a later Undo silently reverts it. See the
   "Single-level undo of a tree edit" section of `ARCHITECTURE.md`.
+- **A tip whose label says OUTGROUP is the root.** `root_on_labeled_outgroup()`
+  in `tree_edit_service.py` matches the whole word `outgroup`/`out-group`
+  (case-insensitive, on the tip name or its rename) and roots on it -- several
+  such tips as one clade when they form one, else the first with a warning. It
+  replaces the build-time midpoint default and is what Auto root does before
+  looking for a sequence of interest; it is recorded as `root_mode: "auto"`,
+  `reason: "labeled_outgroup"`, so a recompute re-runs Auto and finds it again.
+  An explicit `outgroup` job parameter still wins (the builder roots on it).
 - Collapsing a clade in the viewer is display state only (phylotree's transient
   `node.collapsed`). It must never prune, persist, or trigger a recompute.
 - **A rectangular tree's width is fitted to the pane, not derived from its depth.**
@@ -1020,6 +1115,33 @@ When a new CLI version is published:
 
 ## Reading logs
 
+### What may be logged (changed 2026-12-07)
+
+**User-submitted text may be logged whenever it helps troubleshooting** --
+labels, tip names, notes, search terms, query strings, and validation messages
+that quote them. Only the site owner reads these logs, and the owner has
+decided submitted text is not sensitive. The old rule ("never log submission
+text, only counts and codes") is retired; do not reintroduce it, and prefer
+logging the actual value over a count when the value is what explains a
+failure. Every 4xx/5xx `event=http.request_failed` line now carries
+`path=`, `query=` and `error=` (the message the client was shown).
+
+Three limits still apply, for safety rather than privacy:
+
+- **Pass submitted text through `sanitize_log_text()`** (`app/services/log_context.py`).
+  It strips control characters and line breaks, so a value cannot forge a log
+  line, and bounds the length.
+- **Credentials are never logged**: passwords, tokens, cookies, API keys,
+  OAuth codes. `sanitize_log_text()` redacts the common shapes; do not log a
+  field that is a secret by design at all.
+- **Do not paste whole FASTA payloads into log lines.** Rejected FASTA is
+  already archived in full (see below); a log line needs the record name and
+  position, not 30 kb of sequence.
+
+This is about logs only. **The unauthenticated monitoring views
+(`/admin/monitoring`, `/health/jobs`) are public pages** and keep their rule:
+no submission-derived text there.
+
 The `tree` user cannot read the systemd journal (it is in neither `adm` nor
 `systemd-journal`, deliberately — that would grant read access to the whole
 journal, including sshd auth records). Use these instead, in this order:
@@ -1033,6 +1155,7 @@ journal, including sshd auth records). Use these instead, in this order:
 | Worker app output | `var/logs/worker.log` and `var/logs/worker-high2.log` (phylo_high), `var/logs/worker-bulk.log` (phylo_bulk), `var/logs/worker-voucher.log` (voucher_sync) | yes |
 | Internet-wide scanner sweeps | `var/logs/scanner.log` | yes |
 | Weekly type-specimen refresh (stats, each type accession added/removed/reclassified) | `cache/type_specimens/refresh.log` | yes |
+| nginx access/error (502/504/499, rate-limit rejections that never reach Gunicorn) | `/var/log/nginx/{access,error}.log*` (0644, mixed with the image hosts), or `sudo /usr/local/sbin/dikarya-nginx-log app-access-all 200000` | yes |
 | Unit lifecycle, OOM kills, start failures | journal, via the wrapper below | wrapper only |
 
 **Nothing in `var/logs/` is deleted any more.** `ops/logrotate/dikarya` used to
@@ -1228,9 +1351,10 @@ Three rules when editing this:
 - **A valid-shaped job id that 404s is not a probe.** Ids are short and
   guessable by design (see the job-id conventions above); only an id
   `validate_job_id()` refuses is worth reporting.
-- **The query string is classified but never logged.** It carries sequence text
-  and search terms. Only `request.path` is written, scrubbed of control
-  characters so an attacker-controlled path cannot inject a log line.
+- **The query string is logged on the `http.request_failed` line** (since
+  2026-12-07, through `sanitize_log_text()`, so it cannot inject a log line
+  and credentials in it are redacted). `security.suspicious` and
+  `scanner.log` lines still write only `request.path`.
 
 The scanner path lists live in `security_events.py` and
 `scripts/dikarya_log_digest.py` imports them, so the digest's idea of noise and
@@ -1250,6 +1374,13 @@ and `/metrics` were, until 2026-10-08).
 file -- said only that the worker was alive, and dragged the digest's worker
 context coverage down to 60% because RQ's own records carry no job id. A real
 maintenance failure logs at WARNING and is unaffected.
+
+**nginx's logs are world-readable** (`create 0644` in
+`/etc/logrotate.d/nginx`), so the digest reads `/var/log/nginx` directly
+whenever the `dikarya-nginx-log` wrapper is unavailable -- always the case
+inside an agent sandbox, where sudo cannot run. Its coverage line says
+`source=wrapper` or `source=direct`. The direct read skips rotations that
+ended before the window; the wrapper reads all of them.
 
 **Start with `errors.log`, not `error.log`.** Despite its name, `error.log` is
 Gunicorn's combined stream and runs ~98% INFO — real failures are buried in it.
@@ -1285,7 +1416,8 @@ The Tree Builder calls `/api/fasta/check` before adding pasted/uploaded FASTA.
 Formatting with exactly one reading is fixed for the user:
 `apply_unambiguous_fasta_repairs()` (a header pasted onto the end of a sequence
 line, spreadsheet quotation marks, a missing `>` on a first header followed only
-by DNA, a byte-order mark, line endings) runs when the input is invalid, and if
+by DNA, a byte-order mark, line endings, and one unbroken block of at least 20
+DNA bases with no `>` anywhere, which is named `sequence_1`) runs when the input is invalid, and if
 that alone makes it valid the response carries `auto_repair` and the page adds
 the repaired records and says what it changed (`event=fasta.auto_repaired`, no
 rejection archive). `valid` still describes the text as sent. Everything else

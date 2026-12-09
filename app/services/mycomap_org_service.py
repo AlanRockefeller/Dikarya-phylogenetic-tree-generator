@@ -31,6 +31,15 @@ SEARCH_MIN_QUERY_LENGTH = 50
 SEARCH_MAX_QUERY_LENGTH = 20_000
 SEARCH_POLL_INTERVAL_SECONDS = 2
 SEARCH_REQUEST_BUDGET_SECONDS = 200
+# Alan 12/3/26 - A search now asks MycoMap.org for NCBI hits too. Its NCBI half
+# usually lands within seconds of the local one (743894: 15 s after submission)
+# but can sit in a queue, so it is waited for only this long after submission;
+# the rest of the request budget is kept for the NCBI sequence and curation
+# fetches. A search that outlasts it returns its local hits at once and the page
+# collects the NCBI ones afterwards through ncbi_search_results().
+SEARCH_NCBI_WAIT_SECONDS = 120
+SEARCH_FETCH_RESERVE_SECONDS = 60
+_SEARCH_RUNNING_STATES = {"queued", "pending", "running", "processing"}
 SEARCH_AUTH_KEY_PREFIX = "dikarya:mycomap-org:submit-auth:"
 
 
@@ -312,6 +321,44 @@ def deferral_details(exc):
     return None
 
 
+def _is_maintenance_page(exc):
+    """True when an HTTP error body is MycoMap's "Maintenance" page."""
+    try:
+        head = exc.read(8192)
+    except Exception:
+        return False
+    return b"maintenance" in (head or b"").lower()
+
+
+def _row_blast_id(row):
+    """The BLAST job a sequence row points at, as resolve_result_id() reads it."""
+    blast_metadata = row.get("blastMetadata")
+    link = str((blast_metadata or {}).get("MM_Blast_Link") or "") if isinstance(
+        blast_metadata, dict) else ""
+    match = _JOB_LINK.search(link) or _LOCAL_XML_ID.search(str(row.get("localBlastXml") or ""))
+    return match.group(1) if match else None
+
+
+def mirror_of_com_blast(observation_reference, blast_id):
+    """MycoMap.org's sequence ID holding mycomap.com BLAST ``blast_id``, or None.
+
+    MycoMap.org mirrors mycomap.com's sequences, and each row records the
+    mycomap.com search it was BLASTed with (MM_Blast_Link and local_<id>_xml),
+    under the same number. Only that number is matched: another sequence of
+    the same observation has a different hit list. Raises OrgResultError when
+    MycoMap.org cannot be asked.
+    """
+    blast_id = str(blast_id or "").strip()
+    if not blast_id.isdigit():
+        return None
+    rows = observation_rows([observation_reference]).get(observation_reference) or []
+    for row in rows:
+        sequence_id = str(row.get("id") or "").strip()
+        if re.fullmatch(r"\d{1,12}", sequence_id) and _row_blast_id(row) == blast_id:
+            return sequence_id
+    return None
+
+
 def _read(path, *, limit=MAX_JSON_BYTES, method="GET", body=None,
           authenticated=False, send_key=False, deadline=None, timeout=15):
     """Only fixed API paths are accepted; no URL from a result is fetched.
@@ -411,6 +458,10 @@ def _read(path, *, limit=MAX_JSON_BYTES, method="GET", body=None,
                            f"(HTTP {exc.code}).")
             raise OrgResultError(message, 502, retryable=False,
                                  key_refused=bool(key)) from exc
+        if exc.code == 503 and _is_maintenance_page(exc):
+            # Alan 11/30/26 - MycoMap.org answers its scheduled-update page
+            # with a 503; say so instead of "could not complete the request".
+            raise OrgResultError("MycoMap.org is down for maintenance right now.") from exc
         raise OrgResultError(
             "MycoMap.org has no matching BLAST result." if exc.code == 404
             else "MycoMap.org could not complete the BLAST request.",
@@ -484,20 +535,23 @@ def resolve_result_id(reference):
     linked_ids = {
         str(metadata.get("inatObservationId") or ""),
         str(metadata.get("moObservationId") or ""),
-    }
-    # MycoMap.org's own links put 0 where a sequence has no iNat or MO
-    # observation (admin_blast_url below), so 0 is a match only for those.
-    if not observation_id.lstrip("0") and not any(linked_ids):
-        pass
-    elif observation_id not in linked_ids:
+    } - {""}
+    # The sequence id alone names the sequence; the observation slot is only
+    # checked against a pasted-wrong-link mistake, and only when the sequence
+    # has an iNat or MO observation to compare with. A sequence without one
+    # (MycoPortal herbarium records and the like) carries whatever number
+    # MycoMap.org's page chose: 0, or the catalogue number, as in
+    # /admin/blast-results/341365/909151 for "...-MP341365-1" (2026-12-06,
+    # refused here as "does not belong to the linked observation").
+    known_ids = linked_ids | {str(metadata.get("observationId") or "")} - {""}
+    known_ids |= set(re.findall(r"(?<![A-Za-z0-9])MP(\d{1,12})(?!\d)",
+                                str(metadata.get("title") or "")))
+    if linked_ids and observation_id not in known_ids:
         raise OrgResultError("That MycoMap sequence does not belong to the linked observation.", 404)
-    link = str((metadata.get("blastMetadata") or {}).get("MM_Blast_Link") or "")
-    match = _JOB_LINK.search(link)
-    if not match:
-        match = _LOCAL_XML_ID.search(str(metadata.get("localBlastXml") or ""))
-    if not match:
+    blast_id = _row_blast_id(metadata)
+    if not blast_id:
         raise OrgResultError("MycoMap has not published BLAST results for this sequence yet.", 409)
-    return match.group(1)
+    return blast_id
 
 
 def status(result_id):
@@ -540,16 +594,8 @@ def _search_query(query):
     return "sequence", sequence
 
 
-def search_from_query(query, *, min_identity=90.0, max_sequences=50,
-                      time_budget=SEARCH_REQUEST_BUDGET_SECONDS):
-    """Search MycoMap.org's local database and return import-ready full hits.
-
-    ``submit`` creates a BLAST search, not a persistent sequence record. The
-    contract is the one used by MycoMap.org's public MycoBLAST page: type/input,
-    limit and localOnly. The installed server key stays on this server. A
-    single deadline covers submission, polling, XML and full-sequence fetches.
-    """
-    query_type, normalized_query = _search_query(query)
+def _search_bounds(min_identity, max_sequences):
+    """The identity cutoff and per-source hit limit a search asked for, clamped."""
     try:
         identity = float(min_identity)
     except (TypeError, ValueError):
@@ -561,7 +607,43 @@ def search_from_query(query, *, min_identity=90.0, max_sequences=50,
         limit = int(max_sequences)
     except (TypeError, ValueError, OverflowError):
         limit = 50
-    limit = max(1, min(500, limit))
+    return identity, max(1, min(500, limit))
+
+
+def _filter_search_hits(result, identity, limit):
+    """Apply the cutoff, then the hit limit to each source separately.
+
+    The limit is per source, as the MycoMap link import's own NCBI and local
+    limits are: NCBI hits come first in ``sequences``, so one shared limit
+    would have let them crowd out every local hit.
+    """
+    kept = {"ncbi": [], "local": []}
+    for hit in result.get("sequences", []):
+        source = "ncbi" if hit.get("hit_source") == "ncbi" else "local"
+        if (hit.get("identity") is not None and hit["identity"] >= identity
+                and len(kept[source]) < limit):
+            kept[source].append(hit)
+    result["sequences"] = kept["ncbi"] + kept["local"]
+    result["ncbi_count"] = len(kept["ncbi"])
+    result["local_count"] = len(kept["local"])
+    return result
+
+
+def search_from_query(query, *, min_identity=90.0, max_sequences=50,
+                      time_budget=SEARCH_REQUEST_BUDGET_SECONDS, include_ncbi=True):
+    """Search MycoMap.org (its local database and NCBI) and return import-ready hits.
+
+    ``submit`` creates a BLAST search, not a persistent sequence record. The
+    contract is the one used by MycoMap.org's public MycoBLAST page: type/input,
+    limit and localOnly. The installed server key stays on this server. A
+    single deadline covers submission, polling, XML and full-sequence fetches.
+
+    The local half is required. The NCBI half is waited for up to
+    SEARCH_NCBI_WAIT_SECONDS; if it is still running then, the result carries
+    ``pending_sources == ["ncbi"]`` and the local hits alone.
+    """
+    query_type, normalized_query = _search_query(query)
+    identity, limit = _search_bounds(min_identity, max_sequences)
     try:
         budget = float(time_budget)
     except (TypeError, ValueError):
@@ -580,7 +662,7 @@ def search_from_query(query, *, min_identity=90.0, max_sequences=50,
         submitted = json.loads(_read(
             "submit", method="POST", authenticated=True, deadline=deadline,
             body={"type": query_type, "input": normalized_query,
-                  "limit": rerun_max_hits(limit), "localOnly": True},
+                  "limit": rerun_max_hits(limit), "localOnly": not include_ncbi},
         ))
     except (ValueError, UnicodeDecodeError) as exc:
         raise OrgResultError("MycoMap.org returned an invalid search response.") from exc
@@ -588,7 +670,12 @@ def search_from_query(query, *, min_identity=90.0, max_sequences=50,
     if not re.fullmatch(r"[1-9]\d{0,11}", result_id):
         raise OrgResultError("MycoMap.org did not return a valid BLAST search ID.")
     logger.info("event=mycomap_org.search_submitted result_id=%s query_type=%s "
-                "max_hits=%s min_identity=%s", result_id, query_type, limit, identity)
+                "max_hits=%s min_identity=%s ncbi=%s", result_id, query_type, limit,
+                identity, include_ncbi)
+    submitted_at = time.monotonic()
+    # Alan 12/3/26 - Stop waiting for NCBI in time to fetch what it published.
+    ncbi_wait_until = min(submitted_at + SEARCH_NCBI_WAIT_SECONDS,
+                          deadline - SEARCH_FETCH_RESERVE_SECONDS)
 
     while True:
         remaining()
@@ -598,30 +685,63 @@ def search_from_query(query, *, min_identity=90.0, max_sequences=50,
             raise OrgResultError("MycoMap.org returned invalid local BLAST status.")
         local_state = str(local.get("status") or "").lower()
         overall_state = str(record.get("status") or "").lower()
-        if local_state in {"failed", "failure", "error"} or overall_state in {
-            "failed", "failure", "error"
-        }:
+        # The overall status reads "failed" when either half failed, so with
+        # NCBI alongside it is fatal only while the local half has published
+        # nothing; a failed NCBI half must not cost the local hits.
+        local_published = local_state not in _SEARCH_RUNNING_STATES and bool(local.get("has_results"))
+        if local_state in {"failed", "failure", "error"} or (
+            overall_state in {"failed", "failure", "error"}
+            and not (include_ncbi and local_published)
+        ):
             raise OrgResultError("MycoMap.org could not complete the local BLAST search.",
                                  retryable=False)
-        if local_state not in {"queued", "pending", "running", "processing"}:
+        local_done = False
+        if local_state not in _SEARCH_RUNNING_STATES:
             if local.get("has_results"):
-                break
-            if local_state in {"done", "complete", "completed"} or overall_state in {
+                local_done = True
+            elif local_state in {"done", "complete", "completed"} or overall_state in {
                 "done", "complete", "completed"
             }:
                 raise OrgResultError("MycoMap.org finished the search without publishing BLAST results.")
+        ncbi = record.get("ncbi") if isinstance(record.get("ncbi"), dict) else {}
+        ncbi_running = include_ncbi and str(ncbi.get("status") or "").lower() in _SEARCH_RUNNING_STATES
+        if local_done and (not ncbi_running or time.monotonic() >= ncbi_wait_until):
+            break
         time.sleep(min(SEARCH_POLL_INTERVAL_SECONDS, remaining()))
 
-    result = fetch_results(result_id, include_ncbi=False, include_local=True,
+    result = fetch_results(result_id, include_ncbi=include_ncbi, include_local=True,
                            time_budget=remaining())
     remaining()
-    if result.get("failed_sources") or result.get("pending_sources") or result.get("errors"):
+    local_failed = "local" in (result.get("failed_sources") or []) or "local" in (
+        result.get("pending_sources") or [])
+    if local_failed or (result.get("errors") and not include_ncbi):
         raise OrgResultError("MycoMap.org could not load the completed local BLAST results.")
-    result["sequences"] = [
-        hit for hit in result.get("sequences", [])
-        if hit.get("identity") is not None and hit["identity"] >= identity
-    ][:limit]
-    result["local_count"] = len(result["sequences"])
+    _filter_search_hits(result, identity, limit)
+    if "ncbi" in (result.get("pending_sources") or []):
+        logger.info("event=mycomap_org.search_ncbi_pending result_id=%s waited_seconds=%.0f "
+                    "queue_position=%s", result_id, time.monotonic() - submitted_at,
+                    result.get("ncbi_queue_position"))
+    result["result_id"] = result_id
+    result["result_url"] = f"https://mycomap.org/mycoblast/{result_id}"
+    return result
+
+
+def ncbi_search_results(result_id, *, min_identity=90.0, max_sequences=50,
+                        time_budget=SEARCH_REQUEST_BUDGET_SECONDS):
+    """The NCBI half of a search whose NCBI hits were not ready with its local ones.
+
+    Returns ``pending_sources == ["ncbi"]`` and no hits while MycoMap.org is
+    still running it; otherwise the NCBI hits under the same cutoff and limit
+    the search used. ``result_id`` is a MycoMap.org BLAST id, as public as a
+    pasted mycomap.org/mycoblast/<id> link, so nothing is trusted from it.
+    """
+    result_id = str(result_id or "").strip()
+    if not re.fullmatch(r"[1-9]\d{0,11}", result_id):
+        raise OrgResultError("Invalid MycoMap.org BLAST search ID.", 400, retryable=False)
+    identity, limit = _search_bounds(min_identity, max_sequences)
+    result = fetch_results(result_id, include_ncbi=True, include_local=False,
+                           time_budget=time_budget)
+    _filter_search_hits(result, identity, limit)
     result["result_id"] = result_id
     result["result_url"] = f"https://mycomap.org/mycoblast/{result_id}"
     return result
@@ -755,6 +875,31 @@ def rerun(result_id, result_type, limit):
     return result
 
 
+def saved_hit_counts(result_id, *, time_budget=8):
+    """How many hits each saved BLAST of ``result_id`` holds: {"local": n, "ncbi": n}.
+
+    The Tree Builder prefills its refresh hit limits with these, so a refresh
+    asks MycoMap.org for as many hits as the result already shows instead of a
+    fixed 50/100 that could shrink it. A source with no saved XML (or one that
+    cannot be read) is left out; the caller keeps its own default for it.
+    """
+    deadline = time.monotonic() + time_budget
+    record = _json(result_id, deadline=deadline)
+    counts = {}
+    for source in ("local", "ncbi"):
+        if not (record.get(source) or {}).get("has_results"):
+            continue
+        try:
+            data = _read(f"{result_id}/{source}", limit=MAX_XML_BYTES, deadline=deadline)
+            if b"<!ENTITY" in data.upper():
+                continue
+            root = ET.fromstring(data)
+        except (OrgResultError, ET.ParseError):
+            continue
+        counts[source] = len(root.findall(".//Hit"))
+    return counts
+
+
 def _number(value):
     try:
         return int(value)
@@ -830,6 +975,46 @@ def _local_metadata(ids, *, deadline=None):
             if isinstance(item, dict) and str(item.get("id") or "") in batch:
                 output[str(item["id"])] = item
     return output
+
+
+def fetch_sequence(sequence_id):
+    """One MycoMap.org sequence, for a /sequences/<id> link: the record itself.
+
+    Labelled exactly as the same sequence is when it arrives as a local BLAST
+    hit (fetch_results), so a tree mixing the two shows one name for it.
+    Raises OrgResultError when MycoMap.org cannot answer or has no such
+    sequence.
+    """
+    payload = _json(f"mycomap/sequences/batch?ids={sequence_id}")
+    item = next((row for row in payload.get("sequences") or []
+                 if isinstance(row, dict) and str(row.get("id") or "") == str(sequence_id)),
+                None)
+    if not item:
+        raise OrgResultError(f"MycoMap.org has no sequence {sequence_id}.", 404)
+    sequence = re.sub(r"[^ACGTNRYSWKMBDHV]", "", str(item.get("sequence") or "").upper())
+    if not sequence:
+        raise OrgResultError(
+            f"MycoMap.org sequence {sequence_id} has no DNA sequence attached.", 404)
+    taxon = str(item.get("scientificName") or "").strip()
+    observation_token = (
+        f"iNat{item['inatObservationId']}" if item.get("inatObservationId")
+        else f"MO #{item['moObservationId']}" if item.get("moObservationId")
+        else ""
+    )
+    title = re.sub(rf"\s+-\s+{re.escape(str(sequence_id))}\s*$", "",
+                   str(item.get("title") or ""))
+    name = re.sub(r"\s+", " ",
+                  f"MycoMap#{sequence_id} {observation_token} {taxon or title}").strip()
+    return {
+        "name": name, "sequence": sequence, "source": "mycomap",
+        "hit_source": "sequence_record", "accession": "", "taxon": taxon,
+        "organism": taxon,
+        "mycomap_sequence_id": str(sequence_id),
+        "mycomap_record_url": f"{ORG_SITE}/sequences/{sequence_id}",
+        "location": _location(item),
+        "is_contaminant": any("contaminant" in str(flag).lower()
+                              for flag in (item.get("flags") or [])),
+    }
 
 
 def _is_transient_ncbi_failure(exc):
@@ -1609,9 +1794,16 @@ def fetch_results(result_id, *, include_ncbi=True, include_local=True,
                 # users to conclude both that local hits were absent and that
                 # GenBank labels had been damaged. Keep the upstream ID, but
                 # make its namespace explicit in every exported tree label.
+                # MycoMap.org titles a hit with no scientific name
+                # "<sample> ric=14 - <its own id>"; with the prefix above
+                # that id appeared twice ("MycoMap#461646 ... - 461646").
+                description = re.sub(
+                    rf"\s+-\s+{re.escape(str(hit['id']))}\s*$", "",
+                    str(hit["description"] or ""),
+                )
                 name = (
                     f"MycoMap#{hit['id']} {observation_token} "
-                    f"{taxon or hit['description']}"
+                    f"{taxon or description}"
                 )
             name = name.strip()
             if source == "ncbi":

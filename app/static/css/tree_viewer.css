@@ -1603,6 +1603,40 @@ body.tree-expanded #btn-fullscreen i::before {
     --type-specimen-badge: #c9a962;
 }
 
+/* Alan 12/3/26 - Record numbers in tip labels (iNat, GenBank, ... from
+   _decorateRecordLinks) are links. They keep the label's own fill so selection
+   and colour groups still paint the whole label, and no permanent underline,
+   which on a tip label already means "selected"; hover shows the link. */
+#tree-container a.tip-record-link {
+    cursor: pointer;
+}
+
+/* Alan 12/3/26 - Pin the label's colour in every link state. A clicked MycoMap id
+   (job d73m) was left drawn as a black box until hovered: a visited or focused
+   SVG link is what browsers and dark-mode extensions restyle, and the label's
+   own fill reached it only by inheritance. No focus ring after a mouse click;
+   keyboard focus gets an underline instead. */
+#tree-container a.tip-record-link:link,
+#tree-container a.tip-record-link:visited,
+#tree-container a.tip-record-link:focus,
+#tree-container a.tip-record-link:active {
+    fill: inherit !important;
+    outline: none;
+}
+
+#tree-container a.tip-record-link:focus-visible {
+    text-decoration: underline;
+}
+
+#tree-container a.tip-record-link:hover {
+    fill: #2563eb !important;
+    text-decoration: underline;
+}
+
+.dark #tree-container a.tip-record-link:hover {
+    fill: #93c5fd !important;
+}
+
 /* Alan 10/5/26 - Suspected dirty read marker (amber ⚠ from _decorateDirtyRead). */
 :root {
     --dirty-read-badge: #b45309;

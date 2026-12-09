@@ -45,7 +45,7 @@ logger = logging.getLogger(__name__)
 
 # Bump when the prompt or the metric set changes in a way that would make a
 # stored review misleading. Cached reviews with a different version are ignored.
-REVIEW_SCHEMA_VERSION = 11
+REVIEW_SCHEMA_VERSION = 12
 
 CACHE_RELATIVE_PATH = Path("analysis") / "claude_review.json"
 
@@ -79,7 +79,10 @@ NOTEWORTHY_INTERNAL_GAP_PERCENT = 1.0
 # The tree viewer uses the same floor, with the same <= comparison, as
 # ZERO_LENGTH_POLYTOMY_EPSILON in tree_viewer_phylotree_v2.js: at or below it a
 # branch is contracted into a polytomy and gets no support label. Change both.
-NEAR_ZERO_BRANCH_LENGTH = 1e-6
+# 1e-5, not the builders' 1e-6 floor: IQ-TREE leaves its "zero" branches anywhere
+# up to ~5e-6 after final optimisation (see the viewer constant's comment), and
+# 1e-5 is still far below one substitution on any alignment Dikarya builds.
+NEAR_ZERO_BRANCH_LENGTH = 1e-5
 # How many worst-offender rows to name. Long enough to see a pattern, short
 # enough that the prompt stays compact on a 2000-tip tree.
 TOP_N = 12

@@ -297,6 +297,10 @@
         padding: 10px 14px;
     }
 
+    .btn[hidden] {
+        display: none;
+    }
+
     .btn:hover:not(:disabled) {
         border-color: var(--journal-gold);
         color: var(--journal-gold);
@@ -352,8 +356,13 @@
         border-radius: 4px;
     }
 
-    .upload-dropzone:hover {
+    .upload-dropzone:hover,
+    .upload-dropzone.is-dragover {
         border-color: var(--journal-gold);
+    }
+
+    .upload-dropzone.is-dragover {
+        background: rgba(201, 162, 39, .12);
     }
 
     .queue-title {
@@ -646,6 +655,10 @@
         background: rgba(255, 255, 255, .7);
     }
 
+    html:not(.dark) .tree-builder-page .upload-dropzone.is-dragover {
+        background: rgba(201, 162, 39, .14);
+    }
+
     html:not(.dark) .tree-builder-page .queue-row:hover {
         background: rgba(26, 47, 35, .04);
     }
@@ -762,6 +775,11 @@
                             class="hidden btn btn-small btn-outline-gold mt-3">
                         <i class="fas fa-search mr-2" aria-hidden="true"></i> Use this search
                     </button>
+                    <fieldset id="inaturalist_mycomap_org_choices" class="hidden mt-3 space-y-2">
+                        <legend class="text-xs font-medium text-gray-600 dark:text-gray-300 mb-1">
+                            MycoMap.org sequences for this observation
+                        </legend>
+                    </fieldset>
                     <div id="inaturalist_tree_choices" class="hidden flex flex-wrap gap-2 mt-3">
                         <button type="button" id="inaturalist_use_user_btn" class="btn btn-small btn-outline-gold">
                             Use user
@@ -950,6 +968,7 @@
                                    class="w-20 px-2 py-1 border border-gray-300 dark:border-journal-dark rounded-lg bg-white dark:bg-journal-dark text-gray-900 dark:text-gray-100 focus:ring-2 focus:ring-journal-gold focus:border-transparent">
                         </label>
                     </div>
+                    <p id="mycomap_refresh_counts_note" class="text-xs text-gray-500 dark:text-gray-400" hidden></p>
                     <p class="text-xs text-gray-500 dark:text-gray-400">
                         Local and NCBI hit counts are separate. With NCBI rebuild off, only the Local hits value is used.
                         Local refresh takes a few seconds; an NCBI rebuild usually takes a few minutes, then the import runs.
@@ -963,6 +982,10 @@
                     </button>
                     <button id="mycomap_quick_tree_btn" data-active-style="primary" class="btn flex-1">
                         <i class="fas fa-magic mr-2"></i> One-Click Tree
+                    </button>
+                    <button id="mycomap_refresh_stop_btn" type="button" class="btn btn-outline-gold" hidden
+                            title="Stop waiting for the MycoMap BLAST refresh, so the hit counts can be changed">
+                        <i class="fas fa-stop mr-2"></i> Stop
                     </button>
                 </div>
             </div>
@@ -1158,8 +1181,25 @@
                         </div>
                     </div>
                     <p class="field-help text-xs mt-2">
-                        Find related sequences in the local fungal sequence database at MycoMap.org.
+                        Find related sequences in MycoMap.org's fungal sequence database and in NCBI GenBank, through MycoMap.org.
                         Use one GenBank accession or a DNA sequence of 50–20,000 bp.
+                    </p>
+                </div>
+
+                <!-- Alan 12/6/26 - Optional: limit the search to MycoMap.com projects.
+                     Dikarya downloads those projects' sequences, BLASTs locally, and
+                     adds only their hits. -->
+                <div>
+                    <label for="mycomap_blast_projects" class="block text-sm font-medium text-gray-700 dark:text-gray-200 mb-2">
+                        Only search these MycoMap projects <span class="font-normal text-gray-500 dark:text-gray-400">(optional)</span>
+                    </label>
+                    <textarea id="mycomap_blast_projects" rows="2" maxlength="2000" spellcheck="false"
+                        class="w-full px-4 py-3 border border-gray-300 dark:border-journal-dark rounded-lg
+                               bg-white dark:bg-journal-dark text-gray-900 dark:text-gray-100 focus:ring-2 focus:ring-journal-gold"
+                        placeholder="One project name or number per line, e.g. Mycoflora of Indiana"></textarea>
+                    <p id="mycomap_blast_projects_status" class="field-help text-xs mt-2" role="status" aria-live="polite">
+                        Leave empty to search all of MycoMap.org and NCBI. With up to 5 projects listed, your sequence is
+                        BLASTed against those projects' sequences only, so the tree holds just their records.
                     </p>
                 </div>
 
@@ -1176,7 +1216,7 @@
                     <div>
                         <label for="mycomap_blast_max_sequences"
                             class="block text-sm font-medium text-gray-700 dark:text-gray-200 mb-2">
-                            Max Results
+                            Max Results (each source)
                         </label>
                         <select id="mycomap_blast_max_sequences"
                             class="w-full px-4 py-3 border border-gray-300 dark:border-journal-dark rounded-lg
@@ -2195,13 +2235,16 @@
 
         // Returns null when nothing needed moving, otherwise
         // { source, moved } -- moved is false when the destination was occupied.
-        function handle(field, ownSource) {
-            const source = detectSource(field.value, ownSource);
+        // `pasted` is the clipboard text when it, not the field's value, is the
+        // input to route (see the paste listener below).
+        function handle(field, ownSource, pasted = null) {
+            const raw = pasted ?? field.value;
+            const source = detectSource(raw, ownSource);
             if (!source || source === ownSource) return null;
             const target = document.getElementById(TARGET_FIELD[source]);
             if (!target || target === field) return null;
 
-            const value = field.value.trim();
+            const value = raw.trim();
 
             // Alan 9/14/26 - Never overwrite something the user already typed.
             // This used to assign target.value unconditionally, so pasting an
@@ -2265,8 +2308,24 @@
             // On paste, and on change/blur for a typed or autofilled value. Not
             // on every keystroke: switching fields mid-type would move the caret
             // out from under the user, and a half-typed id is not yet decidable.
-            field.addEventListener("paste", () => {
-                window.setTimeout(() => handle(field, ownSource), 0);
+            //
+            // Alan 12/7/26 - The identifier boxes are single-line <input>s, and
+            // the browser strips the line breaks out of a multi-line paste. An
+            // 11-record FASTA pasted into the iNaturalist box was moved to Paste
+            // as one flattened line, which the FASTA auto-repair then read as
+            // one record with its sequence on the header line (12-04, four
+            // class jobs with an 11,217-character tip). So route the clipboard
+            // text itself when it has line breaks the field cannot hold and the
+            // paste replaces the whole field.
+            field.addEventListener("paste", (event) => {
+                let pasted = null;
+                const text = event.clipboardData?.getData("text") || "";
+                if (field.tagName !== "TEXTAREA" && /[\r\n]/.test(text.trim())) {
+                    const replacesAll = field.value === ""
+                        || (field.selectionStart === 0 && field.selectionEnd === field.value.length);
+                    if (replacesAll) pasted = text.replace(/\r\n?/g, "\n");
+                }
+                window.setTimeout(() => handle(field, ownSource, pasted), 0);
             });
             field.addEventListener("change", () => handle(field, ownSource));
         });
@@ -2308,11 +2367,61 @@
     // that pressing the button again is the fix.
     function submissionFailureMessage(error) {
         const networkLevel = error instanceof TypeError && !error.httpStatus;
+        // Alan 12/8/26 - A server-side failure now says the queue is intact, and a
+        // 502/504 (Dikarya restarting or too slow) that the request may have
+        // reached first says to check My Jobs before submitting again.
+        if (!networkLevel && (error?.httpStatus === 502 || error?.httpStatus === 504)) {
+            return (error?.message || 'Dikarya did not answer.')
+                + ' If you are signed in, check My Jobs before submitting again: the job may already have been created.';
+        }
+        if (!networkLevel && error?.httpStatus >= 500) {
+            return (error?.message || 'Unknown error') + ' Your sequences are still on this page.';
+        }
         if (!networkLevel) return error?.message || 'Unknown error';
         return 'the connection stalled or dropped before Dikarya answered. '
             + 'Nothing on this page was lost. If you are signed in, check My Jobs '
             + 'first: the first attempt may already have created a job. Try again '
             + 'only if it is not listed.';
+    }
+
+    // Alan 12/8/26 - POST /api/job for all three submit buttons. When Dikarya's
+    // database is restarting (a package upgrade; job 40ck failed with "Internal
+    // server error" on 2026-12-08) the server answers 503 code=database_unavailable
+    // with Retry-After, having stored nothing -- the job row is the first write and
+    // it never committed -- so asking again cannot create a duplicate. Wait it out
+    // here with a countdown, for up to 4 minutes, instead of failing. Nothing else
+    // is retried: a 502/504 may have reached the server before it went away.
+    // A non-JSON error page (an old nginx error page) becomes a JSON error with a
+    // readable message, so the callers' resp.json() cannot throw "Unexpected token <".
+    const JOB_SUBMIT_DB_WAIT_LIMIT_MS = 4 * 60 * 1000;
+    async function fetchJobSubmission(init) {
+        const started = Date.now();
+        while (true) {
+            const resp = await fetch('/api/job', init);
+            const isJson = (resp.headers.get('Content-Type') || '').includes('application/json');
+            if (!resp.ok && !isJson) {
+                const message = (resp.status === 502 || resp.status === 504)
+                    ? 'Dikarya did not answer just now; it is usually restarting, which takes a few seconds.'
+                    : `Dikarya answered HTTP ${resp.status}.`;
+                return new Response(JSON.stringify({ status: 'error', error: message }), {
+                    status: resp.status,
+                    headers: { 'Content-Type': 'application/json' },
+                });
+            }
+            if (resp.status !== 503) return resp;
+            let data = null;
+            try { data = await resp.clone().json(); } catch (err) { return resp; }
+            if (data?.code !== 'database_unavailable' || Date.now() - started > JOB_SUBMIT_DB_WAIT_LIMIT_MS) {
+                return resp;
+            }
+            const wait = Math.min(60, Math.max(5,
+                Number(resp.headers.get('Retry-After')) || Number(data.retry_after) || 20));
+            for (let left = wait; left > 0; left--) {
+                showStatus(`Dikarya's database is restarting. Your sequences are safe on this page; submitting again in ${left} s…`, 'info', 0);
+                await new Promise(resolve => setTimeout(resolve, 1000));
+            }
+            showStatus('Submitting again…', 'info', 0);
+        }
     }
 
     // Alan 10/7/26 - BLAST takes 35-95 s and the iNat tree preview can take a
@@ -3184,6 +3293,78 @@
     let mycomapSearchAvailable = true;
     let mycomapAvailabilityTimer = null;
 
+    // Alan 12/6/26 - Optional MycoMap project limit. With projects listed, the
+    // MycoMap BLAST button searches only those projects' sequences, BLASTed on
+    // Dikarya against a copy of each project fetched from MycoMap.com.
+    const mycomapProjectsInput = document.getElementById('mycomap_blast_projects');
+    const mycomapProjectsStatus = document.getElementById('mycomap_blast_projects_status');
+    const MYCOMAP_PROJECTS_HELP = mycomapProjectsStatus ? mycomapProjectsStatus.textContent.trim() : '';
+    const MAX_MYCOMAP_PROJECTS = 5;
+    let mycomapProjectCheckTimer = null;
+    let mycomapProjectCheckSeq = 0;
+
+    function mycomapProjectEntries() {
+        if (!mycomapProjectsInput) return [];
+        const seen = new Set();
+        return mycomapProjectsInput.value.split(/\r?\n/)
+            .map(line => line.replace(/\s+/g, ' ').trim())
+            .filter(line => line && !seen.has(line.toLowerCase()) && seen.add(line.toLowerCase()));
+    }
+
+    function setMycomapProjectsStatus(text, tone = '') {
+        if (!mycomapProjectsStatus) return;
+        mycomapProjectsStatus.textContent = text;
+        mycomapProjectsStatus.classList.toggle('text-red-700', tone === 'error');
+        mycomapProjectsStatus.classList.toggle('dark:text-red-300', tone === 'error');
+        mycomapProjectsStatus.classList.toggle('text-green-800', tone === 'ok');
+        mycomapProjectsStatus.classList.toggle('dark:text-green-300', tone === 'ok');
+    }
+
+    async function checkMycomapProjects() {
+        const entries = mycomapProjectEntries();
+        const seq = ++mycomapProjectCheckSeq;
+        if (!entries.length) {
+            setMycomapProjectsStatus(MYCOMAP_PROJECTS_HELP);
+            return;
+        }
+        if (entries.length > MAX_MYCOMAP_PROJECTS) {
+            setMycomapProjectsStatus(`List at most ${MAX_MYCOMAP_PROJECTS} projects.`, 'error');
+            return;
+        }
+        setMycomapProjectsStatus('Checking project names on MycoMap.com…');
+        try {
+            const csrfToken = document.querySelector('meta[name="csrf-token"]').getAttribute('content');
+            const resp = await fetch('/api/mycomap/projects/resolve', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json', 'X-CSRFToken': csrfToken},
+                body: JSON.stringify({projects: entries}),
+            });
+            const data = await resp.json();
+            if (seq !== mycomapProjectCheckSeq) return;
+            if (!resp.ok) {
+                setMycomapProjectsStatus(data.error || 'Could not check the project names.', 'error');
+                return;
+            }
+            if (data.problems && data.problems.length) {
+                setMycomapProjectsStatus(data.message, 'error');
+                return;
+            }
+            const names = (data.projects || []).map(p => `${p.name} (#${p.id})`).join(', ');
+            setMycomapProjectsStatus(`✓ Will search only: ${names}. A project's first search downloads ` +
+                'its sequences and can take a minute.', 'ok');
+        } catch (_) {
+            if (seq === mycomapProjectCheckSeq) {
+                setMycomapProjectsStatus('Could not check the project names right now; they are checked again when you search.');
+            }
+        }
+    }
+
+    mycomapProjectsInput?.addEventListener('input', () => {
+        clearTimeout(mycomapProjectCheckTimer);
+        mycomapProjectCheckTimer = setTimeout(checkMycomapProjects, 700);
+        updateBlastButtonState();
+    });
+
     function useNcbiBlastAlternative() {
         if (blastQueryInput.value.trim() && blastQueryInput.value !== mycomapBlastQueryInput.value) {
             showStatus('The NCBI panel already contains a query. Review it before replacing it.', 'info');
@@ -3199,7 +3380,8 @@
         const config = blastSources[source];
         return JSON.stringify([pasteBlastQuery(config.input.value, source),
             document.getElementById(`${source}_min_identity`).value,
-            document.getElementById(`${source}_max_sequences`).value]);
+            document.getElementById(`${source}_max_sequences`).value,
+            source === 'mycomap_blast' ? mycomapProjectEntries() : []]);
     }
 
     async function refreshMycomapAvailability() {
@@ -3227,12 +3409,16 @@
         Object.entries(blastSources).forEach(([source, config]) => {
             const isValid = pasteBlastQuery(config.input.value, source) !== null;
             updateSequenceInputMeta(config.input.id);
-            const available = source !== 'mycomap_blast' || mycomapSearchAvailable;
+            const projectSearch = source === 'mycomap_blast' && mycomapProjectEntries().length > 0;
+            const available = source !== 'mycomap_blast' || mycomapSearchAvailable || projectSearch;
             config.button.disabled = blastRunning || !isValid || !available;
             updateButtonVisuals(config.button, isValid && !blastRunning && available);
             if (!blastRunning) config.button.innerHTML = `<i class="fas ${config.icon} mr-2"></i> ` +
-                (config.pendingKey && config.pendingKey === blastInputKey(source) ? 'Continue NCBI BLAST' : config.label);
-            config.button.title = source === 'mycomap_blast'
+                (config.pendingKey && config.pendingKey === blastInputKey(source) ? 'Continue NCBI BLAST'
+                    : (projectSearch ? 'MycoMap Project BLAST' : config.label));
+            config.button.title = projectSearch
+                ? 'BLAST against the listed MycoMap projects using one GenBank accession or a sequence of 50–20,000 bp'
+                : source === 'mycomap_blast'
                 ? 'Search MycoMap.org using one GenBank accession or a sequence of 50–20,000 bp'
                 : 'Search NCBI using one GenBank accession or a sequence of at least 20 bp';
         });
@@ -3244,7 +3430,13 @@
             showStatus('A BLAST search is already running. Please wait for it to finish.', 'info');
             return;
         }
-        if (source === 'mycomap_blast' && !mycomapSearchAvailable) {
+        const projects = source === 'mycomap_blast' ? mycomapProjectEntries() : [];
+        if (projects.length > MAX_MYCOMAP_PROJECTS) {
+            showStatus(`List at most ${MAX_MYCOMAP_PROJECTS} MycoMap projects.`, 'error');
+            return;
+        }
+        const label = projects.length ? 'MycoMap Project BLAST' : config.label;
+        if (source === 'mycomap_blast' && !projects.length && !mycomapSearchAvailable) {
             showStatus('MycoMap BLAST is temporarily unavailable. Use NCBI BLAST while access is restored.', 'warning');
             return;
         }
@@ -3264,17 +3456,21 @@
         updateBlastButtonState();
         updateAddSequencesButtonState();
         config.button.innerHTML = '<i class="fas fa-spinner fa-spin mr-2"></i> Searching...';
-        showStatus(`Running ${config.label} search... This may take a minute.`, 'info');
+        showStatus(projects.length
+            ? `Running ${label} search... A project's first search downloads its sequences and can take a minute or two.`
+            : `Running ${config.label} search... This may take a minute.`, 'info');
 
         try {
             const csrfToken = document.querySelector('meta[name="csrf-token"]').getAttribute('content');
-            const resp = await fetchInBackground(config.endpoint, {
+            const body = { query, min_identity: minIdentity, max_sequences: maxSequences };
+            if (projects.length) body.projects = projects;
+            const resp = await fetchInBackground(projects.length ? '/api/mycomap/project-blast' : config.endpoint, {
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json',
                     'X-CSRFToken': csrfToken
                 },
-                body: JSON.stringify({ query, min_identity: minIdentity, max_sequences: maxSequences })
+                body: JSON.stringify(body)
             });
             const data = await resp.json();
             const pending = pendingBlastError(data);
@@ -3285,20 +3481,35 @@
             if (!resp.ok) {
                 if (data.can_resume) config.pendingKey = inputKey;
                 else if (data.can_resume === false || resp.status === 400) config.pendingKey = null;
-                if (source === 'mycomap_blast' && data.retryable === false) refreshMycomapAvailability();
-                throw httpError(resp, data.error || `${config.label} failed`);
+                if (source === 'mycomap_blast' && !projects.length && data.retryable === false) refreshMycomapAvailability();
+                if (projects.length && data.problems) setMycomapProjectsStatus(data.error, 'error');
+                throw httpError(resp, data.error || `${label} failed`);
             }
             config.pendingKey = null;
 
-            const added = addSequences(data.sequences);
+            // Alan 12/3/26 - The sequence the user searched with belongs in the tree
+            // beside its hits (job d9a0 was built from the hits alone). Added first, so
+            // an identical hit collapses into it rather than replacing it.
+            const queryRecord = await blastQueryRecord(text, source, data.sequences);
+            const queryAdded = queryRecord ? addSequences([queryRecord]) : 0;
+            const added = addSequences(data.sequences) + queryAdded;
+            // Alan 12/3/26 - The searched sequence becomes the tree's sequence of interest.
+            markBlastQueryInQueue(text, source, queryRecord);
             const warnings = Array.isArray(data.warnings)
                 ? data.warnings.filter(warning => typeof warning === 'string') : [];
-            showStatus(`${config.label} complete! Added ${added} new sequences to queue.` +
+            showStatus((projects.length && data.message ? `${data.message} ` : `${label} complete! `) +
+                `Added ${added} new sequences to queue.` +
                 (warnings.length ? ` ${warnings.join(' ')}` : ''), warnings.length ? 'warning' : 'success');
             lastBlastQuery = query;
-            if (source === 'mycomap_blast') {
+            if (source === 'mycomap_blast' && !projects.length) {
                 if (data.mycomap_blast_url) lastMycomapBlastUrl = data.mycomap_blast_url;
                 mergeImportFilterDetails(data.import_filter_details);
+                // Alan 12/3/26 - MycoMap BLAST searches NCBI too. When MycoMap.org had not
+                // finished the NCBI half, the local hits are in the queue now and the NCBI
+                // ones are added when they arrive.
+                if (data.ncbi_pending && data.ncbi_result_id) {
+                    collectMycomapNcbiHits(data.ncbi_result_id, minIdentity, maxSequences, added);
+                }
             }
 
             // Preserve anything typed during the search, and keep both inputs
@@ -3308,8 +3519,8 @@
                 sequenceTextInput.value = '';
             }
         } catch (e) {
-            reportWorkflowFailure(config.telemetry, e);
-            showStatus(e.blastPending ? e.message : `${config.label} error: ${e.message}`,
+            reportWorkflowFailure(projects.length ? 'tree_builder.mycomap_project_blast' : config.telemetry, e);
+            showStatus(e.blastPending ? e.message : `${label} error: ${e.message}`,
                 e.blastPending ? 'info' : 'error');
         } finally {
             blastRunning = false;
@@ -3317,6 +3528,123 @@
             updateBlastButtonState();
             updateAddSequencesButtonState();
         }
+    }
+
+    // Alan 12/3/26 - The queue record for a BLAST query: its own FASTA header when it
+    // has one, "BLAST Query" for a bare sequence, and the GenBank record for an
+    // accession (unless the search already returned that accession as a hit).
+    // Returns null when there is nothing to add; a failed lookup never fails the search.
+    async function blastQueryRecord(text, source, hits) {
+        const pasted = pasteBlastQuery(text, source);
+        if (!pasted) return null;
+        if (!pasted.startsWith('>') && isGenBankAccession(pasted)) {
+            const bare = acc => String(acc || '').toUpperCase().replace(/\.\d+$/, '');
+            const accession = bare(pasted);
+            const alreadyHit = (Array.isArray(hits) ? hits : []).some(hit =>
+                bare(String(hit?.name || '').trim().split(/\s+/)[0]) === accession);
+            if (alreadyHit) return null;
+            try {
+                const csrfToken = document.querySelector('meta[name="csrf-token"]').getAttribute('content');
+                const resp = await fetch('/api/genbank/accessions', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json', 'X-CSRFToken': csrfToken},
+                    body: JSON.stringify({accessions: [pasted]})
+                });
+                const data = await resp.json();
+                return resp.ok && Array.isArray(data.sequences) && data.sequences[0]
+                    ? data.sequences[0] : null;
+            } catch (_) {
+                return null;
+            }
+        }
+        let name = '';
+        let sequence = pasted;
+        if (pasted.startsWith('>')) {
+            const record = parseFasta(pasted)[0];
+            if (!record) return null;
+            name = `${record.name || ''} ${record.organism || ''}`.trim();
+            sequence = record.sequence;
+        }
+        sequence = String(sequence || '').replace(/\s+/g, '');
+        if (!sequence) return null;
+        if (!name) {
+            // A second header-less search must not reuse the first one's tip name.
+            const taken = new Set(sequenceQueue.map(seq => String(seq.name || '')));
+            name = 'BLAST Query';
+            for (let n = 2; taken.has(name); n++) name = `BLAST Query ${n}`;
+        }
+        return {name, sequence, organism: ''};
+    }
+
+    // Alan 12/3/26 - Flag the queue entry holding the query just searched, so the job makes
+    // it the sequence of interest. Only the latest search's query carries the flag: a tree
+    // has one sequence of interest. The entry is found by sequence, because the query may
+    // have collapsed into a record already queued, or (for an accession) arrived as a hit.
+    function markBlastQueryInQueue(text, source, queryRecord) {
+        const pasted = pasteBlastQuery(text, source);
+        let target = null;
+        if (queryRecord) {
+            const wanted = String(queryRecord.sequence || '').replace(/\s+/g, '').toUpperCase();
+            target = sequenceQueue.find(seq => seq.name === queryRecord.name)
+                || sequenceQueue.find(seq =>
+                    String(seq.sequence || '').replace(/\s+/g, '').toUpperCase() === wanted);
+        } else if (pasted && !pasted.startsWith('>') && isGenBankAccession(pasted)) {
+            const bare = acc => String(acc || '').toUpperCase().replace(/\.\d+$/, '');
+            const accession = bare(pasted);
+            target = sequenceQueue.find(seq =>
+                bare(String(seq.name || '').trim().split(/\s+/)[0]) === accession);
+        }
+        if (!target) return;
+        sequenceQueue.forEach(seq => { if (seq !== target) delete seq.blast_query; });
+        target.blast_query = true;
+    }
+
+    // Alan 12/3/26 - Collect the NCBI half of a MycoMap BLAST search that was still running
+    // at MycoMap.org when its local hits were returned. Checks every 20 s for up to 10
+    // minutes; each check is one cheap status read until the results exist.
+    const MYCOMAP_NCBI_POLL_MS = 20000;
+    const MYCOMAP_NCBI_MAX_WAIT_MS = 10 * 60 * 1000;
+    let mycomapNcbiCollection = 0;
+    async function collectMycomapNcbiHits(resultId, minIdentity, maxSequences, localAdded) {
+        const collection = ++mycomapNcbiCollection;
+        const deadline = Date.now() + MYCOMAP_NCBI_MAX_WAIT_MS;
+        showStatus(`MycoMap BLAST added ${localAdded} local sequence${localAdded === 1 ? '' : 's'}. ` +
+            'NCBI results are still running at MycoMap.org and will be added to the queue when ready.', 'info');
+        while (Date.now() < deadline) {
+            await new Promise(resolve => setTimeout(resolve, MYCOMAP_NCBI_POLL_MS));
+            // A newer search replaced this one; its own collection takes over.
+            if (collection !== mycomapNcbiCollection) return;
+            let data = null;
+            let resp = null;
+            try {
+                const csrfToken = document.querySelector('meta[name="csrf-token"]').getAttribute('content');
+                resp = await fetchInBackground('/api/mycomap/blast', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json', 'X-CSRFToken': csrfToken},
+                    body: JSON.stringify({ncbi_result_id: resultId, min_identity: minIdentity,
+                                          max_sequences: maxSequences})
+                });
+                data = await resp.json();
+            } catch (_) {
+                continue;  // A network blip; MycoMap.org is still holding the search.
+            }
+            if (collection !== mycomapNcbiCollection) return;
+            if (resp.status === 429 || (resp.ok && data?.status === 'pending')) continue;
+            if (!resp.ok) {
+                showStatus(`MycoMap BLAST: the NCBI results could not be loaded (${data?.error || resp.status}). ` +
+                    'The local results are in the queue.', 'warning');
+                return;
+            }
+            const added = addSequences(Array.isArray(data.sequences) ? data.sequences : []);
+            mergeImportFilterDetails(data.import_filter_details);
+            const warnings = Array.isArray(data.warnings)
+                ? data.warnings.filter(warning => typeof warning === 'string') : [];
+            showStatus(`MycoMap BLAST NCBI results arrived: added ${added} new sequence${added === 1 ? '' : 's'} to the queue.` +
+                (warnings.length ? ` ${warnings.join(' ')}` : ''), warnings.length ? 'warning' : 'success');
+            return;
+        }
+        showStatus('MycoMap.org did not finish the NCBI half of the MycoMap BLAST search within 10 minutes; ' +
+            'only its local results were added. Use NCBI BLAST for GenBank hits.', 'warning');
     }
 
     Object.entries(blastSources).forEach(([source, config]) => {
@@ -3349,6 +3677,20 @@
             const records = parseFasta(trimmed);
             if (records.length !== 1) return null;
             sequence = records[0].sequence;
+            // Alan 12/3/26 - '>name GGGT...' on one line: the last word is the sequence
+            // (the server's _split_sequence_from_header_lines repairs the same shape),
+            // so hand BLAST the record with the DNA on its own line.
+            if (!sequence) {
+                const words = trimmed.slice(1).trim().split(/\s+/);
+                const last = words.pop() || '';
+                if (words.length && last.length >= 30 && /^[ACGTURYSWKMBDHVN]+$/i.test(last)) {
+                    sequence = last;
+                    const query = `>${words.join(' ')}\n${last}`;
+                    const minLength = source === 'mycomap_blast' ? 50 : 20;
+                    const maxLength = source === 'mycomap_blast' ? 20000 : Infinity;
+                    return last.length >= minLength && last.length <= maxLength ? query : null;
+                }
+            }
         }
         const collapsed = sequence.replace(/\s+/g, '');
         const minLength = source === 'mycomap_blast' ? 50 : 20;
@@ -3366,9 +3708,10 @@
 
     function updateAddSequencesButtonState() {
         const text = sequenceTextInput.value.trim();
-        const sequences = parseFasta(text);
-        const accessions = parseGenBankAccessions(text);
-        const isValid = sequences.some(seq => seq.sequence.length > 0) || accessions.length > 0;
+        // Alan 12/3/26 - Any non-empty text can be added: Add sends what the page cannot parse
+        // to /api/fasta/check, which fixes formatting with one reading or opens the repair
+        // dialog. Requiring parsed records hid both, e.g. for a name line pasted without its ">".
+        const isValid = text.length > 0;
         updateSequenceInputMeta('sequence_text');
 
         if (genbankLocationOption) {
@@ -3596,6 +3939,66 @@
         }
     });
 
+    // Alan 12/6/26 - The upload box said "drag and drop" but had no drop
+    // handlers, so a dropped FASTA fell through to the browser, which opened it
+    // in a tab (and a drop that missed the box navigated away, losing the
+    // queue). A file dropped anywhere on the page now goes through the same
+    // change handler as Click to upload.
+    (function setupFileDrop() {
+        const input = document.getElementById('sequence_file');
+        const zone = input ? input.closest('.upload-dropzone') : null;
+        if (!input || !zone) return;
+        const UPLOAD_EXT = /\.(fa|fasta|fas|fna|ffn|txt)$/i;
+        const carriesFiles = e => Array.from(e.dataTransfer?.types || []).includes('Files');
+
+        let zoneDepth = 0;
+        const setHighlight = on => zone.classList.toggle('is-dragover', on);
+
+        document.addEventListener('dragover', e => {
+            if (!carriesFiles(e)) return;
+            e.preventDefault();
+            e.dataTransfer.dropEffect = 'copy';
+        });
+        zone.addEventListener('dragenter', e => {
+            if (!carriesFiles(e)) return;
+            zoneDepth += 1;
+            setHighlight(true);
+        });
+        zone.addEventListener('dragleave', () => {
+            zoneDepth = Math.max(0, zoneDepth - 1);
+            if (zoneDepth === 0) setHighlight(false);
+        });
+        document.addEventListener('dragend', () => { zoneDepth = 0; setHighlight(false); });
+
+        document.addEventListener('drop', e => {
+            if (!carriesFiles(e)) return;
+            e.preventDefault();
+            zoneDepth = 0;
+            setHighlight(false);
+            const files = Array.from(e.dataTransfer.files || []);
+            if (files.length === 0) return;
+            const file = files[0];
+            const looksLikeText = UPLOAD_EXT.test(file.name) || (file.type || '').startsWith('text/');
+            if (!looksLikeText) {
+                showStatus(`"${file.name}" is not a FASTA file. Drop a .fasta, .fa, .fna or .txt file.`, 'error');
+                return;
+            }
+            if (typeof window.openImportSection === 'function') window.openImportSection('upload');
+            try {
+                const transfer = new DataTransfer();
+                transfer.items.add(file);
+                input.files = transfer.files;
+            } catch (err) {
+                showStatus('This browser cannot take a dropped file here. Use Click to upload instead.', 'error');
+                return;
+            }
+            input.dispatchEvent(new Event('change'));
+            if (files.length > 1) {
+                showStatus(`Using "${file.name}"; drop one file at a time.`, 'info');
+            }
+        });
+    })();
+
     document.getElementById('add_file_btn').addEventListener('click', () => {
         if (fileSequences.length > 0) {
             const added = addSequences(fileSequences);
@@ -3657,7 +4060,9 @@
         }
         for (const [id, messages] of [
             ['fasta-repair-issues', isAccessionList ? [] : (checked.issues || []).map(issue => issue.message)],
-            ['fasta-repair-changes', isAccessionList ? [] : (checked.repair?.changes || ['No formatting repair is available.'])],
+            // A different file format (SVG, PDF, Newick, ...) is named in the issue; no repair applies.
+            ['fasta-repair-changes', isAccessionList || checked.issues?.[0]?.code === 'not_fasta' ? []
+                : (checked.repair?.changes || ['No formatting repair is available.'])],
         ]) {
             const list = document.getElementById(id);
             list.replaceChildren();
@@ -3840,7 +4245,8 @@
     }
 
     function checkMycomapState() {
-        const isValid = isValidMycomapUrl(mycomapUrlInput.value.trim());
+        const mycomapValue = mycomapUrlInput.value.trim();
+        const isValid = isValidMycomapUrl(mycomapValue) || isMycomapSequenceUrl(mycomapValue);
         updateButtonVisuals(fetchMycomapBtn, isValid);
         updateButtonVisuals(mycomapQuickTreeBtn, isValid);
         const queueQuickTreeBtn = document.getElementById('quick_tree_btn');
@@ -3878,7 +4284,68 @@
     }
     mycomapRebuildNcbiCheckbox?.addEventListener('change', updateMycomapRefreshOptions);
     updateMycomapRefreshOptions();
-    checkMycomapState();
+
+    // Alan 12/6/26 - Default the refresh hit limits to the number of hits the
+    // MycoBLAST result already holds, so a refresh does not silently shrink it
+    // to a fixed 50/100. Runs once per pasted result link; the user can still
+    // change the numbers afterwards. A lookup failure leaves the boxes alone.
+    const mycomapRefreshCountsNote = document.getElementById('mycomap_refresh_counts_note');
+    let mycomapHitCountsUrl = '';
+    let mycomapHitCountsPromise = null;
+    let mycomapHitCountsTimer = null;
+    function prefillMycomapHitCounts(url) {
+        if (!url || url === mycomapHitCountsUrl) return mycomapHitCountsPromise;
+        mycomapHitCountsUrl = url;
+        const csrfToken = document.querySelector('meta[name="csrf-token"]')?.getAttribute('content') || '';
+        mycomapHitCountsPromise = fetch('/api/mycomap/hit-counts', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json', 'X-CSRFToken': csrfToken},
+            body: JSON.stringify({url})
+        }).then(resp => resp.ok ? resp.json() : null).then(data => {
+            if (url !== mycomapHitCountsUrl) return;
+            const counts = (data && data.counts) || {};
+            const parts = [];
+            const apply = (input, value, label) => {
+                const n = parseInt(value, 10);
+                if (!input || !Number.isFinite(n) || n < 1) return;
+                input.value = String(Math.min(500, n));
+                parts.push(`${input.value} ${label}`);
+            };
+            apply(mycomapRefreshLocalLimitInput, counts.local, 'local');
+            apply(mycomapRefreshNcbiLimitInput, counts.ncbi, 'NCBI');
+            if (mycomapRefreshCountsNote) {
+                mycomapRefreshCountsNote.hidden = !parts.length;
+                mycomapRefreshCountsNote.textContent = parts.length
+                    ? `Hit counts set to match this MycoBLAST result (${parts.join(', ')} hits). Change them to ask for more or fewer.`
+                    : '';
+            }
+        }).catch(() => {});
+        return mycomapHitCountsPromise;
+    }
+    function scheduleMycomapHitCounts() {
+        clearTimeout(mycomapHitCountsTimer);
+        const url = normalizeMycomapUrl(mycomapUrlInput.value.trim()).url;
+        if (!isValidMycomapUrl(url) || isMycomapSequenceUrl(url)) return;
+        mycomapHitCountsTimer = setTimeout(() => prefillMycomapHitCounts(url), 500);
+    }
+    mycomapUrlInput.addEventListener('input', scheduleMycomapHitCounts);
+
+    // Alan 12/6/26 - Stop button for a running refresh. It stops the wait here
+    // (the rerun already sent to MycoMap cannot be recalled) and puts the form
+    // back so the hit counts can be changed and the import started again.
+    const mycomapRefreshStopBtn = document.getElementById('mycomap_refresh_stop_btn');
+    let mycomapRefreshStopRequested = false;
+    let mycomapRefreshWake = null;
+    mycomapRefreshStopBtn?.addEventListener('click', () => {
+        mycomapRefreshStopRequested = true;
+        mycomapRefreshStopBtn.disabled = true;
+        if (mycomapRefreshWake) mycomapRefreshWake();
+    });
+    function mycomapRefreshStoppedError() {
+        const err = expectedError('Stopped waiting for the MycoMap BLAST refresh. Change the hit counts if you like, then fetch again.');
+        err.mycomapStopped = true;
+        return err;
+    }
 
     // Alan 11/18/26 - Mirror of normalize_mycomap_url() in app/services/mycomap_service.py.
     // A MycoMap link is repaired rather than rejected when the repair has one reading:
@@ -3889,7 +4356,12 @@
     // index.php links carry the id there. Returns { url, fixes }.
     const MYCOMAP_LEADING_JUNK = '"\'<([{`“‘';
     const MYCOMAP_TRAILING_JUNK = '"\'>)]}`”’.,;:!?';
-    const MYCOMAP_ORG_RESULT_PATH_RE = /^\/(?:mycoblast\/\d+|(?:admin\/)?blast-results\/\d{1,12}(?:\/\d+)?)\/?$/;
+    const MYCOMAP_ORG_RESULT_PATH_RE = /^\/(?:mycoblast\/\d+|sequences\/\d+|(?:admin\/)?blast-results\/\d{1,12}(?:\/\d+)?)\/?$/;
+    // This first check has to run after the three constants above. When the browser
+    // restores a link into the MycoMap box (reload, back, a reopened tab) the check
+    // reaches normalizeMycomapUrl(), and reading a const before its declaration
+    // throws, which stopped the rest of this script (2026-11-19, iPhone Safari).
+    checkMycomapState();
     function normalizeMycomapUrl(raw) {
         const original = String(raw || '').trim();
         let url = original;
@@ -3970,6 +4442,20 @@
     function isMycomapSequenceUrl(url) {
         if (!url) return false;
         const trimmed = url.trim();
+        // Alan 12/8/26 - A MycoMap.org sequence page (/sequences/<id>) is one sequence
+        // too. Imported as the BLAST run on it, /sequences/909151 brought in 50 hits.
+        // Mirrors parse_mycomap_org_sequence_url() in mycomap_service.py.
+        try {
+            const repaired = new URL(normalizeMycomapUrl(trimmed).url);
+            if (['mycomap.org', 'www.mycomap.org'].includes(repaired.hostname.toLowerCase())) {
+                return repaired.protocol === 'https:'
+                    && !repaired.username && !repaired.password && !repaired.port
+                    && !repaired.search && !repaired.hash
+                    && /^\/sequences\/0*[1-9]\d{0,11}\/?$/.test(repaired.pathname);
+            }
+        } catch (err) {
+            return false;
+        }
         if (!/^https?:\/\/(www\.)?mycomap\.com\//i.test(trimmed)) return false;
         let path = '';
         try {
@@ -4092,6 +4578,9 @@
             case 'observation_zero':
                 return 'That link has no observation or sequence number. Open the sequence on MycoMap.org and paste the link of its BLAST results.';
             case 'org_unsupported_path':
+                if (/^\/find-specimen(?:\/|$)/.test(diagnostics.path_prefix || '')) {
+                    return `That is a MycoMap.org specimen search, not a result. Open the specimen from the search, then its sequence's BLAST results, and paste that link, such as ${examples}.`;
+                }
                 return `Dikarya cannot import that MycoMap.org page (${pathShape}). Open the sequence's BLAST results and paste that link, such as ${examples}.`;
             default:
                 return 'That mycomap.com page is not a BLAST search. Use the URL of its BLAST Search page (https://mycomap.com/genetics/blast-search/r...), a sequence record page from https://mycomap.com/genetics/sequences/, or a MycoMap.org result link such as ' + examples + '.';
@@ -4142,6 +4631,24 @@
     // Throws on failure; a rerun MycoMap declined comes back as a warning and the import
     // proceeds on the saved results.
     async function refreshMycomapBlastBeforeImport(url) {
+        if (mycomapHitCountsPromise && url === mycomapHitCountsUrl) {
+            // A fetch clicked right after pasting must not race the prefill.
+            await Promise.race([mycomapHitCountsPromise, new Promise(r => setTimeout(r, 8000))]);
+        }
+        mycomapRefreshStopRequested = false;
+        if (mycomapRefreshStopBtn) {
+            mycomapRefreshStopBtn.disabled = false;
+            mycomapRefreshStopBtn.hidden = false;
+        }
+        try {
+            return await runMycomapBlastRefresh(url);
+        } finally {
+            mycomapRefreshWake = null;
+            if (mycomapRefreshStopBtn) mycomapRefreshStopBtn.hidden = true;
+        }
+    }
+
+    async function runMycomapBlastRefresh(url) {
         const rebuildNcbi = Boolean(mycomapRebuildNcbiCheckbox?.checked);
         const requestedLocalHits = Math.max(
             1,
@@ -4179,6 +4686,7 @@
         if (!startResp.ok) {
             throw httpError(startResp, startData.error || 'Failed to start the MycoMap BLAST refresh');
         }
+        if (mycomapRefreshStopRequested) throw mycomapRefreshStoppedError();
         // Alan 10/8/26 - A local rerun usually finishes in 3-4 s and the worker checks
         // it every second early on, so poll every second for the first 15 s, then every
         // 3 s (5 s while an NCBI rebuild runs); a slow one falls back to the worker's
@@ -4193,7 +4701,12 @@
         );
         let announcedLocalDone = false;
         for (let attempt = 0; Date.now() < deadline; attempt++) {
-            await new Promise(resolve => setTimeout(resolve, pollDelayMs(attempt)));
+            if (mycomapRefreshStopRequested) throw mycomapRefreshStoppedError();
+            await new Promise(resolve => {
+                mycomapRefreshWake = resolve;
+                setTimeout(resolve, pollDelayMs(attempt));
+            });
+            if (mycomapRefreshStopRequested) throw mycomapRefreshStoppedError();
             let statusData = null;
             try {
                 const statusResp = await fetch(`/api/mycomap/refresh/${encodeURIComponent(startData.job_id)}`);
@@ -4315,6 +4828,11 @@
                 refreshWarnings = refreshResult.warnings;
                 refreshSummary = describeMycomapRefresh(refreshResult.refreshedSources);
             } catch (e) {
+                if (e && e.mycomapStopped) {
+                    showStatus(e.message, 'info', 10000);
+                    mycomapRefreshLocalLimitInput?.focus();
+                    return false;
+                }
                 reportWorkflowFailure('tree_builder.mycomap_refresh', e);
                 showStatus('MycoMap BLAST refresh error: ' + e.message, 'error');
                 return false;
@@ -4460,7 +4978,7 @@
 
         try {
             const csrfToken = document.querySelector('meta[name="csrf-token"]').getAttribute('content');
-            const resp = await fetch('/api/job', {
+            const resp = await fetchJobSubmission({
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json',
@@ -4702,7 +5220,75 @@
         inaturalistUseTaxonSearchBtn.classList.toggle('hidden', !usable);
     }
 
+    // Alan 12/7/26 - An observation with no DNA field on iNaturalist can still
+    // be built from MycoMap.org. When MycoMap.org holds several sequences for
+    // it, the preview lists them and the chosen sequence_id goes with the
+    // create request as mycomap_org_sequence_id.
+    const inaturalistMycomapOrgChoices = document.getElementById('inaturalist_mycomap_org_choices');
+    let selectedInaturalistMycomapOrgSequenceId = null;
+
+    function renderInaturalistMycomapOrgChoices(preview) {
+        selectedInaturalistMycomapOrgSequenceId = null;
+        if (!inaturalistMycomapOrgChoices) return;
+        inaturalistMycomapOrgChoices
+            .querySelectorAll('label')
+            .forEach((node) => node.remove());
+        const sequences = preview && preview.needs_mycomap_org_choice
+            ? (preview.mycomap_org_sequences || [])
+            : [];
+        inaturalistMycomapOrgChoices.classList.toggle('hidden', !sequences.length);
+        sequences.forEach((item) => {
+            const sequenceId = String(item.sequence_id || '');
+            if (!/^\d{1,12}$/.test(sequenceId)) return;
+            const label = document.createElement('label');
+            label.className = 'flex items-start gap-3 p-2 rounded-lg border border-gray-200 dark:border-gray-700 cursor-pointer hover:border-journal-gold';
+            const radio = document.createElement('input');
+            radio.type = 'radio';
+            radio.name = 'inaturalist_mycomap_org_sequence';
+            radio.value = sequenceId;
+            radio.className = 'mt-1 w-4 h-4 text-journal-gold bg-white dark:bg-journal-dark border-gray-300 dark:border-gray-600 focus:ring-journal-gold';
+            radio.addEventListener('change', () => {
+                if (radio.checked) {
+                    selectedInaturalistMycomapOrgSequenceId = sequenceId;
+                    updateInaturalistTreeButtonForInput();
+                }
+            });
+            const text = document.createElement('span');
+            text.className = 'min-w-0';
+            const title = document.createElement('span');
+            title.className = 'block text-sm font-medium text-journal-dark dark:text-gray-100 break-all';
+            title.textContent = item.title || item.name || `Sequence ${sequenceId}`;
+            const detail = document.createElement('span');
+            detail.className = 'block mt-0.5 text-xs text-gray-600 dark:text-gray-300';
+            const parts = [];
+            if (item.name && item.title) parts.push(item.name);
+            if (item.length) parts.push(`${item.length} bp`);
+            parts.push(`sequence ${sequenceId}`);
+            detail.textContent = parts.join(' · ') + ' · ';
+            let safeUrl = '';
+            try {
+                const parsed = new URL(String(item.url || ''));
+                if (parsed.protocol === 'https:' && parsed.hostname === 'mycomap.org') safeUrl = parsed.href;
+            } catch (e) {
+                safeUrl = '';
+            }
+            if (safeUrl) {
+                const link = document.createElement('a');
+                link.href = safeUrl;
+                link.target = '_blank';
+                link.rel = 'noopener noreferrer';
+                link.className = 'underline hover:text-journal-gold';
+                link.textContent = 'BLAST results';
+                detail.appendChild(link);
+            }
+            text.append(title, detail);
+            label.append(radio, text);
+            inaturalistMycomapOrgChoices.appendChild(label);
+        });
+    }
+
     function clearInaturalistTreePreview() {
+        renderInaturalistMycomapOrgChoices(null);
         currentInaturalistTreePreview = null;
         currentInaturalistTreePreviewInput = '';
         currentInaturalistTreeResolvedType = null;
@@ -4779,6 +5365,14 @@
             return;
         }
         inaturalistTreeBtn.disabled = false;
+        if (previewMatches && currentInaturalistTreePreview.needs_mycomap_org_choice) {
+            const chosen = Boolean(selectedInaturalistMycomapOrgSequenceId);
+            inaturalistTreeBtn.disabled = !chosen;
+            inaturalistTreeBtn.innerHTML = chosen
+                ? '<i class="fas fa-tree mr-2"></i> Build Tree from Chosen Sequence'
+                : '<i class="fas fa-tree mr-2"></i> Choose a MycoMap.org Sequence';
+            return;
+        }
         if (previewMatches) {
             const type = currentInaturalistTreePreview.type;
             const count = Number(currentInaturalistTreePreview.eligible_tree_count || 0);
@@ -4892,6 +5486,7 @@
                 data.type === 'single_observation' ? data.phylogenetic_tree_url : ''
             );
             setInaturalistTaxonSearch(data.type === 'not_found' ? data.taxon_hint : null);
+            renderInaturalistMycomapOrgChoices(data);
             if (data.type === 'ambiguous' && inaturalistTreeChoices) {
                 inaturalistTreeChoices.classList.remove('hidden');
             }
@@ -4903,6 +5498,7 @@
         } catch (e) {
             currentInaturalistTreePreview = null;
             currentInaturalistTreePreviewInput = '';
+            renderInaturalistMycomapOrgChoices(null);
             reportWorkflowFailure('tree_builder.inaturalist_preview', e);
             setInaturalistTreePreviewMessage(e.message, 'error');
             setInaturalistExistingTreeLink('');
@@ -5370,6 +5966,11 @@
                 preview = await previewInaturalistTreeInput();
                 if (!preview) return;
             }
+            if (preview?.needs_mycomap_org_choice && !selectedInaturalistMycomapOrgSequenceId) {
+                showStatus('Choose which MycoMap.org sequence to build the tree from.', 'info');
+                updateInaturalistTreeButtonForInput();
+                return;
+            }
             if (!numericOrObservationUrl && (!preview || preview.type === 'ambiguous' || preview.type === 'not_found')) {
                 await previewInaturalistTreeInput();
                 return;
@@ -5455,6 +6056,9 @@
                         mycomap_local_limit: localBlastLimit,
                         mycomap_ncbi_limit: ncbiBlastLimit
                     };
+                if (!isBatch && preview?.needs_mycomap_org_choice && selectedInaturalistMycomapOrgSequenceId) {
+                    payload.mycomap_org_sequence_id = selectedInaturalistMycomapOrgSequenceId;
+                }
                 const resp = await fetch(endpoint, {
                     method: 'POST',
                     headers: {
@@ -5921,7 +6525,7 @@
 
         try {
             const csrfToken = document.querySelector('meta[name="csrf-token"]').getAttribute('content');
-            const resp = await fetch('/api/job', {
+            const resp = await fetchJobSubmission({
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json',
@@ -6605,7 +7209,7 @@
 
         try {
             const csrfToken = document.querySelector('meta[name="csrf-token"]').getAttribute('content');
-            const resp = await fetch('/api/job', {
+            const resp = await fetchJobSubmission({
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json',
@@ -6772,12 +7376,15 @@
                 query_cover: seq.query_cover ?? null,
                 subject_cover: seq.subject_cover ?? null,
                 identity: seq.identity ?? null,
-                blast_metrics_available: hasMetrics
+                blast_metrics_available: hasMetrics,
+                // Alan 12/3/26 - Marks the BLAST query, which the tree makes its sequence of interest.
+                ...(seq.blast_query === true ? {blast_query: true} : {})
             };
         });
         return metadata.some(item => item.location)
             ? metadata
-            : metadata.filter(item => item.blast_metrics_available || item.source || item.hit_source);
+            : metadata.filter(item => item.blast_metrics_available || item.source || item.hit_source
+                || item.blast_query);
     }
 
     // =========================================================================

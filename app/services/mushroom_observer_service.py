@@ -1013,6 +1013,19 @@ def prepare_tree_job(preparation: Dict[str, Any], *, defer_after_ncbi_rerun: boo
             except OrgResultError as exc:
                 raise _mycomap_org_error(exc, status=502) from exc
             except MycoMapRerunError as exc:
+                from app.services.mycomap_service import (
+                    MycoMapComUnavailable, describe_mycomap_com_outage,
+                )
+                if isinstance(exc, MycoMapComUnavailable):
+                    # Not answering is an outage, not a refusal: wait it out.
+                    situation = describe_mycomap_com_outage(exc.http_status) + "."
+                    raise MushroomObserverError(
+                        f"{situation} Nothing was changed; rebuild this tree once "
+                        "MycoMap is back.",
+                        status=503,
+                        details={"mycomap_unavailable": True,
+                                 "mycomap_unavailable_message": situation},
+                    ) from exc
                 raise MushroomObserverError(str(exc), status=502)
             details["auto_created"] = False
             details["reused_from_sequence_notes"] = bool(notes_blast_id)

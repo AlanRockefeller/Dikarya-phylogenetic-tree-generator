@@ -596,6 +596,28 @@ _CREDENTIAL_RES = (
 TELEMETRY_MAX_LENGTH = 2000
 
 
+def sanitize_log_text(value, max_length: int = 1000) -> str:
+    """Make user-submitted text safe to put on one log line, keeping it readable.
+
+    Alan 12/7/26 - Submitted text (labels, tip names, search terms, validation
+    messages that quote them) may be logged when it helps troubleshooting: only
+    the site owner reads these logs. What this still removes is what is unsafe
+    rather than private: control characters and line breaks, so a value cannot
+    forge a log line, and credentials, which are secrets wherever they appear.
+    Unlike sanitize_telemetry_text() it keeps query strings and nucleotide text.
+    """
+    text = "" if value is None else str(value)
+    text = _CONTROL_RE.sub("", text)
+    text = _WHITESPACE_RE.sub(" ", text)
+    text = _JWT_RE.sub("<redacted-jwt>", text)
+    for pattern, replacement in _CREDENTIAL_RES:
+        text = pattern.sub(replacement, text)
+    text = text.strip()
+    if len(text) > max_length:
+        text = text[:max_length] + f"...<+{len(text) - max_length} chars>"
+    return text
+
+
 def sanitize_telemetry_text(value, max_length: int = TELEMETRY_MAX_LENGTH) -> str:
     """Return a bounded, credential-free, sequence-free version of client text.
 

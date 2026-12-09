@@ -250,3 +250,48 @@ def test_checker_returns_the_automatic_repair_and_archives_nothing(archive):
     assert result["auto_repair"]["sequence"] == ">one\nACGT\n>two\nTTTT\n"
     assert result["diagnostic_id"] is None
     assert not archive.exists() or not snapshots(archive)
+
+
+# Shaped like the viewer's export: icon-font CSS fills the first ~7 kB, so no
+# tag closes until long after the start.
+SVG_EXPORT = ('<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100">'
+              '<defs><style type="text/css">'
+              + ".fa-circle::before { content: \"\uf111\"; }\n" * 300 +
+              '</style></defs><g><text x="0" y="0">Inocybe sp.</text>\n<text x="0" y="12">'
+              'support &lt; 50</text></g>\n<g><path d="M0 0L10 10"/></g></svg>\n')
+
+
+@pytest.mark.parametrize("raw, fmt", [
+    (SVG_EXPORT, "svg"),
+    ("<!DOCTYPE html>\n<html><body>ACGT</body></html>", "html"),
+    ("%PDF-1.7\n%\u00e2\u00e3\n1 0 obj", "pdf"),
+    ("PK\x03\x04\x14\x00\x06\x00word/document.xml", "binary"),
+    ("((Carassius_carassius,Carassius)Cyprininae,Danio);\n", "newick"),
+    ("#NEXUS\nbegin data;\nmatrix\nA ACGT\n;\nend;\n", "nexus"),
+    ("2 4\nsample_1  ACGT\nsample_2  ACGA\n", "phylip"),
+    ("LOCUS       AB123456  600 bp    DNA     linear   PLN\n", "genbank_flatfile"),
+    ("     Alignment: C:\\x.txt\n   ....|....| ....|....|\nA  ACGTACGTAC\n", "alignment_printout"),
+    ("https://dikarya.us/job/wz7l/view", "url"),
+])
+def test_another_file_format_is_named_and_never_repaired(archive, raw, fmt):
+    from app.api import routes
+    analysis = analyze_dna_fasta(raw)
+    assert [issue["code"] for issue in analysis["issues"]] == ["not_fasta"]
+    assert analysis["issues"][0]["format"] == fmt
+    app = Flask(__name__)
+    with app.test_request_context("/api/fasta/check", method="POST", json={"sequence": raw}):
+        result = undecorated(routes.check_fasta_input)().get_json()
+    assert result["repair"] is None and result["auto_repair"] is None
+    assert result["issues"][0]["code"] == "not_fasta"
+    assert snapshots(archive)[0]["sequence"] == raw
+
+
+@pytest.mark.parametrize("raw", [
+    ">one\nACGT\n",
+    "<Inocybe sp>\nACGTACGTACGTACGTACGTACG\n",   # a header that lost its '>'
+    "notes\n>one\nACGT\n",                        # stray line before real FASTA
+    "(sample 1)\nACGTACGTACGTACGTACGT\n",
+])
+def test_fasta_shaped_input_is_not_called_another_format(raw):
+    from app.services.fasta_utils import detect_non_fasta_format
+    assert detect_non_fasta_format(raw) is None

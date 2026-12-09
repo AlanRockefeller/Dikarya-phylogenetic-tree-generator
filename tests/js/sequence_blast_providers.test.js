@@ -242,3 +242,26 @@ test('known MycoMap refusal disables both entry points and keeps NCBI available'
     await h.run("runBlastSearch('mycomap_blast')");
     assert.equal(h.calls.length, 0);
 });
+
+test('MycoMap search still running NCBI queues local hits now and NCBI hits when they arrive', async () => {
+    const local = { name: 'MycoMap#1 local hit', sequence: DNA, hit_source: 'local' };
+    const ncbi = { name: 'OP739129 ncbi hit', sequence: DNA, hit_source: 'ncbi' };
+    const h = harness(attempt => [
+        response({ sequences: [local], ncbi_pending: true, ncbi_result_id: '743893',
+            mycomap_blast_url: 'https://mycomap.org/mycoblast/743893' }),
+        response({ status: 'pending', ncbi_pending: true, ncbi_result_id: '743893' }),
+        response({ status: 'success', sequences: [ncbi], ncbi_pending: false }),
+    ][attempt - 1]);
+    h.run('setTimeout = fn => fn();');
+    h.nodes.mycomap_blast_min_identity.value = '95';
+    await h.input('mycomap_blast_query', DNA);
+    await h.nodes.mycomap_blast_btn.click();
+    for (let i = 0; i < 20 && h.calls.length < 3; i += 1) await new Promise(resolve => setImmediate(resolve));
+    for (let i = 0; i < 5; i += 1) await new Promise(resolve => setImmediate(resolve));
+    assert.equal(h.calls.length, 3);
+    assert.deepEqual(h.calls[1].body, { ncbi_result_id: '743893', min_identity: '95', max_sequences: '50' });
+    assert.deepEqual(h.queue.map(seq => seq.hit_source), ['local', 'ncbi']);
+    assert.match(h.statuses.at(-1).message, /NCBI results arrived: added 1 new sequence/);
+    // Collecting the NCBI half never holds the one-search-at-a-time guard.
+    assert.equal(h.run('blastRunning'), false);
+});

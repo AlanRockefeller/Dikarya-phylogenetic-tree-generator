@@ -496,7 +496,12 @@ def analyze_observations(observations: List[Dict]) -> Dict:
     
     for obs in observations:
         dna_value = get_field_value(obs, 'DNA Barcode ITS')
-        
+        # Alan 11/29/26 - Fall back to iNaturalist's generic "DNA Barcode"
+        # field when the ITS field holds no usable DNA (see
+        # inaturalist_tree_service.observation_barcode_value).
+        if not (dna_value and clean_dna_sequence(dna_value)):
+            dna_value = get_field_value(obs, 'DNA Barcode') or dna_value
+
         if dna_value:
             # Clean the DNA and check if it's valid
             cleaned = clean_dna_sequence(dna_value)

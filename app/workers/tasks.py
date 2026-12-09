@@ -1267,7 +1267,13 @@ def _defer_for_inat_rate_limit(job, job_id: str, exc: Exception) -> Optional[Ret
         meta_key, limit = "mycomap_unavailable_deferrals", MYCOMAP_UNAVAILABLE_MAX_DEFERRALS
         wait_seconds = MYCOMAP_UNAVAILABLE_DEFER_SECONDS + random.randint(0, 30)
         service, detail, reason = (
-            "MycoMap", "MycoMap is not answering right now.", "mycomap_unavailable",
+            "MycoMap",
+            # Which site is down and how, when the preparation could tell
+            # (e.g. "MycoMap.com is not responding (Cloudflare error 522 ...),
+            # and MycoMap.org is down for maintenance right now.").
+            str(details.get("mycomap_unavailable_message") or "").strip()
+            or "MycoMap is not answering right now.",
+            "mycomap_unavailable",
         )
     elif cooldown > 0:
         meta_key, limit = "inat_cooldown_waits", INAT_COOLDOWN_MAX_WAITS
@@ -1565,6 +1571,9 @@ def run_phylo_job(job_params: dict) -> dict:
                                 # Each deferred poll re-enters here; reuse this
                                 # job's own copy of the observation between polls.
                                 observation_reuse_owner=job_id,
+                                mycomap_org_sequence_id=tree_preparation.get(
+                                    "mycomap_org_sequence_id"
+                                ),
                             )
                     except PreparationError as exc:
                         deferral = _defer_for_inat_rate_limit(job, job_id, exc)
@@ -2104,14 +2113,41 @@ def run_phylo_job(job_params: dict) -> dict:
                         json.dump(blast_result, f, indent=2)
 
                     fasta_path = blast_result.get("fasta_path")
-                    if fasta_path:
-                        with open(fasta_path, "r") as src, open(job_dir / "blast" / "blast_sequences.fasta", "w") as dst:
-                            dst.write(src.read())
-                        with open(fasta_path, "r") as src:
-                            input_raw_path.write_text(src.read(), encoding="utf-8")
-                        logger.info(f"Replaced input FASTA with BLAST-expanded dataset from {fasta_path}")
-                    
                     hit_count = blast_result.get("sequence_count", 0)
+                    if fasta_path:
+                        with open(fasta_path, "r") as src:
+                            hits_fasta = src.read()
+                        (job_dir / "blast" / "blast_sequences.fasta").write_text(
+                            hits_fasta, encoding="utf-8"
+                        )
+                        # Zero hits (fresh or cached as an empty .fasta): one
+                        # sequence cannot make a tree, so fail here, at BLAST,
+                        # with a message the user can act on.
+                        if not hit_count or fasta_record_count(hits_fasta) == 0:
+                            raise ValueError(
+                                "BLAST found no similar sequences in GenBank for "
+                                "this query, so there is nothing to build a tree "
+                                "with. Check that the sequence is DNA and long "
+                                "enough to search (short fragments rarely match), "
+                                "or add related sequences yourself and submit "
+                                "them together."
+                            )
+                        if input_type == "accession_list":
+                            # blast_from_accessions already merged the query
+                            # accessions into the cached set.
+                            merged_fasta = hits_fasta
+                        else:
+                            # The cache file is shared by query hash, so the
+                            # user's own record is added here, first, rather
+                            # than written into the cache. Exact-duplicate
+                            # cleanup keeps the first copy, i.e. the user's.
+                            merged_fasta = sequence.rstrip("\n") + "\n" + hits_fasta
+                        input_raw_path.write_text(merged_fasta, encoding="utf-8")
+                        logger.info(
+                            "Expanded input FASTA with %s BLAST hit(s) from %s",
+                            hit_count, fasta_path,
+                        )
+
                     blast_detail = f"BLAST complete: {hit_count} related sequences found"
                     publish_step_done(job_id, STEP_BLAST, blast_detail)
                     update_step_meta(job, STEP_BLAST, {"state": STATE_DONE, "detail": blast_detail})
@@ -2131,7 +2167,12 @@ def run_phylo_job(job_params: dict) -> dict:
 
             # Final guard: alignment requires input_raw.fasta
             if not input_raw_path.exists() or input_raw_path.stat().st_size == 0:
-                raise FileNotFoundError(f"Missing or empty input FASTA: {input_raw_path}")
+                logger.error("Missing or empty input FASTA: %s", input_raw_path)
+                raise FileNotFoundError(
+                    "This job's input sequences were missing or empty when "
+                    "processing started. Return to Tree Builder and submit the "
+                    "sequences again. If this repeats, report the job ID."
+                )
 
             # After input is finalized: ensure enough sequences to build alignment/tree
             final_fasta = input_raw_path.read_text(encoding="utf-8", errors="replace")
@@ -2623,7 +2664,26 @@ def run_phylo_job(job_params: dict) -> dict:
 
             require_valid_pipeline_outputs(job_dir, job_params, logger)
 
-            tree_detail = f"Tree built using {_tree_method_display(tree_method)}"
+            # Alan 12/3/26 - A tree built from a Tree Builder BLAST search treats the
+            # searched sequence as its sequence of interest. Never fails the job.
+            try:
+                from app.services.tree_edit_service import (
+                    apply_blast_query_sequence_of_interest,
+                )
+                blast_query_tip = apply_blast_query_sequence_of_interest(
+                    job_dir, job_params.get("sequence_metadata"),
+                )
+                if blast_query_tip:
+                    logger.info("event=job.blast_query_sequence_of_interest set=true")
+            except Exception as exc:
+                from app.services.log_context import log_degradation
+                log_degradation(
+                    logger, "blast_query_soi_failed",
+                    "Tree built, but its BLAST query could not be made the sequence of interest",
+                    exception=type(exc).__name__,
+                )
+
+            tree_detail =f"Tree built using {_tree_method_display(tree_method)}"
             publish_step_done(job_id, STEP_TREE, tree_detail)
             update_step_meta(job, STEP_TREE, {"state": STATE_DONE, "detail": tree_detail})
 
