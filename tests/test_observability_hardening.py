@@ -1729,3 +1729,11 @@ def test_telemetry_redacts_quoted_credential_longer_than_the_limit():
 
     out = sanitize_telemetry_text('{"password": "' + "leakme" * 100 + '"}', 500)
     assert "leakme" not in out
+
+
+@pytest.mark.parametrize("sanitizer_name", ["sanitize_log_text", "sanitize_telemetry_text"])
+def test_sanitizers_redact_after_encoded_query_delimiter(sanitizer_name):
+    from app.services import log_context
+
+    out = getattr(log_context, sanitizer_name)("/x%3fpassword%3dhunter2&code%3dabc")
+    assert "hunter2" not in out and "abc" not in out

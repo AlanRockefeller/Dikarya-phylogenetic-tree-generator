@@ -625,9 +625,10 @@ def is_credential_name(name) -> bool:
     return bool(_CREDENTIAL_KEY_RE.fullmatch(str(name or "").strip()))
 
 
-# Percent-escapes of letters, digits and the key/value separators are decoded
-# before the credential rules run, so "pass%77ord=hunter2" or
-# "password%3Dhunter2" cannot slip a secret past them. Other escapes stay as
+# Percent-escapes of letters, digits, the key/value separators and the query
+# delimiters are decoded before the credential rules run, so
+# "pass%77ord=hunter2", "password%3Dhunter2" or "x%3fpassword%3dhunter2" (where
+# a kept "%3f" glued "f" onto the key) cannot slip a secret past them. Other escapes stay as
 # they are, so the logged text still shows what was sent.
 _PERCENT_SAFE_RE = re.compile(r"%([0-9A-Fa-f]{2})")
 
@@ -635,7 +636,7 @@ _PERCENT_SAFE_RE = re.compile(r"%([0-9A-Fa-f]{2})")
 def _decode_safe_percent_escapes(text: str) -> str:
     def _decode(match):
         char = chr(int(match.group(1), 16))
-        return char if (char.isascii() and (char.isalnum() or char in "=:_-")) else match.group(0)
+        return char if (char.isascii() and (char.isalnum() or char in "=:_-?&;#")) else match.group(0)
     return _PERCENT_SAFE_RE.sub(_decode, text) if "%" in text else text
 
 
