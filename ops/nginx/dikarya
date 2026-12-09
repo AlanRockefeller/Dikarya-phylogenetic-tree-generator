@@ -212,12 +212,12 @@ server {
         internal;
         alias /var/www/dikarya/app/static/errors/unavailable_v1.json;
         default_type application/json;
-        # The v1 Error schema requires request_id: fill in nginx's own id,
-        # the same one proxied upstream as X-Request-ID.
+        # The v1 Error schema requires request_id: fill in nginx's own
+        # per-request id (Gunicorn never answered, so it has none). No
+        # add_header here -- see above.
         sub_filter '"request_id": ""' '"request_id": "$request_id"';
         sub_filter_types application/json;
         sub_filter_once on;
-        add_header X-Request-Id $request_id always;
     }
 
     location /static/ {
