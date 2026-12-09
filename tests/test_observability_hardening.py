@@ -1684,3 +1684,14 @@ def test_worker_lifecycle_ignores_stale_starts_outside_the_window(tmp_path):
     assert stale == []
     assert coverage["observed"] == 0
     assert coverage["lines"] == 1
+
+
+def test_sanitize_log_text_redacts_url_userinfo_only():
+    from app.services.log_context import sanitize_log_text
+
+    for url in ("postgresql://u:p@db/x", "https://o'brien:s'cret@example.org/a"):
+        out = sanitize_log_text(f"fetch failed: {url}")
+        assert "<redacted>@" in out
+        assert "p@db" not in out and "s'cret" not in out
+    for text in ("https://example.com/a@b?x=c@d", "mailto user@example.com"):
+        assert sanitize_log_text(text) == text
