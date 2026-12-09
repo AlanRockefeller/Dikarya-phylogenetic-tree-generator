@@ -652,8 +652,9 @@ _CREDENTIAL_RES = (
     # query never matches. The scheme may not contain "-" and may not follow a
     # letter, digit, "+" or ".": with "\b" and "-" allowed, the match restarted
     # after every "-" and 32 KiB of "a-a-a-..." took seconds to scan. A scheme
-    # after "-" ("1-https://u:p@h") is still found.
-    (re.compile(r"(?i)(?<![a-z0-9+.])([a-z][a-z0-9+.]*://)[^\s/?#@\"<>]+@"),
+    # after "-" ("1-https://u:p@h") or after a percent-escape ("%3fhttps://")
+    # is still found.
+    (re.compile(r"(?i)(?:(?<![a-z0-9+.])|(?<=%[0-9a-f]{2}))([a-z][a-z0-9+.]*://)[^\s/?#@\"<>]+@"),
      r"\1<redacted>@"),
     # JSON/repr style: '"password": "hunter 2"' or "'api_key': 'x'". The key may
     # be quoted, and a quoted value is consumed whole, spaces included.
@@ -671,7 +672,7 @@ _CREDENTIAL_RES = (
     # "Cookie: a=1; b=2". Bounded to the cookie pairs: an unbounded ".*" here
     # swallowed the whole rest of the stack trace and destroyed the diagnostics.
     (re.compile(rf"(?i){_KEY_START}cookies?\s*[:=]\s*[^\s,;'\"]+(?:;\s*[^\s,;'\"]+)*"), "cookie=<redacted>"),
-    (re.compile(r"(?i)\b(bearer|basic|token)\s+[A-Za-z0-9._~+/=-]{4,}"), r"\1 <redacted>"),
+    (re.compile(rf"(?i){_KEY_START}(bearer|basic|token)\s+[A-Za-z0-9._~+/=-]{{4,}}"), r"\1 <redacted>"),
     (re.compile(
         rf"(?i){_KEY_START}({_CREDENTIAL_KEYS})"
         r"\s*[=:]\s*[^\s&;,'\"<>]+"

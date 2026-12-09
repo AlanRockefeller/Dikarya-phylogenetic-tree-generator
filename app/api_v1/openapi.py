@@ -1416,11 +1416,10 @@ def build_spec():
                         "still fewer than two local results and no NCBI "
                         "results when the 10 minutes are up. A separate "
                         "check-count limit (`MYCOMAP_NCBI_POLL_MAX_ATTEMPTS`, "
-                        "default 120) also fails a job that reaches it first, "
-                        "without falling back to local results, except that a "
-                        "deep backlog with fewer than two local results keeps "
-                        "polling past it, for as long as the queue stays that "
-                        "deep, until the 10 minutes are up."
+                        "default 120, counted together with the discovery "
+                        "checks) can also end the wait and fail the job. All "
+                        "of these times are configurable, nominal budgets, "
+                        "not guarantees."
                     ),
                     "security": [{"bearerAuth": ["jobs:write"]}],
                     "requestBody": {

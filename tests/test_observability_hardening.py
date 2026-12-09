@@ -1761,3 +1761,12 @@ def test_sanitizers_keep_encoded_value_boundaries_with_encoded_keys(sanitizer_na
     ):
         out = sanitize(text)
         assert "hunter2" not in out and "remainingsecret" not in out, (text, out)
+
+
+@pytest.mark.parametrize("sanitizer_name", ["sanitize_log_text", "sanitize_telemetry_text"])
+def test_sanitizers_treat_percent_escape_as_boundary_for_urls_and_schemes(sanitizer_name):
+    from app.services import log_context
+
+    sanitize = getattr(log_context, sanitizer_name)
+    assert "s3cret" not in sanitize("x%3fhttps://alice:s3cret@example.org/a")
+    assert "shortsecret" not in sanitize("x%3fBearer shortsecret")
