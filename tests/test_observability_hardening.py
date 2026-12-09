@@ -1737,3 +1737,12 @@ def test_sanitizers_redact_after_encoded_query_delimiter(sanitizer_name):
 
     out = getattr(log_context, sanitizer_name)("/x%3fpassword%3dhunter2&code%3dabc")
     assert "hunter2" not in out and "abc" not in out
+
+
+@pytest.mark.parametrize("sanitizer_name", ["sanitize_log_text", "sanitize_telemetry_text"])
+def test_sanitizers_redact_before_decoding_value_delimiters(sanitizer_name):
+    from app.services import log_context
+
+    sanitize = getattr(log_context, sanitizer_name)
+    assert "s3cret" not in sanitize("https://alice:s3cret%3Fmore@example.org/a")
+    assert "remainingsecret" not in sanitize("password=hunter2%26remainingsecret")

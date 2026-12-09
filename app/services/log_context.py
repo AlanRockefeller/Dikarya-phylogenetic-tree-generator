@@ -689,6 +689,11 @@ def sanitize_log_text(value, max_length: int = 1000) -> str:
     text = _CONTROL_RE.sub("", text)
     text = _WHITESPACE_RE.sub(" ", text)
     text = _JWT_RE.sub("<redacted-jwt>", text)
+    # Redact before decoding as well as after: decoding "%3F" or "%26" can
+    # split a value the rules would have consumed whole ("u:p%3Fx@host",
+    # "password=a%26b"), and decoding first is what catches encoded keys.
+    for pattern, replacement in _CREDENTIAL_RES:
+        text = pattern.sub(replacement, text)
     text = _decode_safe_percent_escapes(text)
     for pattern, replacement in _CREDENTIAL_RES:
         text = pattern.sub(replacement, text)
@@ -714,6 +719,11 @@ def sanitize_telemetry_text(value, max_length: int = TELEMETRY_MAX_LENGTH) -> st
     text = _WHITESPACE_RE.sub(" ", text)
     text = _TOKEN_RE.sub(_redact_token_query, text)
     text = _JWT_RE.sub("<redacted-jwt>", text)
+    # Redact before decoding as well as after: decoding "%3F" or "%26" can
+    # split a value the rules would have consumed whole ("u:p%3Fx@host",
+    # "password=a%26b"), and decoding first is what catches encoded keys.
+    for pattern, replacement in _CREDENTIAL_RES:
+        text = pattern.sub(replacement, text)
     text = _decode_safe_percent_escapes(text)
     for pattern, replacement in _CREDENTIAL_RES:
         text = pattern.sub(replacement, text)

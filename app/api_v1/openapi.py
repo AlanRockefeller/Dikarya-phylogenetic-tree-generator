@@ -1417,7 +1417,9 @@ def build_spec():
                         "results when the 10 minutes are up. A separate "
                         "check-count limit (`MYCOMAP_NCBI_POLL_MAX_ATTEMPTS`, "
                         "default 120) also fails a job that reaches it first, "
-                        "without falling back to local results."
+                        "without falling back to local results, except that a "
+                        "deep backlog with fewer than two local results keeps "
+                        "polling past it until the 10 minutes are up."
                     ),
                     "security": [{"bearerAuth": ["jobs:write"]}],
                     "requestBody": {
