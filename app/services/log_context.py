@@ -625,18 +625,23 @@ def is_credential_name(name) -> bool:
     return bool(_CREDENTIAL_KEY_RE.fullmatch(str(name or "").strip()))
 
 
-# Percent-escapes of letters, digits, the key/value separators and the query
-# delimiters are decoded before the credential rules run, so
-# "pass%77ord=hunter2", "password%3Dhunter2" or "x%3fpassword%3dhunter2" (where
-# a kept "%3f" glued "f" onto the key) cannot slip a secret past them. Other escapes stay as
+# Percent-escapes of letters, digits and the key/value separators are decoded
+# between two passes of the credential rules, so "pass%77ord=hunter2" and
+# "password%3Dhunter2" cannot slip a secret past them. Delimiters ("%26",
+# "%3F", "%3B", "%23") are deliberately left encoded: decoding them would split
+# a value the rules consume whole ("pass%77ord=a%26b" leaked "b"). A key right
+# after an escape ("x%3fpassword=") is recognised by _KEY_START instead. Other escapes stay as
 # they are, so the logged text still shows what was sent.
 _PERCENT_SAFE_RE = re.compile(r"%([0-9A-Fa-f]{2})")
+# Where a credential key may start: a word boundary, or right after a
+# percent-escape, whose last hex digit would otherwise defeat "\b".
+_KEY_START = r"(?:\b|(?<=%[0-9A-Fa-f]{2}))"
 
 
 def _decode_safe_percent_escapes(text: str) -> str:
     def _decode(match):
         char = chr(int(match.group(1), 16))
-        return char if (char.isascii() and (char.isalnum() or char in "=:_-?&;#")) else match.group(0)
+        return char if (char.isascii() and (char.isalnum() or char in "=:_-")) else match.group(0)
     return _PERCENT_SAFE_RE.sub(_decode, text) if "%" in text else text
 
 
@@ -653,22 +658,22 @@ _CREDENTIAL_RES = (
     # JSON/repr style: '"password": "hunter 2"' or "'api_key': 'x'". The key may
     # be quoted, and a quoted value is consumed whole, spaces included.
     (re.compile(
-        rf"""(?i)(["']?)\b({_CREDENTIAL_KEYS}|cookies?)\1\s*[=:]\s*"""
+        rf"""(?i)(["']?){_KEY_START}({_CREDENTIAL_KEYS}|cookies?)\1\s*[=:]\s*"""
         r"""(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')"""
     ), r"\2=<redacted>"),
     (re.compile(
-        rf"""(?i)(["'])\b({_CREDENTIAL_KEYS})\1\s*[=:]\s*[^\s&;,'"<>]+"""
+        rf"""(?i)(["']){_KEY_START}({_CREDENTIAL_KEYS})\1\s*[=:]\s*[^\s&;,'"<>]+"""
     ), r"\2=<redacted>"),
     # "Authorization: Bearer <token>" -- the optional scheme word has to be
     # consumed too, or only the word "Bearer" is redacted and the token stays.
-    (re.compile(r"(?i)\bauthorization\s*[:=]\s*(?:[A-Za-z][\w-]*\s+)?[^\s,;'\"]+"),
+    (re.compile(rf"(?i){_KEY_START}authorization\s*[:=]\s*(?:[A-Za-z][\w-]*\s+)?[^\s,;'\"]+"),
      "authorization=<redacted>"),
     # "Cookie: a=1; b=2". Bounded to the cookie pairs: an unbounded ".*" here
     # swallowed the whole rest of the stack trace and destroyed the diagnostics.
-    (re.compile(r"(?i)\bcookies?\s*[:=]\s*[^\s,;'\"]+(?:;\s*[^\s,;'\"]+)*"), "cookie=<redacted>"),
+    (re.compile(rf"(?i){_KEY_START}cookies?\s*[:=]\s*[^\s,;'\"]+(?:;\s*[^\s,;'\"]+)*"), "cookie=<redacted>"),
     (re.compile(r"(?i)\b(bearer|basic|token)\s+[A-Za-z0-9._~+/=-]{4,}"), r"\1 <redacted>"),
     (re.compile(
-        rf"(?i)\b({_CREDENTIAL_KEYS})"
+        rf"(?i){_KEY_START}({_CREDENTIAL_KEYS})"
         r"\s*[=:]\s*[^\s&;,'\"<>]+"
     ), r"\1=<redacted>"),
 )
