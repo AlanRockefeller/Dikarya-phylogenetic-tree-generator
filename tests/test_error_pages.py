@@ -118,3 +118,25 @@ def test_nginx_outage_files_are_valid():
     page = (ROOT / "app/static/errors/unavailable.html").read_text()
     assert 'data-wait-for-health="1"' in page
     assert "/static/css/error_pages.css" in page and "/static/js/error_pages.js" in page
+
+
+def test_real_app_404_page_runs_no_context_processors(monkeypatch):
+    """The badge processor queries PostgreSQL; an error page must not run it."""
+    from app import create_app
+
+    monkeypatch.setenv("ALLOW_SQLITE_FALLBACK", "1")
+
+    app = create_app("development")
+    app.config.update(TESTING=True)
+    calls = []
+
+    @app.context_processor
+    def record_call():
+        calls.append(1)
+        return {}
+
+    response = app.test_client().get(
+        "/no-such-page-for-error-test", headers={"Accept": "text/html"})
+    assert response.status_code == 404
+    assert b"<html" in response.data.lower()
+    assert calls == []

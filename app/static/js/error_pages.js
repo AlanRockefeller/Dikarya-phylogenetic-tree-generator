@@ -29,11 +29,10 @@
 
     // Reload as a GET of the same address. location.reload() would repeat the
     // request that failed, and when that was a form POST the browser resubmits
-    // it, which can create the same thing twice. A URL with a fragment needs
-    // reload(): replace() to the same URL is only a scroll to the fragment.
+    // it, which can create the same thing twice. The fragment is dropped:
+    // replace() to the same URL with a fragment is only a scroll, never a load.
     function reloadSafely() {
-        if (window.location.hash) window.location.reload();
-        else window.location.replace(window.location.href);
+        window.location.replace(window.location.href.split('#')[0]);
     }
 
     document.querySelectorAll('[data-reload]').forEach(function (button) {
