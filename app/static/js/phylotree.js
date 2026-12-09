@@ -11087,8 +11087,7 @@
       const labels = [getRecordLabelText(node), node?.data?.name, node?.name, record.display_label]
         .map(value => String(value || "").replace(/\s+/g, " ").trim())
         .filter(Boolean);
-      const hasReference = labels.some(label => extractINaturalistObservationNumber(label) ||
-        /\bMO\s*#?\s*[0-9]{5,6}\b|mushroomobserver\.org\//i.test(label));
+      const hasReference = labels.some(label => extractObservationRecordReference(label));
       if (!hasReference) return null;
     }
     // Alan 11/8/26 - Send the saved tip name, not the normalized one. Normalization

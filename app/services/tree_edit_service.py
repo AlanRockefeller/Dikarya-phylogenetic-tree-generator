@@ -3026,7 +3026,13 @@ def root_on_labeled_outgroup(job_dir: Path, tree_json: Dict) -> Optional[Dict]:
     # A failed write must not leave a rerooted Newick beside the old NEXUS and
     # an unchanged tree state: put back whatever was there before.
     written = [job_dir / "tree" / name for name in ("tree_pruned.newick", "tree_pruned.nexus")]
-    before = {path: (path.read_bytes() if path.is_file() else None) for path in written}
+    try:
+        before = {path: (path.read_bytes() if path.is_file() else None) for path in written}
+    except OSError as exc:
+        # Without a snapshot a failed write could not be undone, so do not start.
+        logger.warning("Rooting on the labelled outgroup skipped for %s: "
+                       "could not snapshot the tree files: %s", job_dir, exc)
+        return None
     try:
         trial = _write_rerooted_tree(job_dir, trial, tree, tips[0])
     except Exception as exc:

@@ -612,6 +612,9 @@ _CREDENTIAL_RES = (
         rf"(?i)\b({_CREDENTIAL_KEYS})"
         r"\s*[=:]\s*[^\s&;,'\"<>]+"
     ), r"\1=<redacted>"),
+    # URL userinfo ("postgresql://user:secret@host/db"). The userinfo cannot
+    # contain "/", "?" or "#", so an "@" later in a path or query never matches.
+    (re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^\s/?#@'\"<>]+@"), r"\1<redacted>@"),
 )
 TELEMETRY_MAX_LENGTH = 2000
 

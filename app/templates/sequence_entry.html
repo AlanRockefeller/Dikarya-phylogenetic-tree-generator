@@ -3620,46 +3620,57 @@
     const MYCOMAP_NCBI_POLL_MS = 20000;
     const MYCOMAP_NCBI_MAX_WAIT_MS = 10 * 60 * 1000;
     let mycomapNcbiCollection = 0;
+    // The collection still waiting, if any, so a newer search can say it replaced it.
+    let mycomapNcbiPendingCollection = 0;
     async function collectMycomapNcbiHits(resultId, minIdentity, maxSequences, localAdded) {
+        const superseded = mycomapNcbiPendingCollection === mycomapNcbiCollection
+            && mycomapNcbiPendingCollection !== 0;
         const collection = ++mycomapNcbiCollection;
+        mycomapNcbiPendingCollection = collection;
         const deadline = Date.now() + MYCOMAP_NCBI_MAX_WAIT_MS;
         showStatus(`MycoMap BLAST added ${localAdded} local sequence${localAdded === 1 ? '' : 's'}. ` +
-            'NCBI results are still running at MycoMap.org and will be added to the queue when ready.', 'info');
-        while (Date.now() < deadline) {
-            await new Promise(resolve => setTimeout(resolve, MYCOMAP_NCBI_POLL_MS));
-            // A newer search replaced this one; its own collection takes over.
-            if (collection !== mycomapNcbiCollection) return;
-            let data = null;
-            let resp = null;
-            try {
-                const csrfToken = document.querySelector('meta[name="csrf-token"]').getAttribute('content');
-                resp = await fetchInBackground('/api/mycomap/blast', {
-                    method: 'POST',
-                    headers: {'Content-Type': 'application/json', 'X-CSRFToken': csrfToken},
-                    body: JSON.stringify({ncbi_result_id: resultId, min_identity: minIdentity,
-                                          max_sequences: maxSequences})
-                });
-                data = await resp.json();
-            } catch (_) {
-                continue;  // A network blip; MycoMap.org is still holding the search.
-            }
-            if (collection !== mycomapNcbiCollection) return;
-            if (resp.status === 429 || (resp.ok && data?.status === 'pending')) continue;
-            if (!resp.ok) {
-                showStatus(`MycoMap BLAST: the NCBI results could not be loaded (${data?.error || resp.status}). ` +
-                    'The local results are in the queue.', 'warning');
+            'NCBI results are still running at MycoMap.org and will be added to the queue when ready.' +
+            (superseded ? ' The previous search\'s NCBI results will no longer be added; run it again to collect them.' : ''),
+            'info');
+        try {
+            while (Date.now() < deadline) {
+                await new Promise(resolve => setTimeout(resolve, MYCOMAP_NCBI_POLL_MS));
+                // A newer search replaced this one; its own collection takes over.
+                if (collection !== mycomapNcbiCollection) return;
+                let data = null;
+                let resp = null;
+                try {
+                    const csrfToken = document.querySelector('meta[name="csrf-token"]').getAttribute('content');
+                    resp = await fetchInBackground('/api/mycomap/blast', {
+                        method: 'POST',
+                        headers: {'Content-Type': 'application/json', 'X-CSRFToken': csrfToken},
+                        body: JSON.stringify({ncbi_result_id: resultId, min_identity: minIdentity,
+                                              max_sequences: maxSequences})
+                    });
+                    data = await resp.json();
+                } catch (_) {
+                    continue;  // A network blip; MycoMap.org is still holding the search.
+                }
+                if (collection !== mycomapNcbiCollection) return;
+                if (resp.status === 429 || (resp.ok && data?.status === 'pending')) continue;
+                if (!resp.ok) {
+                    showStatus(`MycoMap BLAST: the NCBI results could not be loaded (${data?.error || resp.status}). ` +
+                        'The local results are in the queue.', 'warning');
+                    return;
+                }
+                const added = addSequences(Array.isArray(data.sequences) ? data.sequences : []);
+                mergeImportFilterDetails(data.import_filter_details);
+                const warnings = Array.isArray(data.warnings)
+                    ? data.warnings.filter(warning => typeof warning === 'string') : [];
+                showStatus(`MycoMap BLAST NCBI results arrived: added ${added} new sequence${added === 1 ? '' : 's'} to the queue.` +
+                    (warnings.length ? ` ${warnings.join(' ')}` : ''), warnings.length ? 'warning' : 'success');
                 return;
             }
-            const added = addSequences(Array.isArray(data.sequences) ? data.sequences : []);
-            mergeImportFilterDetails(data.import_filter_details);
-            const warnings = Array.isArray(data.warnings)
-                ? data.warnings.filter(warning => typeof warning === 'string') : [];
-            showStatus(`MycoMap BLAST NCBI results arrived: added ${added} new sequence${added === 1 ? '' : 's'} to the queue.` +
-                (warnings.length ? ` ${warnings.join(' ')}` : ''), warnings.length ? 'warning' : 'success');
-            return;
+            showStatus('MycoMap.org did not finish the NCBI half of the MycoMap BLAST search within 10 minutes; ' +
+                'only its local results were added. Use NCBI BLAST for GenBank hits.', 'warning');
+        } finally {
+            if (mycomapNcbiPendingCollection === collection) mycomapNcbiPendingCollection = 0;
         }
-        showStatus('MycoMap.org did not finish the NCBI half of the MycoMap BLAST search within 10 minutes; ' +
-            'only its local results were added. Use NCBI BLAST for GenBank hits.', 'warning');
     }
 
     Object.entries(blastSources).forEach(([source, config]) => {

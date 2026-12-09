@@ -733,8 +733,13 @@ document.addEventListener('DOMContentLoaded', async () => {
                 try {
                     const payload = await TreeEditActions.claudeReview(window.JOB_ID, { refresh: askForRefresh });
                     if (staleGeneratedAt !== null && payload?.cached
-                        && payload.generated_at === staleGeneratedAt
-                        && !run.cancelled && Date.now() + 15000 <= giveUpAt) {
+                        && payload.generated_at === staleGeneratedAt) {
+                        // Still the review being replaced: never present it as the re-run.
+                        if (run.cancelled) return;
+                        if (Date.now() + 15000 > giveUpAt) {
+                            renderClaudeReviewError('The re-run review has not finished yet. Try again in a few minutes.');
+                            return;
+                        }
                         renderClaudeReviewWaiting('Review already running',
                             'A review of this tree is already running; its result will appear here.', 15);
                         if (!await waitForClaudeReviewRetry(run, 15)) return;

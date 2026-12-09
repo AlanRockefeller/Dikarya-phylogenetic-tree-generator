@@ -13,7 +13,9 @@ assert.ok(end > start);
 // and the constants it reads as well.
 const constStart = html.indexOf('    const MYCOMAP_LEADING_JUNK');
 const constEnd = html.indexOf('    checkMycomapState();', constStart);
-const normStart = html.indexOf('    function normalizeMycomapUrl(raw) {');
+// Start at mycomapUrlHasExplicitPort(), the helper declared just before
+// normalizeMycomapUrl() that both it and isValidMycomapUrl() call.
+const normStart = html.indexOf('    function mycomapUrlHasExplicitPort(url) {');
 assert.ok(constStart >= 0 && constEnd > constStart && normStart > constEnd);
 const context = {URL};
 vm.runInNewContext(

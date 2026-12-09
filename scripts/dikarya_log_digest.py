@@ -9,6 +9,7 @@ import math
 import re
 import subprocess
 import sys
+import zlib
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -1284,7 +1285,8 @@ def read_nginx_logs_directly(kind, cutoff, limit=NGINX_READ_LIMIT, read_errors=N
                             lines.append(line.rstrip("\n"))
                     elif "server: dikarya.us," in line:
                         lines.append(line.rstrip("\n"))
-        except (OSError, EOFError) as exc:
+        except (OSError, EOFError, zlib.error) as exc:
+            # zlib.error is a corrupt DEFLATE stream; it is not an OSError.
             if read_errors is not None:
                 read_errors.append(f"{path.name}:{type(exc).__name__}")
             continue
