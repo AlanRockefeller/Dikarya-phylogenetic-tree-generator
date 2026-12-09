@@ -1403,9 +1403,12 @@ def build_spec():
                         "observation with only a DNA barcode and no reusable "
                         "MycoMap.com search gets a newly created search "
                         "instead of a rerun, which does not use that 15-minute "
-                        "budget: it falls back to local (MycoBLAST) results "
-                        "after 10 minutes by default, or sooner when "
-                        "MycoMap's NCBI queue is deeply backed up."
+                        "budget: once 10 minutes have passed (by default), or "
+                        "sooner when MycoMap's NCBI queue is deeply backed up, "
+                        "it builds the tree from local (MycoBLAST) results if "
+                        "there are at least two. With fewer, a backed-up queue "
+                        "keeps it polling until those 10 minutes are up, and "
+                        "the job then fails."
                     ),
                     "security": [{"bearerAuth": ["jobs:write"]}],
                     "requestBody": {
@@ -1435,8 +1438,10 @@ def build_spec():
                                         "MycoMap.com the task first checks it after "
                                         "15 seconds and then backs off; for MycoMap.org "
                                         "it checks at a fixed interval for a configured "
-                                        "number of checks (nominally two hours), then "
-                                        "fails the job. Username and "
+                                        "number of checks (nominally two hours) and "
+                                        "fails the job if the rerun is still pending "
+                                        "then; a finished rerun's results are "
+                                        "imported. Username and "
                                         "project batch jobs reject this."
                                     ),
                                 },

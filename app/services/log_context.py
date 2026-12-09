@@ -590,7 +590,30 @@ def is_credential_name(name) -> bool:
     return bool(_CREDENTIAL_KEY_RE.fullmatch(str(name or "").strip()))
 
 
+# Percent-escapes of letters, digits and the key/value separators are decoded
+# before the credential rules run, so "pass%77ord=hunter2" or
+# "password%3Dhunter2" cannot slip a secret past them. Other escapes stay as
+# they are, so the logged text still shows what was sent.
+_PERCENT_SAFE_RE = re.compile(r"%([0-9A-Fa-f]{2})")
+
+
+def _decode_safe_percent_escapes(text: str) -> str:
+    def _decode(match):
+        char = chr(int(match.group(1), 16))
+        return char if (char.isascii() and (char.isalnum() or char in "=:_-")) else match.group(0)
+    return _PERCENT_SAFE_RE.sub(_decode, text) if "%" in text else text
+
+
 _CREDENTIAL_RES = (
+    # URL userinfo ("postgresql://user:secret@host/db"). First, so a key=value
+    # rule below cannot redact part of the userinfo and leave the rest. The
+    # userinfo cannot contain "/", "?" or "#", so an "@" later in a path or
+    # query never matches. The scheme may not contain "-" and may not follow a
+    # letter, digit, "+" or ".": with "\b" and "-" allowed, the match restarted
+    # after every "-" and 32 KiB of "a-a-a-..." took seconds to scan. A scheme
+    # after "-" ("1-https://u:p@h") is still found.
+    (re.compile(r"(?i)(?<![a-z0-9+.])([a-z][a-z0-9+.]*://)[^\s/?#@\"<>]+@"),
+     r"\1<redacted>@"),
     # JSON/repr style: '"password": "hunter 2"' or "'api_key': 'x'". The key may
     # be quoted, and a quoted value is consumed whole, spaces included.
     (re.compile(
@@ -612,13 +635,6 @@ _CREDENTIAL_RES = (
         rf"(?i)\b({_CREDENTIAL_KEYS})"
         r"\s*[=:]\s*[^\s&;,'\"<>]+"
     ), r"\1=<redacted>"),
-    # URL userinfo ("postgresql://user:secret@host/db"). The userinfo cannot
-    # contain "/", "?" or "#", so an "@" later in a path or query never matches.
-    # The lookbehind lets a scheme start only at the beginning of a run of
-    # scheme characters: with "\b" it restarted after every "-", and 32 KiB
-    # of "a-a-a-..." took seconds to scan.
-    (re.compile(r"(?i)(?<![a-z0-9+.-])([a-z][a-z0-9+.-]*://)[^\s/?#@\"<>]+@"),
-     r"\1<redacted>@"),
 )
 TELEMETRY_MAX_LENGTH = 2000
 
@@ -637,6 +653,7 @@ def sanitize_log_text(value, max_length: int = 1000) -> str:
     text = _CONTROL_RE.sub("", text)
     text = _WHITESPACE_RE.sub(" ", text)
     text = _JWT_RE.sub("<redacted-jwt>", text)
+    text = _decode_safe_percent_escapes(text)
     for pattern, replacement in _CREDENTIAL_RES:
         text = pattern.sub(replacement, text)
     text = text.strip()
@@ -657,10 +674,16 @@ def sanitize_telemetry_text(value, max_length: int = TELEMETRY_MAX_LENGTH) -> st
     bug. What does not: query strings, credentials, and nucleotide runs.
     """
     text = "" if value is None else str(value)
+    # Only max_length characters survive, so cut the rest before the regexes:
+    # _URL_QUERY_RE rescans from every "/" in a run with no "?", and a 16 KiB
+    # body of "a://a://..." held a request thread for seconds. The margin keeps
+    # text that redaction shortens from pulling unredacted text into view.
+    text = text[:max(0, max_length) * 2]
     text = _CONTROL_RE.sub("", text)
     text = _WHITESPACE_RE.sub(" ", text)
     text = _URL_QUERY_RE.sub(r"\g<base>?<redacted>", text)
     text = _JWT_RE.sub("<redacted-jwt>", text)
+    text = _decode_safe_percent_escapes(text)
     for pattern, replacement in _CREDENTIAL_RES:
         text = pattern.sub(replacement, text)
     text = _SEQ_RE.sub(lambda match: f"<sequence:{len(match.group(0))}>", text)

@@ -1695,3 +1695,30 @@ def test_sanitize_log_text_redacts_url_userinfo_only():
         assert "p@db" not in out and "s'cret" not in out
     for text in ("https://example.com/a@b?x=c@d", "mailto user@example.com"):
         assert sanitize_log_text(text) == text
+
+
+@pytest.mark.parametrize("sanitizer_name", ["sanitize_log_text", "sanitize_telemetry_text"])
+def test_sanitizers_redact_userinfo_after_prefix_and_encoded_keys(sanitizer_name):
+    from app.services import log_context
+
+    sanitize = getattr(log_context, sanitizer_name)
+    cases = {
+        "1-https://alice:password=remainingsecret@example.org/a": "remainingsecret",
+        "outgroup https://example.com/?pass%77ord=hunter2": "hunter2",
+        "password%3Dhunter2": "hunter2",
+        "password=hunter2": "hunter2",
+    }
+    for text, secret in cases.items():
+        assert secret not in sanitize(text), text
+
+
+def test_sanitizers_stay_linear_on_scheme_like_runs():
+    import time
+
+    from app.services.log_context import sanitize_log_text, sanitize_telemetry_text
+
+    for text in ("a-" * 32000, "a://" * 16000, "a/" * 32000):
+        started = time.monotonic()
+        sanitize_log_text(text)
+        sanitize_telemetry_text(text)
+        assert time.monotonic() - started < 1.5
