@@ -1164,7 +1164,7 @@
                             <span>Query coverage</span>
                             <span class="settings-value">&ge; <span id="query-cover-value">--</span></span>
                         </div>
-                        <input type="range" id="slider-query-cover" min="0" max="100" value="100" step="1"
+                        <input type="range" id="slider-query-cover" min="0" max="100" value="0" step="1"
                             class="w-full cursor-pointer accent-blue-500" disabled>
                     </div>
                     <div class="settings-slider" title="Minimum subject coverage">
@@ -1172,8 +1172,10 @@
                             <span>Subject coverage</span>
                             <span class="settings-value">&ge; <span id="subject-cover-value">--</span></span>
                         </div>
-                        <input type="range" id="slider-subject-cover" min="0" max="100" value="100" step="1"
+                        <input type="range" id="slider-subject-cover" min="0" max="100" value="0" step="1"
                             class="w-full cursor-pointer accent-green-500" disabled>
+                        <p class="settings-help">Hides BLAST hits that cover less than this share of the
+                            query or of their own sequence. Drag right to be stricter.</p>
                     </div>
                     <div class="settings-slider"
                         title="Maximum identity; lower this value to hide more similar sequences first">
@@ -1767,7 +1769,7 @@
 
 <script data-viewer-critical="true" src="{{ url_for('static', filename='js/tree_viewer_api.js') }}?v=10"></script>
 
-<script data-viewer-critical="true" src="{{ url_for('static', filename='js/tree_viewer_controller.js') }}?v=127"></script>
+<script data-viewer-critical="true" src="{{ url_for('static', filename='js/tree_viewer_controller.js') }}?v=128"></script>
 
 {% include 'partials/alignment_viewer_modal.html' %}
 

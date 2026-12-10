@@ -5592,10 +5592,12 @@ document.addEventListener('DOMContentLoaded', async () => {
     // Alan 5/9/26 - Keep sequence metric sliders and labels synced to the loaded tree.
     function syncSequenceFilterUI(stats) {
         const sliderConfig = [
-            ['slider-query-cover', 'query-cover-value', 'queryCoverThreshold'],
-            ['slider-subject-cover', 'subject-cover-value', 'subjectCoverThreshold'],
-            // Alan 7/20/26 - Identity displays its direct maximum while coverage sliders retain their inverted minimum scale.
-            ['slider-identity', 'identity-value', 'identityMaximum', false]
+            // Alan 12/10/26 - Coverage sliders now show their minimum directly (0 = no filter,
+            // drag right to require more coverage), as BLAST users read coverage; the old inverted
+            // scale labelled "no filter" as ">= 100%" (Josh Walker's report on /todo).
+            ['slider-query-cover', 'query-cover-value', 'queryCoverThreshold', 0],
+            ['slider-subject-cover', 'subject-cover-value', 'subjectCoverThreshold', 0],
+            ['slider-identity', 'identity-value', 'identityMaximum', 100]
         ];
         const metricsAvailable = Boolean(stats?.metricsAvailable);
         const countBadge = getEl('sequence-filter-count');
@@ -5609,14 +5611,15 @@ document.addEventListener('DOMContentLoaded', async () => {
                 : 'Metrics: none';
         }
 
-        // Alan 7/20/26 - Let each metric declare whether its renderer threshold is inverted for display.
-        sliderConfig.forEach(([sliderId, valueId, statKey, invert = true]) => {
+        // Alan 12/10/26 - Each metric declares its no-filter value; none is inverted for display any more.
+        sliderConfig.forEach(([sliderId, valueId, statKey, noFilterValue]) => {
             const slider = getEl(sliderId);
             const valueEl = getEl(valueId);
             const rawValue = Number(stats?.[statKey]);
-            const value = Number.isFinite(rawValue) ? Math.max(0, Math.min(100, Math.round(rawValue))) : 0;
-            // Alan 7/20/26 - Display identity directly so 99% immediately removes hits above 99% identity.
-            const displayValue = invert ? 100 - value : value;
+            // Alan 12/10/26 - Show every threshold directly; a missing value means that metric's no-filter setting.
+            const displayValue = Number.isFinite(rawValue)
+                ? Math.max(0, Math.min(100, Math.round(rawValue)))
+                : noFilterValue;
             if (slider) {
                 // Alan 7/20/26 - Put the thumb at the computed direct or inverted display percentage.
                 slider.value = String(displayValue);
@@ -5633,19 +5636,17 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     // Alan 5/9/26 - Read current metric slider values into renderer filter options.
     function getSequenceFilterSliderOptions() {
-        // Alan 7/20/26 - Read either an inverted minimum threshold or a direct maximum cutoff from a slider.
-        const readSlider = (id, invert = true) => {
+        // Alan 12/10/26 - Every slider holds its threshold directly; a disabled one applies no filter.
+        const readSlider = (id, noFilterValue) => {
             const slider = getEl(id);
-            const fallback = invert ? 0 : 100;
-            return slider && !slider.disabled
-                ? (invert ? 100 - parseInt(slider.value, 10) : parseInt(slider.value, 10))
-                : fallback;
+            return slider && !slider.disabled ? parseInt(slider.value, 10) : noFilterValue;
         };
         return {
-            queryCoverThreshold: readSlider('slider-query-cover'),
-            subjectCoverThreshold: readSlider('slider-subject-cover'),
+            // Alan 12/10/26 - Coverage sliders are minimums: 0 keeps every tip.
+            queryCoverThreshold: readSlider('slider-query-cover', 0),
+            subjectCoverThreshold: readSlider('slider-subject-cover', 0),
             // Alan 7/20/26 - Send identity as the maximum percentage that remains visible.
-            identityMaximum: readSlider('slider-identity', false)
+            identityMaximum: readSlider('slider-identity', 100)
         };
     }
 
