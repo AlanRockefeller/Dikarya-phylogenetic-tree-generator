@@ -159,6 +159,9 @@ class TodoSuggestion(db.Model):
     updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
     completed_at = db.Column(db.DateTime, nullable=True)
     completed_by_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=True)
+    # Public explanation written by the admin when marking the suggestion done
+    # (what was built, where to find it). Kept on reopen so re-marking prefills it.
+    completion_note = db.Column(db.Text, nullable=True)
 
     completed_by = db.relationship('User', backref=db.backref('completed_todo_suggestions', lazy=True))
 

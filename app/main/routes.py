@@ -151,6 +151,21 @@ def _sanitize_todo_input(name, suggestion):
     return name, suggestion
 
 
+TODO_COMPLETION_NOTE_MAX = 2000
+
+
+def _sanitize_todo_completion_note(note):
+    """Admin-written note shown publicly on a done suggestion.
+
+    Unlike public suggestions there is no character allowlist (Jinja escapes it
+    on output); only control characters other than line breaks are dropped.
+    """
+    note = (note or "").replace("\r\n", "\n").replace("\r", "\n")
+    note = re.sub(r'[\x00-\x09\x0b-\x1f\x7f]', '', note)
+    note = re.sub(r'\n{3,}', '\n\n', note).strip()
+    return note[:TODO_COMPLETION_NOTE_MAX] or None
+
+
 # Set once the legacy bootstrap has been shown to be unnecessary in this
 # process, so /todo stops issuing the probe query on every single GET. Not a
 # cache of the todo list itself -- only of "the one-time import is behind us",
@@ -1421,8 +1436,13 @@ def todo_status(suggestion_id):
     suggestion.status = next_status
     suggestion.updated_at = now
     if next_status == 'done':
-        suggestion.completed_at = now
-        suggestion.completed_by_id = current_user.id
+        # Editing the note of an already-done item keeps its original completion time.
+        if suggestion.completed_at is None or request.form.get('note_only') != '1':
+            suggestion.completed_at = now
+            suggestion.completed_by_id = current_user.id
+        if 'completion_note' in request.form:
+            suggestion.completion_note = _sanitize_todo_completion_note(
+                request.form.get('completion_note'))
     else:
         suggestion.completed_at = None
         suggestion.completed_by_id = None
