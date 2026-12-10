@@ -3930,8 +3930,11 @@ def create_job():
     )
 
     # Resolve the outgroup against the same deduplicated records the worker sees.
+    # Alan 12/10/26 - Every method, not only RAxML: run_tree_builder now roots any
+    # method's tree on the outgroup, so an outgroup that names no single sequence
+    # is refused here rather than silently leaving the tree unrooted.
     if job_params.get("sequence"):
-        if tree_method == 'raxml' and job_params.get('outgroup'):
+        if job_params.get('outgroup'):
             try:
                 from app.services.fasta_utils import parse_fasta_records
                 from app.services.raxml_validator import resolve_outgroup_id

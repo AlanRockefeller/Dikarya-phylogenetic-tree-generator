@@ -1391,7 +1391,7 @@
                     </button>
                 </div>
                 <div class="pipeline-summary">
-                    Pipeline: <strong>MAFFT</strong> → <strong>IQ-TREE (5 iterations)</strong> · <strong>GTR+G</strong> · <strong>1000 SH-aLRT</strong> · midpoint root
+                    Pipeline: <strong>MAFFT</strong> → <strong>IQ-TREE (5 iterations)</strong> · <strong>GTR+G</strong> · <strong>1000 SH-aLRT</strong> · <span id="quick_tree_rooting">midpoint root</span>
                 </div>
                 <div class="queue-tools">
                     <button id="clear_queue_btn" class="btn btn-small" disabled>
@@ -1405,7 +1405,7 @@
                         title="Open filter panel (requires MycoMap sequences with metrics)">
                         <i class="fas fa-filter mr-1"></i> Filter
                     </button>
-                    <span id="queue-remove-hint" class="text-xs hidden">Click × to remove</span>
+                    <span id="queue-remove-hint" class="text-xs hidden">Tick a box to root on that sequence · × removes</span>
                 </div>
                 <p id="filter-hint" class="text-xs mt-3">
                         Import MycoMap results to enable filtering by query coverage, subject coverage, and identity.
@@ -2645,7 +2645,8 @@
                         <span class="queue-index">${String(idx + 1).padStart(2, '0')}</span>
                         <input type="checkbox" class="outgroup-checkbox" ${isOutgroup ? 'checked' : ''}
                             onchange="setOutgroupFromQueue(${idx}, this.checked)"
-                            title="Use as outgroup">
+                            title="Outgroup: root the tree on this sequence"
+                            aria-label="Outgroup: root the tree on ${escapeHtml(name)}">
                         <div class="queue-name">
                             ${seq.type_status ? `<span class="queue-type" title="Type material: ${escapeHtml(seq.type_status)}" aria-label="Type material: ${escapeHtml(seq.type_status)}">T</span>` : ''}<span class="queue-accession" title="${escapeHtml(name)}${seq.type_status ? ` (${escapeHtml(seq.type_status)})` : ''}">${escapeHtml(name)}</span>
                             ${organism ? `<span class="queue-species">${escapeHtml(organism)}</span>` : ''}
@@ -2660,6 +2661,10 @@
                 `;
             }).join('');
         }
+
+        // Alan 12/10/26 - Guarded like populateOutgroupDropdown below: test harnesses lift this
+        // function out of the page on its own.
+        if (typeof refreshQuickTreeRooting === 'function') refreshQuickTreeRooting();
 
         // Auto-update outgroup dropdown if RAxML is selected and function exists
         if (typeof populateOutgroupDropdown === 'function' &&
@@ -3082,6 +3087,26 @@
     function getSelectedOutgroupName() {
         const select = document.getElementById('outgroup_select');
         return (select && select.value) || selectedQueueOutgroup || '';
+    }
+
+    // Alan 12/10/26 - The outgroup as the exact FASTA header the server will see. The
+    // queue name alone can differ from it (the organism is appended to some headers),
+    // and the server matches the whole header or its first word, never a guess.
+    function outgroupForPayload() {
+        const name = getSelectedOutgroupName();
+        if (!name) return null;
+        const item = sequenceQueue.find(seq => seq.name === name);
+        return item ? buildFastaHeaderFromQueueItem(item) : name;
+    }
+
+    // Alan 12/10/26 - Say on the Quick Tree pipeline line how the tree will be rooted.
+    function refreshQuickTreeRooting() {
+        const el = document.getElementById('quick_tree_rooting');
+        if (!el) return;
+        const name = getSelectedOutgroupName();
+        const shortName = name.length > 28 ? `${name.slice(0, 27).trim()}…` : name;
+        el.textContent = name ? `rooted on ${shortName}` : 'midpoint root';
+        el.title = name ? `Outgroup: ${name}` : 'No outgroup ticked in the queue: the tree is midpoint-rooted';
     }
 
     function setOutgroupFromQueue(index, checked) {
@@ -5138,6 +5163,8 @@
             // an ordinary advanced choice; only the preset carries the 10 kb
             // per-sequence cap.
             submission_mode: 'quick_tree',
+            // Alan 12/10/26 - The queue's ticked outgroup; Quick Tree used to drop it.
+            outgroup: outgroupForPayload(),
             // No bootstrap: the preset reports SH-aLRT branch support instead,
             // 1000 replicates on a 0-100 scale,
             // which is what the viewer reports (support_type "alrt"). Sending a
@@ -6693,6 +6720,8 @@
             // an ordinary advanced choice; only the preset carries the 10 kb
             // per-sequence cap.
             submission_mode: 'quick_tree',
+            // Alan 12/10/26 - The queue's ticked outgroup; Quick Tree used to drop it.
+            outgroup: outgroupForPayload(),
             // No bootstrap: the preset reports SH-aLRT branch support instead,
             // 1000 replicates on a 0-100 scale,
             // which is what the viewer reports (support_type "alrt"). Sending a
@@ -7380,7 +7409,7 @@
             moose_enabled: isRaxml && model === 'AUTO',
             early_stopping: document.getElementById('early_stopping').checked,
             seed: document.getElementById('raxml_seed').value ? parseInt(document.getElementById('raxml_seed').value) : null,
-            outgroup: document.getElementById('outgroup_select').value || null,
+            outgroup: outgroupForPayload(),
             import_filter_details: getImportFilterDetailsForPayload(),
             mycomap_blast_url: getMycomapBlastUrlForPayload(),
             inat_source_url: getInaturalistSourceUrlForPayload()
@@ -7801,7 +7830,7 @@
             early_stopping: document.getElementById('early_stopping').checked,
             seed: document.getElementById('raxml_seed').value
                 ? parseInt(document.getElementById('raxml_seed').value, 10) : null,
-            outgroup: document.getElementById('outgroup_select').value || null,
+            outgroup: outgroupForPayload(),
         };
     }
 

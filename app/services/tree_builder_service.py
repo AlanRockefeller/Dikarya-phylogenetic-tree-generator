@@ -327,6 +327,14 @@ def run_tree_builder(
                 collapse, output_newick, output_nexus, metadata, task_logger, job_id
             )
 
+        # Alan 12/10/26 - RAxML roots on the outgroup itself (_run_raxml). Every other
+        # method used to ignore it: the tree kept the builder's arbitrary root while the
+        # viewer said "Outgroup root" (11 jobs, e.g. m93g). Done after the identical
+        # sequences are restored, so every tip is present.
+        if params.outgroup and method != "raxml":
+            _root_on_requested_outgroup(output_newick, output_nexus, params.outgroup,
+                                        metadata, task_logger)
+
         task_logger.info(f"Tree building completed successfully. Output: {output_newick}")
         return metadata
 
@@ -991,6 +999,59 @@ def _run_moose(
         f"MOOSE output file not found. Keeping {configured_model}."
     )
     return None, alignment_fasta
+
+def _resolve_outgroup_tip(tip_names, outgroup: str) -> Optional[str]:
+    """The one tip an outgroup names: its full label, else its record ID.
+
+    Same rule as raxml_validator.resolve_outgroup_id (exact header first, then
+    the first word), and never a substring guess. None unless exactly one tip.
+    """
+    outgroup = str(outgroup or "").strip()
+    if not outgroup:
+        return None
+    exact = [name for name in tip_names if name == outgroup]
+    if len(exact) == 1:
+        return exact[0]
+    if exact:
+        return None
+    by_id = [name for name in tip_names if name and name.split(None, 1)[0] == outgroup]
+    return by_id[0] if len(by_id) == 1 else None
+
+
+def _root_on_requested_outgroup(output_newick: Path, output_nexus: Path, outgroup: str,
+                                metadata: Dict[str, Any], task_logger) -> bool:
+    """Root a non-RAxML tree on the requested outgroup, in place.
+
+    Records ``metadata["outgroup"]`` only when it was applied. A tree that cannot
+    be rooted is kept as built and reported as a degradation rather than failing
+    the run: the submission already checked the outgroup names one sequence, so
+    this is something removing it later (dedup), not a user error.
+    """
+    from app.services.log_context import log_degradation
+    try:
+        tree = Phylo.read(str(output_newick), "newick")
+        tip = _resolve_outgroup_tip([c.name for c in tree.get_terminals()], outgroup)
+        if tip is None:
+            log_degradation(task_logger, "outgroup_not_in_tree",
+                            "Requested outgroup is not exactly one tip of the tree; kept the builder's root",
+                            outgroup=outgroup)
+            metadata["outgroup_warning"] = (
+                f"The requested outgroup {outgroup!r} was not found in the finished tree, "
+                "so the tree was not rooted on it.")
+            return False
+        if not _reroot_tree_file_on_tip(output_newick, tip):
+            return False
+        _convert_newick_to_nexus(output_newick, output_nexus)
+    except Exception as exc:
+        log_degradation(task_logger, "outgroup_reroot_failed",
+                        "Could not root the tree on the requested outgroup; kept the builder's root",
+                        outgroup=outgroup, error=type(exc).__name__)
+        metadata["outgroup_warning"] = f"The tree could not be rooted on {outgroup!r}."
+        return False
+    metadata["outgroup"] = outgroup
+    task_logger.info("event=tree.rooted_on_outgroup outgroup=%s", outgroup)
+    return True
+
 
 def _reroot_tree_file_on_tip(tree_path: Path, tip_name: str) -> bool:
     """Reroot the Newick file in place on the named tip; False if it is absent.

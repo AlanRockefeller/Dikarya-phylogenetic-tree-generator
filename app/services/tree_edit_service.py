@@ -239,7 +239,11 @@ def load_tree_state(job_dir: Path) -> Dict:
                     # Let's check typical locations
                     metrics = info.get("metrics", {})
                     outgroup = info.get("outgroup") or metrics.get("outgroup")
-                    
+                    # Alan 12/10/26 - Do not claim an outgroup root the builder could not apply
+                    # (run_tree_builder records outgroup_warning); take the midpoint default.
+                    if outgroup and _outgroup_root_failed(job_dir):
+                        outgroup = None
+
                     if outgroup:
                         should_midpoint = False
                         state["root"] = outgroup
@@ -284,6 +288,15 @@ def load_tree_state(job_dir: Path) -> Dict:
         return state
         
     return {}
+
+def _outgroup_root_failed(job_dir: Path) -> bool:
+    """True when the tree builder reported it could not root on the outgroup."""
+    try:
+        with open(Path(job_dir) / "tree" / "tree_metadata.json", "r") as f:
+            return bool((json.load(f) or {}).get("outgroup_warning"))
+    except (OSError, ValueError, AttributeError):
+        return False
+
 
 # Keys that edit operations attach to the returned state purely to inform the
 # caller. They are echoed in the API response but never written to disk.
