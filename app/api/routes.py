@@ -1990,6 +1990,38 @@ def background_request_status(task_id):
     return response
 
 
+def _annotate_blast_type_hits(sequences, dedupe=False):
+    """Add ``type_status`` to every BLAST hit that is type material.
+
+    With ``dedupe``, a hit whose organism and sequence exactly match a
+    higher-ranked hit is dropped: RefSeq's NR_ records are copies of GenBank
+    type records, so a type-only search often returns the same specimen twice.
+    Returns (sequences, number_dropped).
+    """
+    from app.services import type_specimen_service as types
+
+    genbank_types = types.genbank_index()
+    mycomap_types = types.mycomap_index()
+    curation_types = types.curation_index()
+    kept, seen, dropped = [], set(), 0
+    for seq in sequences:
+        accession = (seq.get('name') or '').split()[0] if seq.get('name') else ''
+        info = types.lookup(accession, genbank_types, mycomap_types, curation_types) if accession else None
+        if info:
+            seq['type_status'] = info.get('status') or 'type'
+            if info.get('organism') and not seq.get('organism'):
+                seq['organism'] = info['organism']
+        if dedupe:
+            key = ((seq.get('organism') or '').strip().lower(),
+                   (seq.get('sequence') or '').upper().replace('-', ''))
+            if key[1] and key in seen:
+                dropped += 1
+                continue
+            seen.add(key)
+        kept.append(seq)
+    return kept, dropped
+
+
 def _run_blast_request(data):
     query = data.get('query', '').strip()
     
@@ -2015,17 +2047,22 @@ def _run_blast_request(data):
         except (TypeError, ValueError):
             max_sequences = 50
         max_sequences = max(1, min(500, max_sequences))
-        
+        # Alan 12/10/26 - Search only sequences GenBank marks as type material. Only a
+        # real true counts, so a stray string cannot switch the search mode.
+        type_material_only = data.get('type_material_only') is True
+
         # Determine if query is an accession or a sequence
         if _is_genbank_accession(query):
-            logger.info(f"BLAST API: Detected accession: {query}")
+            logger.info(f"BLAST API: Detected accession: {query} type_material_only={type_material_only}")
             result = blast_from_accessions([query], Config, min_identity=min_identity, max_sequences=max_sequences,
-                                           max_wait=BLAST_REQUEST_MAX_WAIT_SECONDS)
+                                           max_wait=BLAST_REQUEST_MAX_WAIT_SECONDS,
+                                           type_material_only=type_material_only)
         else:
             # Assume it's a raw sequence
-            logger.info(f"BLAST API: Using sequence query ({len(query)} chars)")
+            logger.info(f"BLAST API: Using sequence query ({len(query)} chars) type_material_only={type_material_only}")
             result = blast_from_sequence(query, Config, min_identity=min_identity, max_sequences=max_sequences,
-                                         max_wait=BLAST_REQUEST_MAX_WAIT_SECONDS)
+                                         max_wait=BLAST_REQUEST_MAX_WAIT_SECONDS,
+                                         type_material_only=type_material_only)
         
         # Read FASTA content from the file path returned by blast service
         fasta_path = result.get('fasta_path', '')
@@ -2047,12 +2084,25 @@ def _run_blast_request(data):
             first_word = seq['name'].split()[0] if seq['name'] else ''
             acc_no_version = first_word.split('.')[0]
             seq['organism'] = organism_map.get(acc_no_version, organism_map.get(first_word, ''))
-        
+
+        # Alan 12/10/26 - Say which hits are type material (any search, not only a
+        # type-only one), and drop RefSeq's copy of a type GenBank already returned.
+        sequences, duplicates = _annotate_blast_type_hits(sequences, dedupe=type_material_only)
+        type_count = sum(1 for seq in sequences if seq.get('type_status'))
+
+        if type_material_only:
+            message = f"Found {len(sequences)} type sequences"
+            if duplicates:
+                message += f" ({duplicates} RefSeq {'copy' if duplicates == 1 else 'copies'} of the same specimen left out)"
+        else:
+            message = f"Found {len(sequences)} related sequences"
         return jsonify({
             "status": "success",
             "sequences": sequences,
             "accessions": result.get('hit_accessions', []),
-            "message": f"Found {len(sequences)} related sequences"
+            "type_material_only": type_material_only,
+            "type_count": type_count,
+            "message": message
         })
         
     except ValueError as e:

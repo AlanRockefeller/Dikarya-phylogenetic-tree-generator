@@ -406,7 +406,7 @@
         align-items: center;
         display: grid;
         gap: 12px;
-        grid-template-columns: 26px 22px minmax(0, 1fr) auto 22px;
+        grid-template-columns: 26px 22px minmax(0, 1fr) auto 22px 22px;
         padding: 7px 28px;
     }
 
@@ -511,6 +511,33 @@
         color: #e36c5a;
     }
 
+    /* Alan 12/10/26 - Type-material badge and the per-sequence "find type sequences" button. */
+    /* The same gold superscript T the tree viewer puts on type tips; first, so it is never clipped. */
+    .queue-type {
+        color: var(--journal-gold);
+        font-family: var(--sans);
+        font-size: 10px;
+        font-weight: 700;
+        margin-right: 3px;
+        vertical-align: super;
+    }
+
+    .queue-find-types {
+        color: var(--text-mute);
+        font-size: 12px;
+        line-height: 1;
+        opacity: .55;
+    }
+
+    .queue-row:hover .queue-find-types,
+    .queue-find-types:focus-visible {
+        opacity: 1;
+    }
+
+    .queue-find-types:hover {
+        color: var(--journal-gold);
+    }
+
     .queue-footer {
         border-top: 1px solid var(--line-gold);
         padding: 16px;
@@ -578,7 +605,7 @@
     @media (max-width: 640px) {
         .queue-row {
             gap: 8px;
-            grid-template-columns: 22px 20px minmax(0, 1fr) auto 22px;
+            grid-template-columns: 22px 20px minmax(0, 1fr) auto 22px 22px;
             padding: 7px 12px;
         }
 
@@ -1148,6 +1175,18 @@
                         </select>
                     </div>
                 </div>
+
+                <label for="blast_type_only" class="flex items-start gap-2 text-sm text-gray-700 dark:text-gray-200 cursor-pointer">
+                    <input type="checkbox" id="blast_type_only"
+                        class="mt-0.5 w-4 h-4 shrink-0 rounded border-gray-300 text-journal-gold focus:ring-journal-gold">
+                    <span>
+                        <strong>Type material only</strong>
+                        <span class="block text-xs text-gray-500 dark:text-gray-400 mt-0.5">
+                            Search only sequences GenBank marks as coming from type specimens (holotypes,
+                            ex-types and so on). Lower Min Identity to reach the types of related species.
+                        </span>
+                    </span>
+                </label>
 
                 <div class="flex flex-wrap gap-3">
                     <button id="blast_btn" type="button" data-active-style="outline" class="btn w-full" disabled>
@@ -2608,11 +2647,14 @@
                             onchange="setOutgroupFromQueue(${idx}, this.checked)"
                             title="Use as outgroup">
                         <div class="queue-name">
-                            <span class="queue-accession" title="${escapeHtml(name)}">${escapeHtml(name)}</span>
+                            ${seq.type_status ? `<span class="queue-type" title="Type material: ${escapeHtml(seq.type_status)}" aria-label="Type material: ${escapeHtml(seq.type_status)}">T</span>` : ''}<span class="queue-accession" title="${escapeHtml(name)}${seq.type_status ? ` (${escapeHtml(seq.type_status)})` : ''}">${escapeHtml(name)}</span>
                             ${organism ? `<span class="queue-species">${escapeHtml(organism)}</span>` : ''}
                             ${location ? `<span class="queue-location">${escapeHtml(location)}</span>` : ''}
                         </div>
                         <span class="queue-length">${length}<span>bp</span></span>
+                        <button type="button" onclick="findTypeSequencesFor(${idx})" class="queue-find-types"
+                            title="Find type sequences close to this one (NCBI BLAST, type material only)"
+                            aria-label="Find type sequences close to this one"><i class="fas fa-certificate" aria-hidden="true"></i></button>
                         <button onclick="removeSequence(${idx})" class="queue-remove" title="Remove">×</button>
                     </li>
                 `;
@@ -2968,6 +3010,57 @@
         }
         updateQueueDisplay();
         return added;
+    }
+
+    // Alan 12/10/26 - Search NCBI's type material for the sequences closest to one queued
+    // sequence (pasted, uploaded or imported) and add them to the queue. Uses the NCBI
+    // panel's Min Identity and Max Results, and leaves the sequence of interest alone.
+    async function findTypeSequencesFor(index) {
+        const entry = sequenceQueue[index];
+        const sequence = String(entry?.sequence || '').replace(/[\s-]+/g, '');
+        if (!sequence) return;
+        if (blastRunning) {
+            showStatus('A BLAST search is already running. Please wait for it to finish.', 'info');
+            return;
+        }
+        const minIdentity = document.getElementById('blast_min_identity').value;
+        const maxSequences = document.getElementById('blast_max_sequences').value;
+        blastRunning = true;
+        updateBlastButtonState();
+        updateAddSequencesButtonState();
+        showStatus(`Searching NCBI type material for sequences close to ${entry.name || 'this sequence'}... This may take a minute.`, 'info');
+        try {
+            const csrfToken = document.querySelector('meta[name="csrf-token"]').getAttribute('content');
+            const resp = await fetchInBackground('/api/blast', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json', 'X-CSRFToken': csrfToken},
+                body: JSON.stringify({
+                    query: sequence, min_identity: minIdentity, max_sequences: maxSequences,
+                    type_material_only: true
+                })
+            });
+            const data = await resp.json();
+            if (data?.status === 'pending') {
+                throw Object.assign(new Error('NCBI is still working on this search. Click the same button again in a minute to collect the results.'),
+                    {expected: true, blastPending: true});
+            }
+            if (!resp.ok) throw httpError(resp, data.error || 'Type-material BLAST failed');
+            const found = (data.sequences || []).length;
+            const added = addSequences(data.sequences || []);
+            if (!found) {
+                showStatus(`No type sequences at ${minIdentity}% identity or more. Lower Min Identity in the NCBI BLAST panel to widen the search.`, 'warning');
+            } else {
+                showStatus(`${data.message}. Added ${added} new sequence${added === 1 ? '' : 's'} to the queue`
+                    + (added < found ? ` (${found - added} already there)` : '') + '.', 'success');
+            }
+        } catch (e) {
+            reportWorkflowFailure('tree_builder.type_material_blast', e);
+            showStatus(e.blastPending ? e.message : `Type-material BLAST error: ${e.message}`, e.blastPending ? 'info' : 'error');
+        } finally {
+            blastRunning = false;
+            updateBlastButtonState();
+            updateAddSequencesButtonState();
+        }
     }
 
     function removeSequence(index) {
@@ -3388,7 +3481,14 @@
         return JSON.stringify([pasteBlastQuery(config.input.value, source),
             document.getElementById(`${source}_min_identity`).value,
             document.getElementById(`${source}_max_sequences`).value,
-            source === 'mycomap_blast' ? mycomapProjectEntries() : []]);
+            source === 'mycomap_blast' ? mycomapProjectEntries() : [],
+            // Alan 12/10/26 - A type-material search is a different search to resume.
+            isTypeOnlyBlast(source)]);
+    }
+
+    // Alan 12/10/26 - Whether the NCBI panel's "Type material only" box is ticked.
+    function isTypeOnlyBlast(source) {
+        return source === 'blast' && Boolean(document.getElementById('blast_type_only')?.checked);
     }
 
     async function refreshMycomapAvailability() {
@@ -3447,7 +3547,9 @@
             showStatus(`List at most ${MAX_MYCOMAP_PROJECTS} MycoMap projects.`, 'error');
             return;
         }
-        const label = projects.length ? 'MycoMap Project BLAST' : config.label;
+        const typeOnly = isTypeOnlyBlast(source);
+        const label = projects.length ? 'MycoMap Project BLAST'
+            : (typeOnly ? 'NCBI type-material BLAST' : config.label);
         if (source === 'mycomap_blast' && !projects.length && !mycomapSearchAvailable) {
             showStatus('MycoMap BLAST is temporarily unavailable. Use NCBI BLAST while access is restored.', 'warning');
             return;
@@ -3470,12 +3572,13 @@
         config.button.innerHTML = '<i class="fas fa-spinner fa-spin mr-2"></i> Searching...';
         showStatus(projects.length
             ? `Running ${label} search... A project's first search downloads its sequences and can take a minute or two.`
-            : `Running ${config.label} search... This may take a minute.`, 'info');
+            : `Running ${label} search... This may take a minute.`, 'info');
 
         try {
             const csrfToken = document.querySelector('meta[name="csrf-token"]').getAttribute('content');
             const body = { query, min_identity: minIdentity, max_sequences: maxSequences };
             if (projects.length) body.projects = projects;
+            if (typeOnly) body.type_material_only = true;
             const resp = await fetchInBackground(projects.length ? '/api/mycomap/project-blast' : config.endpoint, {
                 method: 'POST',
                 headers: {
@@ -3509,7 +3612,11 @@
             markBlastQueryInQueue(text, source, queryRecord);
             const warnings = Array.isArray(data.warnings)
                 ? data.warnings.filter(warning => typeof warning === 'string') : [];
-            showStatus((projects.length && data.message ? `${data.message} ` : `${label} complete! `) +
+            // Alan 12/10/26 - A type search that finds nothing says how to widen it.
+            if (typeOnly && !(data.sequences || []).length) {
+                warnings.push(`No type sequences at ${minIdentity}% identity or more; try a lower Min Identity.`);
+            }
+            showStatus(((projects.length || typeOnly) && data.message ? `${data.message}. ` : `${label} complete! `) +
                 `Added ${added} new sequences to queue.` +
                 (warnings.length ? ` ${warnings.join(' ')}` : ''), warnings.length ? 'warning' : 'success');
             lastBlastQuery = query;
@@ -3677,6 +3784,8 @@
         config.input.addEventListener('input', updateBlastButtonState);
         config.button.addEventListener('click', () => runBlastSearch(source));
     });
+    // Alan 12/10/26 - Ticking "Type material only" makes it a different search (button label).
+    document.getElementById('blast_type_only')?.addEventListener('change', updateBlastButtonState);
     updateBlastButtonState();
 
     // =========================================================================

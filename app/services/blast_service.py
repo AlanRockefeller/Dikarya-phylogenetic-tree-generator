@@ -130,7 +130,9 @@ def _serialized_search(function):
         identity = args[0] if args else kwargs.get("min_identity", 90.0)
         limit = args[1] if len(args) > 1 else kwargs.get("max_sequences", 50)
         text = ",".join(sorted(query)) if isinstance(query, list) else query
-        key = _hash_query(text, identity, limit)
+        # Alan 12/10/26 - A type-material search is a different search: its own lock and RID.
+        key = _hash_query(text, identity, limit,
+                          type_material_only=bool(kwargs.get("type_material_only")))
         directory = Path(directory)
         directory.mkdir(parents=True, exist_ok=True)
         path = directory / f"{key}.pending.json"
@@ -409,12 +411,16 @@ def _poll_budget() -> float:
 @_serialized_search
 def blast_from_sequence(seq: str, config: Config, min_identity: float = 90.0,
                         max_sequences: int = DEFAULT_MAX_SEQUENCES, logger=logger,
-                        max_wait: Optional[float] = None) -> Dict:
+                        max_wait: Optional[float] = None,
+                        type_material_only: bool = False) -> Dict:
     """
     Perform remote BLAST using the given nucleotide sequence.
     Use caching if available.
+
+    type_material_only limits the search to sequences GenBank marks as coming
+    from type material (NCBI's sequence_from_type[filter]).
     """
-    query_hash = _hash_query(seq, min_identity, max_sequences)
+    query_hash = _hash_query(seq, min_identity, max_sequences, type_material_only=type_material_only)
     cached_result = _check_cache(query_hash, config)
     if cached_result:
         logger.info(f"BLAST cache hit for hash {query_hash}")
@@ -424,7 +430,8 @@ def blast_from_sequence(seq: str, config: Config, min_identity: float = 90.0,
     
     budget_token = _start_request_budget(max_wait)
     try:
-        rid, rtoe = _submit_or_resume(lambda: _submit_blast_request(seq, config, min_identity, max_sequences))
+        rid, rtoe = _submit_or_resume(lambda: _submit_blast_request(
+            seq, config, min_identity, max_sequences, type_material_only=type_material_only))
         logger.info(f"BLAST submitted. RID: {rid}, RTOE: {rtoe}")
         
         _poll_blast(rid, rtoe, config, logger, max_wait=_poll_budget())
@@ -463,7 +470,8 @@ def blast_from_sequence(seq: str, config: Config, min_identity: float = 90.0,
 @_serialized_search
 def blast_from_accessions(accessions: List[str], config: Config, min_identity: float = 90.0,
                           max_sequences: int = DEFAULT_MAX_SEQUENCES, logger=logger,
-                          max_wait: Optional[float] = None) -> Dict:
+                          max_wait: Optional[float] = None,
+                          type_material_only: bool = False) -> Dict:
     """
     Retrieve sequences for the provided accessions.
     Then run remote BLAST using the combined sequence.
@@ -472,7 +480,7 @@ def blast_from_accessions(accessions: List[str], config: Config, min_identity: f
     # Sort to ensure stable hash
     sorted_accessions = sorted(accessions)
     query_str = ",".join(sorted_accessions)
-    query_hash = _hash_query(query_str, min_identity, max_sequences)
+    query_hash = _hash_query(query_str, min_identity, max_sequences, type_material_only=type_material_only)
     
     cached_result = _check_cache(query_hash, config)
     if cached_result:
@@ -487,7 +495,8 @@ def blast_from_accessions(accessions: List[str], config: Config, min_identity: f
         def submit():
             query_fasta = fetch_fasta_for_accessions(sorted_accessions)
             _remaining_budget()
-            return _submit_blast_request(query_fasta, config, min_identity, max_sequences)
+            return _submit_blast_request(query_fasta, config, min_identity, max_sequences,
+                                         type_material_only=type_material_only)
         rid, rtoe = _submit_or_resume(submit)
         logger.info(f"BLAST submitted. RID: {rid}, RTOE: {rtoe}")
         
@@ -529,8 +538,12 @@ def blast_from_accessions(accessions: List[str], config: Config, min_identity: f
     finally:
         _end_request_budget(budget_token)
 
-def _hash_query(query_str: str, min_identity: float = 90.0, max_sequences: int = 50) -> str:
+def _hash_query(query_str: str, min_identity: float = 90.0, max_sequences: int = 50,
+                type_material_only: bool = False) -> str:
     raw = f"{query_str}|{min_identity}|{max_sequences}"
+    # Alan 12/10/26 - Appended only when set, so every existing cache entry keeps its key.
+    if type_material_only:
+        raw += "|type_material"
     return hashlib.sha256(raw.encode('utf-8')).hexdigest()
 
 def _has_record_longer_than(fasta_path: Path, limit: int) -> bool:
@@ -607,7 +620,11 @@ def _save_cache(query_hash: str, hit_accessions: List[str], hit_details: List[Di
         "metadata_path": str(json_path)
     }
 
-def _submit_blast_request(seq: str, config: Config = None, min_identity: float = 90.0, max_sequences: int = 50) -> Tuple[str, int]:
+TYPE_MATERIAL_ENTREZ_QUERY = "sequence_from_type[filter]"
+
+
+def _submit_blast_request(seq: str, config: Config = None, min_identity: float = 90.0, max_sequences: int = 50,
+                          type_material_only: bool = False) -> Tuple[str, int]:
     """Submit a BLAST request to NCBI and return RID and estimated wait time."""
     from app.config import Config as DefaultConfig
     if config is None:
@@ -622,8 +639,8 @@ def _submit_blast_request(seq: str, config: Config = None, min_identity: float =
     from app.services.log_context import stable_fingerprint
     logger.info(
         "event=blast.submitted Submitting BLAST request identity=%s max_hits=%s "
-        "query_bases=%s query_fingerprint=%s",
-        min_identity, max_sequences, len(seq), stable_fingerprint(seq),
+        "query_bases=%s query_fingerprint=%s type_material_only=%s",
+        min_identity, max_sequences, len(seq), stable_fingerprint(seq), bool(type_material_only),
     )
     
     params = {
@@ -637,6 +654,11 @@ def _submit_blast_request(seq: str, config: Config = None, min_identity: float =
         "FORMAT_TYPE": "JSON2",
         "EMAIL": config.BLAST_EMAIL
     }
+    if type_material_only:
+        # Alan 12/10/26 - NCBI's own type-material flag (GenBank /type_material and
+        # RefSeq's "from TYPE material"), applied by BLAST itself, so the hits are
+        # the closest types for this locus rather than a list matched by name.
+        params["ENTREZ_QUERY"] = TYPE_MATERIAL_ENTREZ_QUERY
     
     # Use _ncbi_request helper
     response = _ncbi_request("POST", NCBI_BLAST_URL, data=params, timeout=(10, 60))
