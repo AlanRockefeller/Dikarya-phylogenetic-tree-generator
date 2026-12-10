@@ -2642,7 +2642,16 @@
             if (!yDelta) return;
 
             // Update accumulated state
-            this.spacingState.y += yDelta;
+            // Alan 12/10/26 - Never space tips closer than their labels are tall: below that the
+            // names run into each other. The state is clamped too, so after hitting the floor a
+            // single + click opens the rows again instead of first paying back invisible steps.
+            // A decrease stops at the floor but never pushes rows apart (a large chosen font can
+            // put the floor above the current spacing).
+            const baseY = this.baseSpacing?.y || 20;
+            const currentPitch = Math.max(10, Math.min(100, baseY + this.spacingState.y));
+            const floorPitch = Math.min(100, Math.max(10, this._minimumTipPitch()));
+            const minPitch = yDelta < 0 ? Math.min(floorPitch, currentPitch) : 10;
+            this.spacingState.y = Math.max(minPitch - baseY, Math.min(100 - baseY, this.spacingState.y + yDelta));
 
             if (DEBUG_MODE) console.log('Spacing update:', { y: this.spacingState.y, yDelta });
 
@@ -2651,7 +2660,8 @@
             if (display && typeof display.spacing_x === 'function') {
                 try {
                     // Calculate new absolute values
-                    const targetY = Math.max(10, Math.min(100, (this.baseSpacing?.y || 20) + this.spacingState.y));
+                    // Alan 12/10/26 - Same floor as the state above (tips no closer than their labels).
+                    const targetY = Math.max(minPitch, Math.min(100, baseY + this.spacingState.y));
 
                     if (DEBUG_MODE) console.log('Incremental spacing update:', { targetY });
 
@@ -2679,9 +2689,69 @@
 
         // Alan 8/28/26 - Keep +/- on phylotree's D3 behavior so buttons and pinch update the
         // same __zoom transform; no spacing state or redraw participates in camera zoom.
+        // Alan 12/10/26 - The buttons used to scale about the middle of the tree pane, but on
+        // desktop the pane grows to the tree's full height, so its middle is usually far below
+        // the window and every click slid the tree down and right. Anchor instead on the top-left
+        // of the part of the pane that is on screen, so what the reader is looking at stays put.
+        // Zooming out stops once the whole tree is in view; further out is only empty space.
+        // Returns 'zoomed', or 'limit' when the button could not go further.
         zoomCamera(factor) {
             const display = this.tree?.display;
-            return Boolean(display && typeof display.zoom_by === 'function' && display.zoom_by(factor));
+            const svgNode = this.container?.querySelector('svg');
+            if (!display || typeof display.set_camera !== 'function' || !svgNode || !(factor > 0)) return false;
+            let t;
+            try { t = window.d3v7.zoomTransform(this.cachedZoomNode || svgNode); } catch (_) { return false; }
+            const k0 = t.k || 1;
+            // 0.1-10 is the zoom behaviour's own range (phylotree.js scaleExtent).
+            let k1 = Math.max(0.1, Math.min(10, k0 * factor));
+            if (factor < 1) {
+                const floor = this._wholeTreeZoom();
+                if (floor) k1 = Math.max(k1, Math.min(floor, k0));
+            }
+            if (Math.abs(k1 - k0) < 1e-6) return 'limit';
+            const svgRect = svgNode.getBoundingClientRect();
+            const pane = this.container.getBoundingClientRect();
+            // The tree's own top-left corner when it is on screen (so it does not drift), else
+            // the top-left of the visible part of the pane.
+            const treeRect = svgNode.querySelector('.phylotree-container')?.getBoundingClientRect();
+            const anchorX = Math.max(pane.left, 0, treeRect ? treeRect.left : -Infinity);
+            const anchorY = Math.max(pane.top, 0, treeRect ? treeRect.top : -Infinity);
+            const px = anchorX - svgRect.left;
+            const py = anchorY - svgRect.top;
+            const ratio = k1 / k0;
+            return display.set_camera(k1, px - (px - t.x) * ratio, py - (py - t.y) * ratio) ? 'zoomed' : false;
+        }
+
+        // Alan 12/10/26 - The zoom at which the whole drawn tree fits one window (never above
+        // 1), or null when it cannot be measured. The pane usually starts half way down the
+        // page, under the toolbar, but the reader can scroll it up, so a full window is the
+        // honest measure of "the whole tree is in view"; the pane's own width still applies.
+        _wholeTreeZoom() {
+            const group = this.container?.querySelector('svg .phylotree-container');
+            if (!group) return null;
+            let box;
+            try { box = group.getBBox(); } catch (_) { return null; }
+            if (!(box.width > 0 && box.height > 0)) return null;
+            const pane = this.container.getBoundingClientRect();
+            // In full screen the pane has a fixed height, which caps it.
+            const expanded = document.body.classList.contains('tree-expanded');
+            const visibleHeight = Math.min(window.innerHeight || 800, expanded ? this.container.clientHeight : Infinity);
+            const visibleWidth = Math.min(pane.right, window.innerWidth || pane.right) - Math.max(0, pane.left);
+            if (!(visibleHeight > 0 && visibleWidth > 0)) return null;
+            return Math.min(1, (visibleHeight - 16) / box.height, (visibleWidth - 16) / box.width);
+        }
+
+        // Alan 12/10/26 - The tip label size the reader chose (Layout -> font size), in screen px.
+        _tipBaseFontPx() {
+            const input = document.getElementById("input-tip-font");
+            const fromInput = input ? Number(input.value) : NaN;
+            return Number.isFinite(fromInput) && fromInput > 0 ? fromInput : (this.options.tipBasePx || 14);
+        }
+
+        // Alan 12/10/26 - Closest vertical spacing at which full-size tip labels do not touch.
+        _minimumTipPitch() {
+            // A label's box is ~1.17x its font size, so 1.25x leaves a sliver between rows.
+            return Math.ceil(this._tipBaseFontPx() * 1.25);
         }
 
         // Alan 7/17/26 - Replace the relative spacing state so persisted preferences do not compound after redraws.
@@ -4871,9 +4941,24 @@
             if (tIn && !isNaN(tIn.value)) tipBase = Number(tIn.value);
 
             // Limit text size to be readable
-            const tipFontSvgPx = Math.max(1, tipBase / visualK);
-            const supportFontSvgPx = Math.max(1, supportBase / visualK);
-            const haloSvgPx = Math.max(0.75, 3 / visualK);
+            let tipFontSvgPx = Math.max(1, tipBase / visualK);
+            // Alan 12/10/26 - Labels are held at a constant screen size while the camera zooms,
+            // so zooming out only pulled the rows together until the names ran into each other
+            // (three clicks of - on a 136-tip tree). Once a row is shorter on screen than the
+            // label, shrink the labels with the zoom instead, so they always fit their row.
+            // Only when zoomed out, and never below the label's size at 100%, so a large font
+            // the reader chose is left as it is.
+            let rowFit = 1;
+            const rowPitch = uniformZoom || visualK >= 1 ? 0 : Number(this.tree?.display?.spacing_x?.());
+            if (rowPitch > 0) {
+                const fitted = Math.max(rowPitch * 0.8, tipBase);
+                if (tipFontSvgPx > fitted) {
+                    rowFit = fitted / tipFontSvgPx;
+                    tipFontSvgPx = fitted;
+                }
+            }
+            const supportFontSvgPx = Math.max(1, supportBase / visualK) * rowFit;
+            const haloSvgPx = Math.max(0.75, 3 / visualK) * rowFit;
             // Alan 11/11/26 - Remembered for _sizeTipLabel, which re-applies it on each relayout.
             this._tipTextSizing = { fontPx: tipFontSvgPx, visualK };
 
@@ -4912,7 +4997,8 @@
                     if (isTipZone) { offRoot += 8; finalSize = Math.max(6, supportBase - 1); }
                 } else if (isTipZone) { offRoot += 20; offPerp += 14; finalSize = Math.max(6, supportBase - 1); }
 
-                const sz = Math.max(1, finalSize / visualK);
+                // Alan 12/10/26 - Support values shrink with the tip labels when rows get tight.
+                const sz = Math.max(1, finalSize / visualK) * rowFit;
                 const xOff = (ux * offRoot + px * offPerp) / visualK;
                 // Vertical adjust
                 const yOff = (uy * offRoot + py * offPerp) / visualK;

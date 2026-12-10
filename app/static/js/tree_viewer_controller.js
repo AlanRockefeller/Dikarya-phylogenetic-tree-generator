@@ -5020,7 +5020,11 @@ document.addEventListener('DOMContentLoaded', async () => {
         // Alan 8/28/26 - Use the same D3 camera behavior as pinch instead of synthesizing a
         // wheel event; reciprocal factors make one + followed by one - restore the scale.
         const factor = delta < 0 ? 1.25 : 1 / 1.25;
-        viewer?.zoomCamera(factor);
+        const result = viewer?.zoomCamera(factor);
+        // Alan 12/10/26 - Say why - stopped working: zooming out ends once the whole tree is in view.
+        if (result === 'limit' && factor < 1) {
+            showStatus('The whole tree is already in view.', 'info', 1800);
+        }
     }
 
     function wireBackendActions() {
