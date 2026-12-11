@@ -94,3 +94,7 @@ type_sequence*_2026-10-17.csv
 
 # Local convenience symlink to cache/type_specimens/mycomap_type_specimens.json.
 /current-type-sequences.json
+
+# Standalone taxon report pages served by app/taxa at /taxa/<Name>.
+# Content is deployed straight to the server and deliberately kept out of the repo.
+/taxa/

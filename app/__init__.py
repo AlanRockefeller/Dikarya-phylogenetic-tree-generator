@@ -427,6 +427,10 @@ def create_app(config_name='default'):
     from app.monitoring import bp as monitoring_bp
     app.register_blueprint(monitoring_bp)
 
+    # Standalone taxon pages (static folders under taxa/) at /taxa/<Name>.
+    from app.taxa import bp as taxa_bp
+    app.register_blueprint(taxa_bp)
+
     # Public token-authenticated API. CSRF-exempt as a whole -- protection
     # comes from the bearer token requirement, not from CSRF cookies. The
     # internal /api/ blueprint above stays CSRF-protected for the browser UI.
