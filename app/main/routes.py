@@ -1181,6 +1181,17 @@ def job_viewer(job_id):
         logger.exception("Could not resolve type specimens for job %s", job_id)
         type_specimens = {"records": {}, "names": {}}
 
+    # Alan 12/12/26 - Which iNaturalist / Mushroom Observer / GenBank records
+    # each tip names, for the hover cards and the map (tip_record_service.py).
+    # Offline (no network); the cards themselves are fetched by the viewer on
+    # demand. Display metadata only; a failure must never stop the tree rendering.
+    try:
+        from app.services.tip_record_service import tip_refs_for_job
+        tip_record_refs = tip_refs_for_job(job_dir, job_details.get("sequence_metadata"))
+    except Exception:
+        logger.exception("Could not resolve tip record references for job %s", job_id)
+        tip_record_refs = {"names": {}}
+
     # Suspected dirty read ends (dirty_read_service.py), shared by the tree and alignment viewers.
     # Display metadata only, like the type markers; a failure must never stop the tree rendering.
     try:
@@ -1207,6 +1218,7 @@ def job_viewer(job_id):
         'job_viewer.html', job_id=job_id, job_details=job_details, view_only=view_only,
         social=_job_social_meta(job_id, job_dir),
         type_specimens=type_specimens,
+        tip_record_refs=tip_record_refs,
         dirty_reads=dirty_reads,
         claude_review_enabled=claude_review_enabled(),
         tree_support_context=tree_support_context,

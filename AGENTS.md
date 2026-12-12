@@ -934,6 +934,50 @@ When a new CLI version is published:
   rows hold an unambiguous base. It is not the BLAST `identity` in
   `sequence_metadata`, and it reads tree state without ever creating or saving
   it.
+- **Tip record cards and the map (added 2026-12-12) resolve references on the
+  server only.** `app/services/tip_record_service.py` works out which
+  `inat:N` / `mo:N` / `gb:ACC` records each input header names
+  (`tip_refs_for_job()`, the same header/metadata walk as
+  `type_specimens_for_job()`, through `extract_mycomap_observation_references()`
+  and `record_accession()` with the compact-MO provenance rule), and the viewer
+  gets the result as `window.TIP_RECORD_REFS`. There is deliberately **no JS
+  copy of the label patterns**; do not add one. The cards come from
+  `GET /api/job/<id>/tip-records`, which resolves only the job's own references
+  (never an id from the request), spends at most `REQUEST_BUDGET_SECONDS` (8 s)
+  per call, returns the rest as `pending`, and is polled by the viewer. It is
+  fetched on the first hover or when the map opens -- never during page load,
+  which keeps it off the `render()` -> `settleLayoutNow()` path.
+  - Fetchers: iNaturalist v2 through the shared iNat pacer
+    (`_take_inat_slot`), Mushroom Observer API2 (`detail=high`), GenBank through
+    `fetch_annotation_records()` with the MycoMap curated name overriding
+    GenBank's. `_parse_genbank_xml()` now also returns `references`.
+  - Cache: one JSON file per record under `Config.TIP_RECORD_CACHE_DIR`
+    (`cache/tip_records`, tree:dikarya 2775), shared by every job: 7 days for
+    iNat/MO, 90 for GenBank, 1 for not-found. A stale card is served while its
+    refresh fails. Bump `CARD_VERSION` when the card shape changes.
+  - The browser loads photos directly, so `photo.url` is kept only for
+    `PHOTO_HOSTS`. Cards are built with `createElement`/`textContent`
+    (`app/static/js/tree_tip_records.js`); record text never goes through
+    `innerHTML`. The card is an HTML element outside the SVG, so exports never
+    contain it.
+  - An obscured iNaturalist point (randomised by iNat) or a Mushroom Observer
+    point taken from its location box is always flagged (`obscured` /
+    `approximate` with `accuracy_m`), drawn as a hollow ring on the map, and
+    labelled in the card. Never present one as an exact collection site.
+  - The map (`app/static/js/tree_map_view.js`) is MapLibre GL JS 5.24.1,
+    vendored (`static/vendor/maplibre-gl-5.24.1.*`, hashes in
+    `VENDORED_HASHES.txt`) and loaded only when the map opens, on OpenFreeMap
+    tiles (positron/dark, no key). It sits in `#tree-split` beside the tree
+    (below it on narrow screens); open state and width are localStorage
+    preferences, not tree state. A map left open restores the split before the
+    first render so the tree is fitted once. A pin is coloured by its source
+    (iNat green, MO purple, GenBank blue) unless any mapped tip is in a colour
+    group; then pins follow the groups and ungrouped ones are grey, because the
+    group palette reuses those hues. The key lists only what is on the map.
+    `M` toggles it; the node menu has
+    "Show record card", "Show on map" and "Show clade on map"; a tip's
+    "Show on map" maps the whole selection when the tip is part of a
+    multi-tip one, like Prune and Copy.
 - **phylotree's built-in "Reroot on this node" stays off (`'reroot': false`).**
   It rerooted only the browser's copy, so every clade on the new root path
   hashed to a stable ID the server's tree lacks and Rotate failed with "Unknown

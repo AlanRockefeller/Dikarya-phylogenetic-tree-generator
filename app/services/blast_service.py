@@ -1272,6 +1272,39 @@ def _report_unresolved_accessions(failed: List[str], recovered: int) -> None:
         recovered_count=recovered,
     )
 
+def _parse_genbank_references(gb_seq) -> List[Dict[str, Any]]:
+    """The GBReference entries of one GBSeq element, in record order.
+
+    Each is ``{"authors": [...], "title", "journal", "pubmed"}``. A "Direct
+    Submission" reference is kept (flagged ``direct_submission``) because it is
+    often the only one an unpublished record has; callers decide which to show.
+    """
+    references: List[Dict[str, Any]] = []
+    container = gb_seq.find("GBSeq_references")
+    if container is None:
+        return references
+    for ref in container.findall("GBReference"):
+        authors = [" ".join((a.text or "").split())
+                   for a in ref.findall("GBReference_authors/GBAuthor")]
+        authors = [a for a in authors if a]
+        consortium = " ".join((ref.findtext("GBReference_consortium", "") or "").split())
+        if not authors and consortium:
+            authors = [consortium]
+        title = " ".join((ref.findtext("GBReference_title", "") or "").split())
+        journal = " ".join((ref.findtext("GBReference_journal", "") or "").split())
+        pubmed = (ref.findtext("GBReference_pubmed", "") or "").strip()
+        if not (authors or title or journal):
+            continue
+        references.append({
+            "authors": authors,
+            "title": title,
+            "journal": journal,
+            "pubmed": pubmed if pubmed.isdigit() else "",
+            "direct_submission": title.casefold() == "direct submission",
+        })
+    return references
+
+
 def _parse_genbank_xml(xml_text: str) -> Dict[str, Dict]:
     """
     Parse GenBank XML string.
@@ -1365,7 +1398,11 @@ def _parse_genbank_xml(xml_text: str) -> Dict[str, Dict]:
                 "sequence": clean_seq,
                 "source_features": source_quals,
                 "type_material": type_material,
-                "blob": " ".join(blob_parts)
+                "blob": " ".join(blob_parts),
+                # Alan 12/12/26 - The record's citations, for the tree viewer's
+                # tip cards (tip_record_service). Additive: no other caller
+                # reads this key.
+                "references": _parse_genbank_references(gb_seq),
             }
             
             if acc:

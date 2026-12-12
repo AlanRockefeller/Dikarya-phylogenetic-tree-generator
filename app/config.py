@@ -465,6 +465,11 @@ class Config:
     # (mycomap_project_blast_service.py); group dikarya, 2775, like the above.
     MYCOMAP_PROJECT_CACHE_DIR = Path(os.environ.get('MYCOMAP_PROJECT_CACHE_DIR')
                                      or BASE_DIR / 'cache' / 'mycomap_projects')
+    # Tree viewer tip cards and map (tip_record_service.py): one JSON file per
+    # iNaturalist / Mushroom Observer / GenBank record, shared across jobs.
+    # Group dikarya, 2775, like the caches above.
+    TIP_RECORD_CACHE_DIR = Path(os.environ.get('TIP_RECORD_CACHE_DIR')
+                                or BASE_DIR / 'cache' / 'tip_records')
     # ITSx HMM profiles, used by pyitsx for optional ITS1/5.8S/ITS2 extraction.
     ITSX_HMM_DIR = Path(os.environ.get('ITSX_HMM_DIR') or BASE_DIR / 'cache' / 'itsx' / 'HMMs')
     BLAST_EMAIL = os.environ.get('BLAST_EMAIL', '')

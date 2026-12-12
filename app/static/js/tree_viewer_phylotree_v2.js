@@ -1378,6 +1378,32 @@
                         },
                         (node) => !window.VIEW_ONLY && this._getContextMycomapRecordReferences(node).length > 0
                     ]);
+                    // Alan 12/12/26 - The tip's record card (tree_tip_records.js), pinned open: the
+                    // way to reach it on touch screens, where there is no hover.
+                    n.menu_items.push([
+                        () => 'Show record card',
+                        (node) => window.DikaryaTipRecords?.showCardForNode(node, { pinned: true }),
+                        (node) => Boolean(window.DikaryaTipRecords?.refsForNode(node).length)
+                    ]);
+                    // Alan 12/12/26 - Pan the collection-site map to this tip (tree_map_view.js).
+                    // Alan 12/12/26 - When the clicked tip is part of a multi-tip selection (e.g. a
+                    // clade picked with "All descendant branches"), map the whole selection instead,
+                    // as Prune and Copy already act on the selection the click belongs to.
+                    n.menu_items.push([
+                        (node) => {
+                            const count = this._getContextSelectedLeaves(node).length;
+                            return count > 1 ? `Show ${count} selected tips on map` : 'Show on map';
+                        },
+                        (node) => {
+                            const selected = this._getContextSelectedLeaves(node);
+                            if (selected.length > 1) window.DikaryaTreeMap?.showNodes(selected, 'of the selection');
+                            else window.DikaryaTreeMap?.showNodes(node);
+                        },
+                        // Alan 12/12/26 - Offered when this tip, or the selection it belongs to, links a record.
+                        (node) => Boolean(window.DikaryaTreeMap?.isAvailable()
+                            && (window.DikaryaTipRecords?.refsForNode(node).length
+                                || this._getContextSelectedLeaves(node).some(leaf => window.DikaryaTipRecords?.refsForNode(leaf).length)))
+                    ]);
                 }
                 // Alan 8/17/26 - Annotation actions are registered for every parented node above;
                 // internal-node-specific registration here now only adds rotation.
@@ -1400,6 +1426,13 @@
                             (node) => this.stretchCladeToWidth(node),
                             (node) => this.options.layout !== 'radial' && !node.collapsed
                                 && this._visibleDescendantTips(node).length >= 2
+                        ]);
+                        // Alan 12/12/26 - Filter the collection-site map to this clade's tips.
+                        n.menu_items.push([
+                            () => 'Show clade on map',
+                            (node) => window.DikaryaTreeMap?.showNodes(node),
+                            (node) => Boolean(window.DikaryaTreeMap?.isAvailable()
+                                && window.DikaryaTreeMap.countLinkedLeaves(node) > 0)
                         ]);
                         // Alan 8/24/26 - Bulk collapse/expand of the SELECTED clades. These act on
                         // the selection, not on the clicked node, so they are registered on every

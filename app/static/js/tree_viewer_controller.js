@@ -3345,6 +3345,16 @@ document.addEventListener('DOMContentLoaded', async () => {
         };
 
         viewer = new DikaryaTreeViewer('tree-container', callbacks, initialOptions);
+        // Alan 12/12/26 - Tip record cards and the map (tree_tip_records.js, tree_map_view.js).
+        // Initialised before the first render: a map left open restores the split layout now,
+        // so the tree is fitted to its final width once instead of jumping when the map opens.
+        window.dikaryaViewer = viewer;
+        try {
+            if (window.DikaryaTipRecords) window.DikaryaTipRecords.init(viewer);
+            if (window.DikaryaTreeMap) window.DikaryaTreeMap.init(viewer);
+        } catch (mapErr) {
+            console.warn('Tip records/map unavailable:', mapErr);
+        }
 
         // One-time UI wiring
         wireUI();
@@ -3533,6 +3543,13 @@ document.addEventListener('DOMContentLoaded', async () => {
             syncSequenceFilterUI(viewer.getSequenceFilterStats());
             // Alan 5/14/26 - Refresh toolbar buttons after render so Alignment Viewer sees the loaded tip order.
             updateButtons();
+            // Alan 12/12/26 - Re-pin the map to this tree's tips (after prune, add, recompute), after the
+            // layout has settled; opening a map left open from a previous visit starts here too.
+            try {
+                if (window.DikaryaTreeMap) window.DikaryaTreeMap.treeRendered();
+            } catch (mapErr) {
+                console.warn('Map refresh failed:', mapErr);
+            }
 
         } catch (err) {
             console.error("Tree Load Error:", err);
@@ -5388,6 +5405,10 @@ document.addEventListener('DOMContentLoaded', async () => {
             // Alan 7/20/26 - S cycles the existing original, ascending, and descending node sort modes.
             } else if (key === 's' && viewer) {
                 getEl('btn-ladderize')?.click();
+                handled = true;
+            // Alan 12/12/26 - M shows or hides the collection-site map, when this tree has one.
+            } else if (key === 'm' && !e.shiftKey && getEl('btn-map-view') && !getEl('btn-map-view').hidden) {
+                getEl('btn-map-view').click();
                 handled = true;
             // Alan 9/23/26 - F fills the window with the tree and its toolbar; F again or Esc leaves.
             } else if (key === 'f') {

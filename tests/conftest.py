@@ -149,6 +149,23 @@ def _isolate_inat_redis_keys():
 
 
 @pytest.fixture(autouse=True, scope="session")
+def _isolate_tip_record_cache(tmp_path_factory):
+    """Keep tip cards written by tests out of the shared cache/tip_records.
+
+    Alan 12/12/26 - tip_record_service writes every card it fetches under
+    Config.TIP_RECORD_CACHE_DIR, which the live site reads.
+    """
+    from app.config import Config
+
+    original = Config.TIP_RECORD_CACHE_DIR
+    Config.TIP_RECORD_CACHE_DIR = tmp_path_factory.mktemp("tip-records")
+    try:
+        yield Config.TIP_RECORD_CACHE_DIR
+    finally:
+        Config.TIP_RECORD_CACHE_DIR = original
+
+
+@pytest.fixture(autouse=True, scope="session")
 def _isolate_type_specimen_cache(tmp_path_factory):
     """Keep GenBank /type_material answers from tests out of the real cache.
 

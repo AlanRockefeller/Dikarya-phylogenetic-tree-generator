@@ -4448,6 +4448,45 @@ def closest_type_specimen(job_id):
         return _server_error(e, where="closest_type")
 
 
+# Alan 12/12/26 - Record cards and map points for the tree viewer's tips
+# (tip_record_service.py). Public like the viewer itself (check_job_access
+# "view"), and it resolves only the references the job's own headers name, so
+# it cannot be used to make Dikarya fetch arbitrary records. The viewer polls
+# while "pending" is non-empty; each call spends at most ~8 s fetching.
+@bp.route('/job/<job_id>/tip-records', methods=['GET'])
+@limiter.limit("40 per minute; 800 per hour")
+def job_tip_records(job_id):
+    """iNaturalist / Mushroom Observer / GenBank cards for this tree's tips."""
+    if not validate_job_id(job_id):
+        return jsonify({"status": "error", "error": "Invalid job ID format"}), 400
+    _, error_msg, status_code = check_job_access(job_id, mode="view")
+    if error_msg:
+        return jsonify({"status": "error", "error": error_msg}), status_code
+    try:
+        import json  # module-level import is deliberately avoided in this file
+        from app.services.tip_record_service import (
+            job_refs, resolve_tip_records, tip_refs_for_job,
+        )
+        job_dir = Config.JOB_DIR / job_id
+        input_info_path = job_dir / "input_info.json"
+        sequence_metadata = []
+        if validate_safe_file_path(input_info_path, job_dir) and input_info_path.exists():
+            try:
+                with open(input_info_path, "r") as handle:
+                    stored = json.load(handle)
+                if isinstance(stored, dict):
+                    sequence_metadata = stored.get("sequence_metadata") or []
+            except (OSError, ValueError):
+                sequence_metadata = []
+        mapping = tip_refs_for_job(job_dir, sequence_metadata)
+        result = resolve_tip_records(job_id, job_refs(mapping.get("names") or {}))
+        response = jsonify({"status": "ok", "names": mapping.get("names") or {}, **result})
+        response.headers["Cache-Control"] = "no-store"
+        return response
+    except Exception as e:
+        return _server_error(e, where="tip_records")
+
+
 @bp.route('/job/<job_id>/tree/rotate', methods=['POST'])
 def rotate_tree_node(job_id):
     if not validate_job_id(job_id):
