@@ -225,7 +225,10 @@ def _strip_mafft_reverse_prefix(text: str) -> str:
 
 
 # The ambiguous one: letters immediately followed by digits, no separator.
-_MO_COMPACT_PATTERN = r"\bmo(\d{5,12})(?:[_-]\d+)?\b"
+# Alan 12/12/26 - Never a versioned token: "MO123456.1" is a GenBank accession
+# (no Mushroom Observer label carries a version), and reading it as mo:123456
+# kept a MycoMap local copy of that record out of its accession dedup group.
+_MO_COMPACT_PATTERN = r"\bmo(\d{5,12})(?:[_-]\d+)?\b(?!\.\d)"
 
 
 def extract_mycomap_observation_references(

@@ -260,11 +260,84 @@ def record_accession(header: str, metadata: Optional[Dict[str, Any]] = None) -> 
         if usable(text):
             return text.upper()
 
+    # Alan 12/12/26 - Set by dedupe_by_observation() when this record survived
+    # an accession group and the GenBank record it replaced was removed: the
+    # accession was verified on that record, so the provenance rule for a bare
+    # MO token does not apply to it.
+    inherited = str(metadata.get("genbank_accession") or "").strip()
+    if inherited and is_genbank_accession(inherited):
+        return inherited.upper()
+
     # A MAFFT-reversed record ("_R_MO123456.1") is still that accession.
     first = re.sub(r"^_R_", "", str(header or "").lstrip(">").strip()).split(None, 1)
     if first and usable(first[0]):
         return first[0].upper()
     return ""
+
+
+_LABEL_TOKEN_SPLIT_RE = re.compile(r"[\s|/,;()\[\]]+")
+
+
+def _label_accession(header: str, metadata: Optional[Dict[str, Any]] = None) -> str:
+    """The one GenBank accession a MycoMap local hit's label names, or ''.
+
+    Alan 12/12/26 - MycoMap's local database holds its own copies of GenBank
+    records, labelled with their internal id first and the accession later
+    ("MycoMap#df-47-72-15120 OQ382895.1 Phlegmacium americanocyanities
+    HOLOTYPE WA"). record_accession() reads only the first token, so such a
+    copy -- here a 296 bp ITS2-only trimming of the 721 bp GenBank record that
+    also came in as an NCBI hit -- was never grouped with that record, and job
+    s65m drew both as separate tips in different parts of the tree.
+
+    Used only to *group* records for the dedup pass below, where the
+    near-identical check still has to pass before anything is removed; it is
+    deliberately not part of record_accession(), which also drives type-specimen
+    marking. Limited to MycoMap local hits, whose labels are database copies:
+    a pasted header naming an accession ("my collection, closest OQ382895")
+    must never pull the user's own sequence into a GenBank record's group. A
+    label naming two different accessions (two loci, "compare ...") is
+    ambiguous and yields nothing. The bare ``MO123456`` token is a Mushroom
+    Observer number on these records, so only a versioned one counts -- and it
+    counts wherever it stands, the leading token included: record_accession()
+    refuses a leading ``MO123456.1`` on a local hit, so skipping the first token
+    here would let a later "compare KM248898" look unambiguous.
+
+    Alan 12/12/26 - The same two exclusions as
+    mycomap_service._header_accession_identifier(): a parenthetical or
+    bracketed note is about another record ("Entoloma undulatosporum (match to
+    dirty holotype PX412020) EU UDB0799647" names the holotype it resembles,
+    not itself -- grouping on it removed the curator's record), and a token of
+    the record's own voucher is a herbarium number, never its accession.
+    """
+    from app.services.fasta_utils import is_genbank_accession
+    from app.services.mycomap_service import _strip_header_notes
+
+    metadata = metadata or {}
+    if str(metadata.get("hit_source") or "").strip().lower() != "local":
+        return ""
+    def label_tokens(value: str) -> List[str]:
+        # Vouchers are split on the same boundaries as the label, so a voucher
+        # "F19990/OC98" excludes the label token "F19990".
+        return [
+            part.strip().rstrip(".:")
+            for part in _LABEL_TOKEN_SPLIT_RE.split(str(value or ""))
+            if part.strip().rstrip(".:")
+        ]
+
+    voucher_tokens = {
+        part.casefold() for part in label_tokens(metadata.get("voucher") or "")
+    }
+    text = _strip_header_notes(str(header or "").lstrip(">").strip()).strip()
+    found = set()
+    for token in label_tokens(text):
+        if not is_genbank_accession(token):
+            continue
+        if token.casefold() in voucher_tokens:
+            continue
+        if _COMPACT_MO_RE.match(token) and not _VERSIONED_COMPACT_MO_RE.match(token):
+            continue
+        found.add(token.upper().split(".", 1)[0])
+    return found.pop() if len(found) == 1 else ""
 
 
 def _resolve_genbank_references(
@@ -440,11 +513,13 @@ def dedupe_by_observation(
 
         references: List[str] = []
         accessions: List[str] = []
+        label_accessions: List[str] = []
         for index, record in enumerate(records):
             metadata = metadata_for(index, record)
             name = str(record.get("name") or "")
             references.append(observation_reference(name, metadata))
             accessions.append(record_accession(name, metadata))
+            label_accessions.append(_label_accession(name, metadata))
 
         if resolve_genbank_references:
             try:
@@ -459,13 +534,16 @@ def dedupe_by_observation(
         for index, reference in enumerate(references):
             if reference:
                 groups.setdefault(reference, []).append(index)
-            elif accessions[index]:
+            elif accessions[index] or label_accessions[index]:
                 # No observation number, but the same GenBank record can still
                 # arrive twice -- e.g. a MycoMap BLAST hit sourced from NCBI
-                # ("NR_173927") beside MycoMap's local copy ("NR_173927.1").
-                # Group on the unversioned accession; the near-identical check
-                # below still guards against collapsing different sequences.
-                base = accessions[index].split(".", 1)[0]
+                # ("NR_173927") beside MycoMap's local copy ("NR_173927.1"),
+                # including a local copy that names the accession only further
+                # along its label (_label_accession). Group on the unversioned
+                # accession; the near-identical check below still guards
+                # against collapsing different sequences, and the longest read
+                # is the one kept.
+                base = (accessions[index] or label_accessions[index]).split(".", 1)[0]
                 groups.setdefault(f"{ACCESSION_GROUP_PREFIX}{base}", []).append(index)
 
         # index of a removed record -> {kept_index, difference, reference}
@@ -534,6 +612,47 @@ def dedupe_by_observation(
 
         if not dropped:
             return sequence_text, sequence_metadata, []
+
+        # Alan 12/12/26 - A MycoMap local copy that outlives the GenBank record
+        # of the same accession (it is longer, or first at equal length) has
+        # no accession record_accession() can read -- its label leads with
+        # "MycoMap#...". Without this the worker could not resolve its GenBank
+        # observation and the tip lost its type-specimen marker. Only the
+        # removed record's own verified accession is carried, never a label
+        # token, and only onto a survivor that has none. Only for accession
+        # groups: there every record names the same accession, whereas an
+        # observation group can hold several GenBank records with different
+        # accessions, and picking one would be a guess the type-specimen
+        # marking then trusts. The NCBI DEFINITION line goes with it when it
+        # carries RefSeq's "from TYPE material" marker, which
+        # type_specimens_for_job() falls back on when the accession is in none
+        # of its indexes.
+        from app.services.type_specimen_service import FROM_TYPE_MATERIAL_RE
+
+        for index in sorted(dropped):
+            kept_index = dropped[index]["kept_index"]
+            removed_metadata = metadata_for(index, records[index])
+            kept_metadata = metadata_for(kept_index, records[kept_index])
+            if not removed_metadata or not kept_metadata:
+                continue
+            # The BLAST query designation follows the record that represents
+            # it, as the outgroup does: apply_blast_query_sequence_of_interest()
+            # looks for exactly one flagged row among the survivors. The flag
+            # is moved, not copied, so the copy stored with the removal does
+            # not make a "rebuild including duplicates" hold two flagged rows.
+            if removed_metadata.get("blast_query") is True:
+                kept_metadata["blast_query"] = True
+                removed_metadata.pop("blast_query", None)
+            if not dropped[index]["reference"].startswith(ACCESSION_GROUP_PREFIX):
+                continue
+            if accessions[kept_index] or not accessions[index]:
+                continue
+            if not kept_metadata.get("genbank_accession"):
+                kept_metadata["genbank_accession"] = accessions[index]
+            description = str(removed_metadata.get("raw_ncbi_description") or "")
+            if (FROM_TYPE_MATERIAL_RE.search(description)
+                    and not str(kept_metadata.get("raw_ncbi_description") or "").strip()):
+                kept_metadata["raw_ncbi_description"] = description
 
         # Apply the merged labels before describing the removals, so every
         # "same observation as ..." message names the tip as it now reads.
