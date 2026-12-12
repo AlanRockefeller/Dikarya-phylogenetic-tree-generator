@@ -98,3 +98,6 @@ type_sequence*_2026-10-17.csv
 # Standalone taxon report pages served by app/taxa at /taxa/<Name>.
 # Content is deployed straight to the server and deliberately kept out of the repo.
 /taxa/
+
+# PDFs served at /papers; kept only on the server, never in git.
+/papers/
