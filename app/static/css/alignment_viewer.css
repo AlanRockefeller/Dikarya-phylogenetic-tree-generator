@@ -631,3 +631,57 @@ body.av-col-resizing {
     background-image: repeating-linear-gradient(135deg, rgba(251, 191, 36, 0.35) 0 2px, transparent 2px 5px);
     box-shadow: inset 0 -2px 0 rgba(251, 191, 36, 0.7);
 }
+
+/* Coverage beside each name (12/11/26): the bar is the whole alignment; grey is where the
+   row has sequence, green the stretch it can be compared over against the baseline. The
+   text is "differences/shared positions" -- never a bare difference count. */
+.alignment-viewer .av-cov {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    width: 120px;
+    font-size: 10px;
+    font-variant-numeric: tabular-nums;
+    color: #4b5563;
+}
+.alignment-viewer .av-cov-bar {
+    position: relative;
+    flex: none;
+    width: 44px;
+    height: 7px;
+    border-radius: 2px;
+    background: #e5e7eb;
+    overflow: hidden;
+}
+.alignment-viewer .av-cov-own,
+.alignment-viewer .av-cov-shared {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    min-width: 1px;
+}
+.alignment-viewer .av-cov-own { background: #9ca3af; }
+.alignment-viewer .av-cov-shared { background: #15803d; }
+.alignment-viewer .av-cov-shared.av-cov-shared-low { background: #d97706; }
+.alignment-viewer .av-cov-ref .av-cov-own { background: #2563eb; }
+.alignment-viewer .av-cov-text {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.alignment-viewer .av-cov-low .av-cov-text { color: #b45309; font-weight: 600; }
+.alignment-viewer .av-cov-none .av-cov-text { color: #b91c1c; font-weight: 600; }
+.alignment-viewer .av-cov-ref .av-cov-text { color: #1d4ed8; font-weight: 600; }
+
+.dark .alignment-viewer .av-cov { color: #9ca3af; }
+.dark .alignment-viewer .av-cov-bar { background: #374151; }
+.dark .alignment-viewer .av-cov-own { background: #6b7280; }
+.dark .alignment-viewer .av-cov-shared { background: #4ade80; }
+.dark .alignment-viewer .av-cov-shared.av-cov-shared-low { background: #fbbf24; }
+.dark .alignment-viewer .av-cov-ref .av-cov-own { background: #60a5fa; }
+.dark .alignment-viewer .av-cov-low .av-cov-text { color: #fbbf24; }
+.dark .alignment-viewer .av-cov-none .av-cov-text { color: #f87171; }
+.dark .alignment-viewer .av-cov-ref .av-cov-text { color: #93c5fd; }
+/* Names pane narrower than the coverage cell plus a readable name (12/12/26): drop the cell. */
+.alignment-viewer .av-names-narrow .av-cov { display: none; }
