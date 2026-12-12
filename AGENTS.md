@@ -530,10 +530,19 @@ snippet are in `ARCHITECTURE.md`. Rules that matter when editing it:
   not widen this to other routes or put `*` in the list.
 - **`test.html` and `dosage_embed.html` share `dosage_calculator.js`**, so an
   element ID added to one must be added to the other (a test fails otherwise).
+  The one exception is `#dosage-strength`, which only the embed has.
 - **The comparison chart is descriptive, never dosing.** It places the
   result among published measurements (`_reference_distribution()` in
   `app/dosage/service.py`); do not add dose thresholds or "effects" bands to
   it, and do not plot range-only rows as midpoints.
+- **The strength scale is the only part that turns milligrams into an
+  experience, and it is on the embed only.** Novel Health asked for "How
+  strong might this feel?" on 2026-12-09: levels 1 (microdose) to 10 (the
+  strong end of common use), plus 11 (likely unpleasant). The cut-offs and
+  wording are in `STRENGTH_SCALE` in `app/dosage/service.py`, and
+  `dosage_calculator.js` only draws them. `/test` has no `#dosage-strength`,
+  so the script skips the card there. Keep it that way unless the owner asks
+  otherwise.
 - **The full data table has two pages, one partial.** `/test/data` (Dikarya
   shell) and `/test/embed/data` (Novel Health look, linked from the embed and
   opened in a new tab, so it keeps `X-Frame-Options: DENY`) both render

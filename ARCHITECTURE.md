@@ -212,6 +212,19 @@ Range-only rows are not dots, because the dataset stores no midpoints. The
 more values (`DISTRIBUTION_MIN_VALUES`). The chart compares against
 published measurements only, never against dose thresholds.
 
+**Strength scale (embed only).** Above the results, "How strong might this
+feel?" places the selection on a 1-10 scale with an 11 above it, in Novel's
+brand palette and with a Cormorant Garamond stand-in for its commercial
+fonts. `calculate()` returns `strength` (from `_strength()`) and
+`strength_scale` (`STRENGTH_SCALE`, milligrams of psilocybin equivalent per
+level). The typical value is the median of one figure per source: the
+source's single value, the median of its values, or the middle of its range.
+The likely band is the middle half of those figures when there are at least
+four sources (`STRENGTH_MIN_SOURCES_FOR_QUARTILES`), and otherwise the full
+range the sources reported. Calibration: 3.5 g of dried *P. cubensis* comes
+out at 7 and 5 g at 9. `/test` has no `#dosage-strength` element, so the
+script draws nothing there.
+
 **Framing.** Every other page sends `X-Frame-Options: DENY`. This one sends
 `Content-Security-Policy: frame-ancestors 'self' <origins>` instead, from
 `DOSAGE_EMBED_FRAME_ANCESTORS` (default `https://novel-health.com
