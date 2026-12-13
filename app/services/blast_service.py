@@ -821,7 +821,7 @@ HIT_REGION_QUERY_RATIO = 3
 HIT_REGION_PAD_BP = 50
 # Bump when the extraction changes, so cached hit sets cut the old way (or not
 # at all) are fetched again rather than served.
-HIT_REGION_VERSION = 1
+HIT_REGION_VERSION = 2
 
 
 def _number_or_none(value) -> Optional[int]:
@@ -836,11 +836,43 @@ def _bare_accession(acc: str) -> str:
     return (acc or "").strip().upper().split(".")[0]
 
 
+HIT_REGION_MAX_QUERY_OVERLAP = 0.2
+
+
+def _hsps_chain(a, b, minus: bool) -> bool:
+    """True when HSPs `a` and `b` are two parts of ONE match, not two copies.
+
+    Each is (subject_lo, subject_hi, query_lo, query_hi, minus). They chain only
+    when they cover mostly different parts of the query (overlap at most
+    HIT_REGION_MAX_QUERY_OVERLAP of the shorter query interval) and appear on
+    the subject in the order the query implies: the same order on the plus
+    strand, the opposite order on the minus strand. Two full-length copies of
+    the query a few hundred bp apart fail the first test.
+    """
+    a_lo, a_hi, aq_lo, aq_hi, _ = a
+    b_lo, b_hi, bq_lo, bq_hi, _ = b
+    q_overlap = min(aq_hi, bq_hi) - max(aq_lo, bq_lo) + 1
+    shorter_q = min(aq_hi - aq_lo + 1, bq_hi - bq_lo + 1)
+    if q_overlap > HIT_REGION_MAX_QUERY_OVERLAP * shorter_q:
+        return False
+    s_overlap = min(a_hi, b_hi) - max(a_lo, b_lo) + 1
+    shorter_s = min(a_hi - a_lo + 1, b_hi - b_lo + 1)
+    if s_overlap > HIT_REGION_MAX_QUERY_OVERLAP * shorter_s:
+        return False
+    query_order = (bq_lo + bq_hi) - (aq_lo + aq_hi)
+    subject_order = (b_lo + b_hi) - (a_lo + a_hi)
+    if minus:
+        subject_order = -subject_order
+    return (query_order > 0) == (subject_order > 0)
+
+
 def _hit_region(hit: Dict, query_len: Optional[int]) -> Optional[Dict]:
     """The stretch of one BLAST hit's subject that the query matched.
 
     Built from the hit's best HSP (NCBI lists them best first) together with
-    every other HSP on the same strand, provided the span covering them all
+    every other HSP on the same strand that continues it (see _hsps_chain: a
+    different, consistently ordered part of the query -- never a second copy of
+    the same part), provided the span covering them all
     stays within HIT_REGION_QUERY_RATIO query lengths -- two HSPs further apart
     than that are two separate matches (a repeated gene, or a match split
     across the origin of a circular genome), and only the best one is kept.
@@ -865,14 +897,19 @@ def _hit_region(hit: Dict, query_len: Optional[int]) -> Optional[Dict]:
         return None
     lo, hi, q_from, q_to, minus = best
     span_limit = HIT_REGION_QUERY_RATIO * (query_len or (q_to - q_from + 1))
+    chain = [best]
     for hsp in hsps[1:]:
         other = coords(hsp)
         if other is None or other[4] != minus:
             continue
         new_lo, new_hi = min(lo, other[0]), max(hi, other[1])
-        if new_hi - new_lo + 1 <= span_limit:
-            lo, hi = new_lo, new_hi
-            q_from, q_to = min(q_from, other[2]), max(q_to, other[3])
+        if new_hi - new_lo + 1 > span_limit:
+            continue
+        if not all(_hsps_chain(member, other, minus) for member in chain):
+            continue
+        chain.append(other)
+        lo, hi = new_lo, new_hi
+        q_from, q_to = min(q_from, other[2]), max(q_to, other[3])
 
     q_len = query_len or q_to
     left_overhang = q_from - 1
