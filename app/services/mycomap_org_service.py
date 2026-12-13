@@ -1901,6 +1901,7 @@ def fetch_results(result_id, *, include_ncbi=True, include_local=True,
                     f"{taxon or description}"
                 )
             name = name.strip()
+            is_fragment = False
             if source == "ncbi":
                 sequence = hit["full_sequence"]
             else:
@@ -1908,10 +1909,15 @@ def fetch_results(result_id, *, include_ncbi=True, include_local=True,
                 # subject text, exactly as a missing one does.
                 stored = _normalize_record_bases(item.get("sequence"))
                 sequence = stored or hit["sequence"]
-                if (not stored and hit.get("subject_length")
-                        and len(hit["sequence"] or "") < hit["subject_length"]):
+                is_fragment = bool(
+                    not stored and hit.get("subject_length")
+                    and len(hit["sequence"] or "") < hit["subject_length"])
+                if is_fragment:
                     result["local_fragment_count"] += 1
             result["sequences"].append({
+                # Popped by the import route once it has counted the
+                # fragments that survived its own filtering.
+                "_mycomap_local_fragment": is_fragment,
                 "name": name, "sequence": sequence, "source": "mycomap",
                 "hit_source": source, "accession": accession, "taxon": taxon,
                 "mycomap_sequence_id": hit["id"] if source == "local" else "",

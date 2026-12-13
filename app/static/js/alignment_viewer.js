@@ -1259,6 +1259,12 @@
             state.baselineSeq = '';
             gridEl.innerHTML = '';
             state._dom = null;
+            // No rows shown, so no overlap or dirty-end lines either; forget the row set so clearing the
+            // filter recomputes them even when it brings back exactly the rows shown before.
+            state.overlapWarning = null;
+            state.dirtyEnds = new Map();
+            state._diffComputedFor = '';
+            renderAllWarnings();
             emptyEl.textContent = 'No sequences match the current filter.';
             emptyEl.classList.remove('hidden');
             updateStats();
@@ -1284,10 +1290,11 @@
             const covKey = rows.map(r => r.name).sort().join('\x1f') + '|ref=' + (state.referenceName || '');
             if (state._coverageSeqs !== state.sequences || state._coverageKey !== covKey) {
                 state.rowCoverage = computeRowCoverage(rows, refSeq);
-                state.overlapWarning = overlapWarning(rows);
                 state._coverageSeqs = state.sequences;
                 state._coverageKey = covKey;
             }
+            // Cheap, and cleared while a filter matched nothing, so not tied to the coverage cache.
+            state.overlapWarning = overlapWarning(rows);
             renderAllWarnings();
         }
         state.baselineSeq = refSeq || state.consensus;

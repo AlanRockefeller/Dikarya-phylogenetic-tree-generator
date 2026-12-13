@@ -709,11 +709,14 @@ def job_tree_is_rooted(tree, state: Optional[dict] = None) -> bool:
 
     Topology alone cannot decide it (thousands of auto-rooted trees have a
     degree-3 root), so the viewer's rooting state decides first: an explicit
-    rooting mode or ``is_midpoint_rooted``. Otherwise a bifurcating root is
-    read as rooted.
+    rooting mode or ``is_midpoint_rooted``. An explicit ``unrooted`` choice is
+    honoured whatever the root's degree. Otherwise a bifurcating root is read
+    as rooted.
     """
     state = state or {}
     mode = str(state.get("root_mode") or "").lower()
+    if mode == "unrooted":
+        return False
     if mode in ROOTED_TREE_STATE_MODES or state.get("is_midpoint_rooted") is True:
         return True
     return len(tree.root.clades) == 2

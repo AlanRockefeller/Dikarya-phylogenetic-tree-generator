@@ -103,6 +103,7 @@ LOCK_SECONDS = 30
 # spent every poll's budget and the sources after it never got a turn.
 FAILURE_KEY = "tip_records:failed:{}"
 FAILURE_BACKOFF_SECONDS = 120
+REDIS_COMMAND_TIMEOUT_SECONDS = 1.0
 
 
 # --------------------------------------------------------------------------
@@ -174,10 +175,12 @@ def tip_refs_for_job(job_dir: Path, sequence_metadata: Any = None) -> Dict[str, 
     from app.services.type_specimen_service import job_headers
 
     metadata_by_name: Dict[str, Dict[str, Any]] = {}
-    for item in sequence_metadata or []:
-        if not isinstance(item, dict):
-            continue
-        for key in ("fasta_header", "name", "display_label"):
+    # Every row's exact fasta_header claims its key before any row's name or
+    # display_label does, so another record's label can never take over a
+    # header (and hand that tip the other record's accession).
+    items = [item for item in sequence_metadata or [] if isinstance(item, dict)]
+    for key in ("fasta_header", "name", "display_label"):
+        for item in items:
             name = str(item.get(key) or "").strip()
             if name:
                 metadata_by_name.setdefault(name, item)
@@ -490,7 +493,13 @@ def cache_read(ref: str, now: Optional[float] = None) -> Tuple[Optional[Dict[str
     if not isinstance(card, dict):
         return None, False
     now = time.time() if now is None else now
-    age = now - float(entry.get("fetched_at") or 0)
+    try:
+        fetched_at = float(entry.get("fetched_at") or 0)
+    except (TypeError, ValueError):
+        return None, False
+    if not math.isfinite(fetched_at):
+        return None, False
+    age = now - fetched_at
     ttl = NOT_FOUND_TTL_SECONDS if card.get("status") == "not_found" \
         else TTL_SECONDS.get(ref.split(":", 1)[0], NOT_FOUND_TTL_SECONDS)
     return card, 0 <= age < ttl
@@ -566,7 +575,14 @@ def fetch_inat(ids: List[int], deadline: float):
                            type(exc).__name__)
             failed.extend(batch)
             continue
-        for observation in (payload or {}).get("results") or []:
+        results = payload.get("results") if isinstance(payload, dict) else None
+        if not isinstance(results, list):
+            # An answer without a results array is not "none of these exist";
+            # caching it as such would hide every card in the batch for a day.
+            logger.warning("event=tip_records.inat_failed ids=%d error=no_results_array", len(batch))
+            failed.extend(batch)
+            continue
+        for observation in results:
             card = inat_card(observation) if isinstance(observation, dict) else None
             if card:
                 cards[card["ref"]] = card
@@ -600,7 +616,12 @@ def fetch_mo(ids: List[int], deadline: float):
                            _clip(str(exc), 200))
             failed.extend(batch)
             continue
-        for observation in payload.get("results") or []:
+        results = payload.get("results")
+        if not isinstance(results, list):
+            logger.warning("event=tip_records.mo_failed ids=%d error=no_results_array", len(batch))
+            failed.extend(batch)
+            continue
+        for observation in results:
             card = mo_card(observation) if isinstance(observation, dict) else None
             if card:
                 cards[card["ref"]] = card
@@ -661,6 +682,24 @@ def _fetch_genbank_within_budget(accessions: List[str], deadline: float):
 # Resolution
 # --------------------------------------------------------------------------
 
+def _lock_redis():
+    """A Redis client whose commands time out, unlike get_redis_connection().
+
+    The lock and backoff commands run inside a request with an 8 s budget; a
+    Redis that accepts the connection and then stops answering must cost
+    REDIS_COMMAND_TIMEOUT_SECONDS, not the Gunicorn slot.
+    """
+    import redis
+    from flask import current_app
+    from app.workers.queue import REDIS_CONNECT_TIMEOUT_SECONDS
+
+    return redis.from_url(
+        current_app.config.get("REDIS_URL", "redis://localhost:6379/0"),
+        socket_connect_timeout=min(REDIS_CONNECT_TIMEOUT_SECONDS, REDIS_COMMAND_TIMEOUT_SECONDS),
+        socket_timeout=REDIS_COMMAND_TIMEOUT_SECONDS,
+    )
+
+
 def _acquire_job_lock(job_id: str):
     """A Redis lock so two polls of one job do not fetch the same records.
 
@@ -670,8 +709,7 @@ def _acquire_job_lock(job_id: str):
     release after the lease lapsed cannot delete another poll's lock.
     """
     try:
-        from app.workers.queue import get_redis_connection
-        client = get_redis_connection()
+        client = _lock_redis()
         key = LOCK_KEY.format(job_id)
         token = secrets.token_hex(16)
         if client.set(key, token, nx=True, ex=LOCK_SECONDS):
@@ -720,6 +758,20 @@ def _note_failed(client, refs: List[str]) -> None:
         pass
 
 
+def _drop_stale_negative(records: Dict[str, Dict[str, Any]], ref: str) -> bool:
+    """True when ``ref`` has nothing worth serving after a failed refresh.
+
+    A stale positive card is still the best answer; an expired ``not_found``
+    is not a confirmed absence, so it is removed and the ref reported
+    unavailable, which lets the viewer ask again later.
+    """
+    card = records.get(ref)
+    if card is not None and card.get("status") == "not_found":
+        del records[ref]
+        return True
+    return card is None
+
+
 def resolve_tip_records(job_id: str, refs: Iterable[str],
                         budget: float = REQUEST_BUDGET_SECONDS) -> Dict[str, Any]:
     """Cards for ``refs``: ``{records, pending, unavailable, stats}``.
@@ -758,7 +810,7 @@ def resolve_tip_records(job_id: str, refs: Iterable[str],
                 # one still get this poll's budget.
                 backoff = _recently_failed(lock[0], stale)
                 for ref in stale:
-                    if ref in backoff and ref not in records:
+                    if ref in backoff and _drop_stale_negative(records, ref):
                         unavailable.append(ref)
                 by_source: Dict[str, List[str]] = {"inat": [], "mo": [], "gb": []}
                 for ref in stale:
@@ -789,7 +841,7 @@ def resolve_tip_records(job_id: str, refs: Iterable[str],
                             cache_write(cards[ref])
                             fetched[source] += 1
                         elif ref in failed_refs:
-                            if ref not in records:
+                            if _drop_stale_negative(records, ref):
                                 unavailable.append(ref)
                         elif ref in attempted_refs:
                             card = _not_found_card(ref)

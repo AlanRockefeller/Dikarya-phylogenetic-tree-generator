@@ -565,10 +565,16 @@ def dedupe_by_observation(
             return sequence_text, sequence_metadata, []
 
         positional, by_header = _metadata_lookup(records, sequence_metadata)
+        # Rows created below for a survivor that had none, keyed by record
+        # index: registering them by header would hand one row to every record
+        # whose header shares the key _metadata_lookup() refused as ambiguous.
+        generated: Dict[int, Dict[str, Any]] = {}
 
         def metadata_for(index: int, record: Dict[str, str]) -> Dict[str, Any]:
             if positional:
                 return sequence_metadata[index]
+            if index in generated:
+                return generated[index]
             return by_header.get(_header_key(record.get("name")), {})
 
         references: List[str] = []
@@ -717,7 +723,7 @@ def dedupe_by_observation(
                     kept_name = str(records[kept_index].get("name") or "")
                     kept_metadata = {"name": kept_name, "fasta_header": kept_name}
                     sequence_metadata.append(kept_metadata)
-                    by_header[_header_key(kept_name)] = kept_metadata
+                    generated[kept_index] = kept_metadata
                 kept_metadata["blast_query"] = True
                 removed_metadata.pop("blast_query", None)
             if not removed_metadata or not kept_metadata:

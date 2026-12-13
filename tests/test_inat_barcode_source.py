@@ -91,3 +91,18 @@ def test_chosen_org_sequence_already_imported_is_matched():
     fetch.assert_not_called()
     assert added is None and matched.startswith("MycoMap#817035 ")
     assert len(sequences) == 3
+
+
+def test_refused_org_key_is_reported_not_deferred():
+    import pytest
+    from app.services.mycomap_org_service import OrgResultError
+    refused = OrgResultError("refused", 502, retryable=False, key_refused=True)
+    with patch("app.services.mycomap_org_service.fetch_sequence", side_effect=refused):
+        with pytest.raises(service.InatTreeError) as raised:
+            service._ensure_chosen_mycomap_org_sequence(OBS, "817035", _its_search_hits())
+    assert not (raised.value.details or {}).get("mycomap_unavailable")
+    with patch("app.services.mycomap_org_service.fetch_sequence",
+               side_effect=OrgResultError("down", 502)):
+        with pytest.raises(service.InatTreeError) as raised:
+            service._ensure_chosen_mycomap_org_sequence(OBS, "817035", _its_search_hits())
+    assert raised.value.details["mycomap_unavailable"]

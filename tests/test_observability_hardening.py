@@ -681,6 +681,21 @@ def test_failed_request_query_keeps_tokens_and_encoded_values_redacted(tmp_path,
     assert "q=password=<redacted>" in lines[3]
 
 
+def test_failed_request_query_redacts_quoted_and_form_encoded_credentials():
+    """Values are no longer decoded before logging, so a credential visible
+    only once decoded (%22-quoted JSON, a "+"-spaced auth scheme) must still
+    be redacted, without undoing the whole-value handling of %26."""
+    from app.services.log_context import sanitize_log_text
+    from app.services.request_diagnostics import _redacted_query
+
+    for query in ("q=%22password%22%3A%22hunter2%22", "q=Bearer+hunter2secret",
+                  "q=%27api_key%27%3A%27hunter2%27"):
+        logged = sanitize_log_text(_redacted_query(query))
+        assert "hunter2" not in logged, query
+    assert sanitize_log_text(_redacted_query("q=password%3Dfirst%26second")) == "q=password=<redacted>"
+    assert _redacted_query("q=Amanita+muscaria&sort=name") == "q=Amanita+muscaria&sort=name"
+
+
 def test_sanitize_log_text_redacts_the_dikarya_token_shape():
     from app.services.log_context import is_credential_name, sanitize_log_text
 

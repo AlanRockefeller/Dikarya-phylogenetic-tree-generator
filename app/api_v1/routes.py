@@ -1194,10 +1194,11 @@ def recompute_job(job_id):
         # Same flag as the web recompute route: a different, non-empty outgroup
         # must root the new tree instead of the viewer's older rooting choice.
         # A per-request control flag, never written to input_info.json.
-        new_outgroup = str(overrides.get("outgroup") or "").strip()
-        outgroup_changed = bool(
-            "outgroup" in overrides and new_outgroup
-            and new_outgroup != str(params.get("outgroup") or "").strip()
+        # Compared with what the live tree was built on, so retrying a failed
+        # recompute with the same outgroup still roots on it.
+        from app.services.tree_edit_service import recompute_outgroup_changed
+        outgroup_changed = "outgroup" in overrides and recompute_outgroup_changed(
+            job_dir, overrides.get("outgroup"), params.get("outgroup")
         )
         params.update(overrides)
         if outgroup_changed:

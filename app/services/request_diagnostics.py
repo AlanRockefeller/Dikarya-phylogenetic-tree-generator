@@ -152,11 +152,34 @@ def _redacted_query(query_string):
         if not field:
             continue
         raw_name, sep, raw_value = field.partition("=")
-        if is_credential_name(unquote_plus(raw_name)):
+        if is_credential_name(unquote_plus(raw_name)) or _hides_encoded_credential(raw_value):
             parts.append(f"{raw_name}=<redacted>")
         else:
             parts.append(f"{raw_name}{sep}{raw_value}")
     return "&".join(parts)
+
+
+def _hides_encoded_credential(raw_value):
+    """True when a query value carries a credential only its decoded form shows.
+
+    The sanitizer decodes just a few safe escapes, so a quoted field
+    (``%22password%22%3A%22x%22``) or a form-encoded scheme (``Bearer+x``) got
+    past it once values stopped being decoded. A value the sanitizer already
+    redacts as sent is left to it, so ``password%3Da%26b`` is still consumed
+    whole rather than split at the decoded "&".
+    """
+    from urllib.parse import unquote_plus
+
+    from app.services.log_context import sanitize_log_text
+
+    if not raw_value:
+        return False
+    if "<redacted" in sanitize_log_text(raw_value, 2 * len(raw_value) + 64):
+        return False
+    decoded = unquote_plus(raw_value)
+    if "<redacted" in decoded:
+        return False
+    return "<redacted" in sanitize_log_text(decoded, 2 * len(decoded) + 64)
 
 
 def _response_error_message(response):

@@ -256,3 +256,54 @@ def test_cache_files_are_json(cache_dir):
     path = cache_dir / "inat" / "34" / "1234.json"
     entry = json.loads(path.read_text())
     assert entry["version"] == trs.CARD_VERSION and entry["card"]["ref"] == "inat:1234"
+
+
+def test_exact_fasta_header_wins_over_another_rows_display_label(tmp_path):
+    header_b = "PZ014263 Phlegmacium sp."
+    job_dir = _write_job(tmp_path, [header_b])
+    metadata = [
+        {"fasta_header": "something else", "display_label": header_b,
+         "source": "mycomap", "hit_source": "ncbi", "accession": "OQ111111"},
+        {"fasta_header": header_b, "source": "mycomap", "hit_source": "ncbi",
+         "accession": "PZ014263"},
+    ]
+    assert trs.tip_refs_for_job(job_dir, metadata)["names"][header_b] == ["gb:PZ014263"]
+
+
+def test_invalid_cache_timestamp_is_a_miss(cache_dir):
+    trs.cache_write(trs.inat_card({"id": 12, "location": "1,2"}))
+    path = cache_dir / "inat" / "12" / "12.json"
+    entry = json.loads(path.read_text())
+    for bad in ("invalid", "nan", [1]):
+        entry["fetched_at"] = bad
+        path.write_text(json.dumps(entry))
+        assert trs.cache_read("inat:12") == (None, False)
+
+
+def test_inat_answer_without_results_is_a_failure(monkeypatch):
+    import contextlib
+    import io
+    from app.services import api_diagnostics, inaturalist_places
+
+    monkeypatch.setattr(inaturalist_places, "_take_inat_slot", lambda deadline: True)
+    monkeypatch.setattr(api_diagnostics, "diagnostic_urlopen",
+                        lambda *a, **k: contextlib.nullcontext(io.BytesIO(b"{}")))
+    cards, attempted, failed = trs.fetch_inat([1, 2], time.monotonic() + 5)
+    assert cards == {} and failed == [1, 2]
+
+
+def test_mo_answer_without_results_is_a_failure(monkeypatch):
+    from app.services import mushroom_observer_service as mos
+
+    monkeypatch.setattr(mos, "_api_request", lambda *a, **k: {"version": 2.0})
+    cards, attempted, failed = trs.fetch_mo([5], time.monotonic() + 5)
+    assert cards == {} and failed == [5]
+
+
+def test_expired_negative_is_not_served_when_refresh_fails(cache_dir, monkeypatch):
+    trs.cache_write(trs._not_found_card("inat:4"),
+                    now=time.time() - trs.NOT_FOUND_TTL_SECONDS - 10)
+    monkeypatch.setattr(trs, "fetch_inat", lambda ids, deadline: ({}, list(ids), list(ids)))
+    result = trs.resolve_tip_records("job", ["inat:4"])
+    assert "inat:4" not in result["records"]
+    assert result["unavailable"] == ["inat:4"]

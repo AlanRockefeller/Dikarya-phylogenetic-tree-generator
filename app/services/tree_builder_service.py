@@ -334,6 +334,13 @@ def run_tree_builder(
         if params.outgroup and method != "raxml":
             _root_on_requested_outgroup(output_newick, output_nexus, params.outgroup,
                                         metadata, task_logger)
+        # Every method records the outgroup the finished tree is actually rooted
+        # on (None when none was applied); RAxML keeps it in parameters_applied.
+        # A recompute compares a requested outgroup against this, not against
+        # the stored request, which a failed run may already have updated.
+        metadata.setdefault(
+            "outgroup", (metadata.get("parameters_applied") or {}).get("outgroup")
+        )
 
         task_logger.info(f"Tree building completed successfully. Output: {output_newick}")
         return metadata
@@ -1060,12 +1067,29 @@ def _reroot_tree_file_on_tip(tree_path: Path, tip_name: str) -> bool:
     Shared by the primary RAxML tree and its TBE companion so both files carry
     the same rooting.
     """
+    import tempfile
+    from app.services.artifact_storage import default_file_mode
+
+    tree_path = Path(tree_path)
     tree = Phylo.read(str(tree_path), "newick")
-    target_clade = next((c for c in tree.find_clades() if c.name == tip_name), None)
+    # Terminals only: an internal support label can spell the same text as a
+    # tip (e.g. "82/99"), and find_clades() would return that clade first.
+    target_clade = next((c for c in tree.get_terminals() if c.name == tip_name), None)
     if target_clade is None:
         return False
     reroot_preserving_support(tree, lambda: tree.root_with_outgroup(target_clade))
-    write_tree_file(tree, tree_path, "newick")
+    # Write beside the file and replace it only once the write succeeded, so a
+    # failed write cannot destroy the inferred tree the caller means to keep.
+    mode = (tree_path.stat().st_mode & 0o777) if tree_path.exists() else default_file_mode()
+    fd, temp_name = tempfile.mkstemp(dir=tree_path.parent, prefix=tree_path.name + ".")
+    os.close(fd)
+    try:
+        write_tree_file(tree, temp_name, "newick")
+        os.chmod(temp_name, mode)
+        os.replace(temp_name, tree_path)
+    finally:
+        if os.path.exists(temp_name):
+            os.unlink(temp_name)
     return True
 
 
@@ -1808,6 +1832,14 @@ def _finite_float(value) -> Optional[float]:
     return number if math.isfinite(number) else None
 
 
+def _is_positive_infinity(value) -> bool:
+    """True for a diagnostic cell that reads as +infinity (e.g. ``inf``)."""
+    try:
+        return float(str(value).strip()) == math.inf
+    except (TypeError, ValueError):
+        return False
+
+
 def _read_mrbayes_convergence(nexus_input: Path, task_logger, *, log_result=True) -> Dict[str, Any]:
     """Read the convergence diagnostics MrBayes writes beside the tree.
 
@@ -1862,6 +1894,7 @@ def _read_mrbayes_convergence(nexus_input: Path, task_logger, *, log_result=True
             ess_idx = header.index("miness") if "miness" in header else None
             psrf_idx = header.index("psrf") if "psrf" in header else None
             ess_values, psrf_values = [], []
+            psrf_infinite = False
             for row in rows[1:]:
                 # Each cell on its own: an "NA" or "nan" for one degenerate
                 # parameter is skipped, never allowed to drop the rest.
@@ -1873,10 +1906,17 @@ def _read_mrbayes_convergence(nexus_input: Path, task_logger, *, log_result=True
                     psrf = _finite_float(row[psrf_idx])
                     if psrf is not None:
                         psrf_values.append(psrf)
+                    elif _is_positive_infinity(row[psrf_idx]):
+                        # Zero within-chain variance with differing chain
+                        # means: the runs have not mixed. A failed check,
+                        # not a missing one.
+                        psrf_infinite = True
             if ess_values:
                 diagnostics["min_ess"] = min(ess_values)
             if psrf_values:
                 diagnostics["max_psrf"] = max(psrf_values)
+            if psrf_infinite:
+                diagnostics["psrf_infinite"] = True
     except (OSError, ValueError) as exc:
         if log_result:
             task_logger.warning("Could not read MrBayes PSRF/ESS: %s", exc)
@@ -1888,6 +1928,8 @@ def _read_mrbayes_convergence(nexus_input: Path, task_logger, *, log_result=True
     max_psrf = diagnostics.get("max_psrf")
     if max_psrf is not None and max_psrf > MRBAYES_MAX_PSRF:
         problems.append(f"max PSRF={max_psrf:.3f} > {MRBAYES_MAX_PSRF}")
+    if diagnostics.get("psrf_infinite"):
+        problems.append("PSRF=inf (runs have not mixed)")
     min_ess = diagnostics.get("min_ess")
     if min_ess is not None and min_ess < MRBAYES_MIN_ESS:
         problems.append(f"min ESS={min_ess:.0f} < {MRBAYES_MIN_ESS:.0f}")
@@ -1901,7 +1943,7 @@ def _read_mrbayes_convergence(nexus_input: Path, task_logger, *, log_result=True
     # rather than set to False, because the run did not fail the check; it was
     # never checked.
     checked = [
-        name for name in ("asdsf", "max_psrf", "min_ess")
+        name for name in ("asdsf", "max_psrf", "psrf_infinite", "min_ess")
         if diagnostics.get(name) is not None
     ]
     diagnostics["convergence_checked"] = bool(checked)

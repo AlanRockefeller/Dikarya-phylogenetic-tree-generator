@@ -601,9 +601,12 @@ def _check_cache(query_hash: str, config: Config) -> Optional[Dict]:
             if _cache_entry_expired(metadata, json_path, config):
                 # Too old to trust; the fresh search overwrites both files.
                 return None
-            if (metadata.get("hit_region_version") != HIT_REGION_VERSION
-                    and _has_record_longer_than(fasta_path, HIT_REGION_MIN_RECORD_BP)):
-                # Cached before hits were cut to their matched region and
+            stored_version = metadata.get("hit_region_version")
+            if stored_version != HIT_REGION_VERSION and (
+                    stored_version is not None
+                    or _has_record_longer_than(fasta_path, HIT_REGION_MIN_RECORD_BP)):
+                # Cut by an older extraction (its crops are short, so length
+                # says nothing), or cached before hits were cut at all and
                 # holding a record long enough to have been cut: search again.
                 return None
             return {

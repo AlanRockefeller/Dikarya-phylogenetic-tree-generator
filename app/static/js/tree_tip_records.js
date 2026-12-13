@@ -68,11 +68,17 @@
         return label;
     }
 
+    // Alan 12/13/26 - Try the exact header first: an input header that itself
+    // starts with "_R_" is published under that name. The stripped form is only
+    // the fallback for the prefix MAFFT adds to a reversed record.
     function refsForName(name) {
-        const label = normalizeLabel(name);
-        if (!label) return [];
-        const refs = Object.prototype.hasOwnProperty.call(state.names, label) ? state.names[label] : null;
-        return Array.isArray(refs) ? refs : [];
+        const exact = String(name || '').trim();
+        if (!exact) return [];
+        for (const label of [exact, normalizeLabel(exact)]) {
+            const refs = Object.prototype.hasOwnProperty.call(state.names, label) ? state.names[label] : null;
+            if (Array.isArray(refs)) return refs;
+        }
+        return [];
     }
 
     function isLeaf(node) {
@@ -491,6 +497,9 @@
     function showCardForNode(node, options = {}) {
         const refs = refsForNode(node);
         if (!refs.length) return false;
+        // Alan 12/13/26 - A hover (map pin) must not replace a pinned card, as
+        // tree hover already does not; only another pinned request replaces it.
+        if (!options.pinned && state.cardPinned && state.card && !state.card.hidden) return false;
         const anchor = options.anchorRect || anchorForNode(node)
             || { left: window.innerWidth / 2, right: window.innerWidth / 2, top: 120, height: 0 };
         showCard(displayName(node), refs, anchor, { pinned: Boolean(options.pinned), key: originalName(node) });

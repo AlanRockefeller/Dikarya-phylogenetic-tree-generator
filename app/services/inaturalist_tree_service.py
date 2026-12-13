@@ -2327,7 +2327,9 @@ def _ensure_chosen_mycomap_org_sequence(observation_id: int, sequence_id: str,
     try:
         record = fetch_sequence(wanted)
     except OrgResultError as exc:
-        if exc.status in (429, 502, 503):
+        # A refused key (401/403) is a 502 too, but not retryable: report it
+        # rather than have the worker wait out an outage that is not one.
+        if exc.status in (429, 502, 503) and getattr(exc, "retryable", True):
             raise InatTreeError(str(exc), status=503,
                                 details={"mycomap_unavailable": True}) from exc
         raise InatTreeError(

@@ -242,6 +242,30 @@ def test_recompute_commit_roots_on_a_newly_requested_outgroup(tmp_path, requeste
         assert "OUT" not in root_tips
 
 
+def test_recompute_outgroup_yields_to_a_rooting_edit_made_during_the_run(tmp_path):
+    from app.services.tree_edit_service import (
+        commit_recompute_tree_state,
+        parse_newick_to_json,
+    )
+
+    builder = "(OUT:0.5,((A:1,B:1):1,(C:5,D:5):1):0.5);"
+    (tmp_path / "tree").mkdir()
+    (tmp_path / "tree" / "tree_pruned.newick").write_text(builder + "\n")
+    (tmp_path / "tree" / "tree_pruned_metadata.json").write_text("{}")
+    # The run started midpoint-rooted; the user rooted on C while it ran.
+    (tmp_path / "tree_state.json").write_text(json.dumps(
+        {"root_mode": "tip", "root_target": "C", "pruned_taxa": [], "renames": {}}))
+    structure = parse_newick_to_json(tmp_path / "tree" / "tree_pruned.newick")
+
+    commit_recompute_tree_state(
+        tmp_path, structure, initial_state={"root_mode": "midpoint"},
+        builder_newick=builder, requested_outgroup="OUT",
+    )
+    tree = Phylo.read(str(tmp_path / "tree" / "tree_pruned.newick"), "newick")
+    root_tips = {c.name for c in tree.root.clades if c.is_terminal()}
+    assert "C" in root_tips
+
+
 # --- 8. NEXUS rooted flag comes from state -----------------------------------
 
 def test_rooted_flag_rule():
@@ -251,6 +275,7 @@ def test_rooted_flag_rule():
     assert job_tree_is_rooted(degree3, {"is_midpoint_rooted": True})
     assert not job_tree_is_rooted(degree3, {})
     assert job_tree_is_rooted(bifurcating, {})
+    assert not job_tree_is_rooted(bifurcating, {"root_mode": "unrooted"})
 
 
 @pytest.mark.parametrize(("state", "flag"), [

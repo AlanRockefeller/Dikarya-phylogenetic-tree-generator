@@ -129,6 +129,15 @@ class MergedAccessionDedupTests(unittest.TestCase):
 class QueueIdentityTests(unittest.TestCase):
     """Audit 2026-12-12: queue merges must not cross collections."""
 
+    def test_one_refseq_record_does_not_merge_two_ordinary_accessions(self):
+        result = run_batches([[
+            mycomap("AB123456 Amanita muscaria", SEQ),
+            mycomap("NR_123456 Amanita muscaria", SEQ),
+            mycomap("CD123456 Amanita muscaria", SEQ),
+        ]])
+        self.assertEqual(result["added_per_batch"], [2])
+        self.assertEqual(len(result["queue"]), 2)
+
     def test_project_mushroom_observer_hits_stay_separate(self):
         """Every project MO label starts "MO #", whose first word is just "MO"."""
         first = mycomap("MO #111111 Amanita muscaria Oregon US", SEQ,

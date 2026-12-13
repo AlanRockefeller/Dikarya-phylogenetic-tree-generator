@@ -313,9 +313,12 @@ test('a requested accession version is fetched and marked even when another vers
 
     // Unversioned: any version among the hits is the query, and nothing is fetched.
     const g = harness(() => response({ sequences: [{ name: 'OR807397.2 later version', sequence: DNA }] }));
-    g.run('this').fetch = async () => { throw new Error('no lookup expected'); };
+    // blastQueryRecord() swallows a rejected lookup, so count attempts instead.
+    let unexpectedLookups = 0;
+    g.run('this').fetch = async () => { unexpectedLookups += 1; throw new Error('no lookup expected'); };
     await g.input('blast_query', 'OR807397');
     await g.nodes.blast_btn.click();
+    assert.equal(unexpectedLookups, 0);
     assert.deepEqual(g.queue.map(seq => [seq.name, !!seq.blast_query]), [['OR807397.2 later version', true]]);
 });
 

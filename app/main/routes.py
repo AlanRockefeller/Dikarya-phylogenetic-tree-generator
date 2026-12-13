@@ -1444,6 +1444,15 @@ def todo_status(suggestion_id):
         abort(400)
 
     suggestion = TodoSuggestion.query.get_or_404(suggestion_id)
+    return_status = (request.form.get('return_status') or 'open').strip().lower()
+    if return_status not in {'open', 'done', 'all'}:
+        return_status = 'open'
+    if request.form.get('note_only') == '1' and suggestion.status != 'done':
+        # A "Save note" from a page loaded before the item was reopened must
+        # not quietly mark it done again.
+        flash("That suggestion was reopened since the page loaded; refresh and try again.",
+              "error")
+        return redirect(url_for('main.todo', status=return_status))
     now = datetime.utcnow()
     suggestion.status = next_status
     suggestion.updated_at = now
@@ -1460,9 +1469,6 @@ def todo_status(suggestion_id):
         suggestion.completed_by_id = None
     db.session.commit()
 
-    return_status = (request.form.get('return_status') or 'open').strip().lower()
-    if return_status not in {'open', 'done', 'all'}:
-        return_status = 'open'
     return redirect(url_for('main.todo', status=return_status))
 
 

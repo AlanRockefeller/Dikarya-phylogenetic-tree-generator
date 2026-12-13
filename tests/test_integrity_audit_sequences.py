@@ -220,11 +220,11 @@ class GenbankTypeWithdrawalTests(unittest.TestCase):
 class BlastCacheExpiryTests(unittest.TestCase):
     """P1-14: old cache entries are not served."""
 
-    def _cache(self, tmp, age_days, count):
+    def _cache(self, tmp, age_days, count, version=None):
         h = "a" * 64
         (tmp / f"{h}.json").write_text(json.dumps({
             "sequence_count": count, "hit_accessions": ["X"] * count,
-            "hit_region_version": blast_service.HIT_REGION_VERSION,
+            "hit_region_version": version or blast_service.HIT_REGION_VERSION,
             "timestamp": time.time() - age_days * 86400,
         }))
         (tmp / f"{h}.fasta").write_text("")
@@ -240,6 +240,23 @@ class BlastCacheExpiryTests(unittest.TestCase):
             self.assertIsNone(self._cache(tmp, 31, 3))
             self.assertIsNotNone(self._cache(tmp, 0.5, 0))
             self.assertIsNone(self._cache(tmp, 2, 0))
+
+    def test_short_crops_from_an_older_extraction_are_not_served(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            old = blast_service.HIT_REGION_VERSION - 1
+            self.assertIsNone(self._cache(tmp, 1, 3, version=old))
+
+    def test_unusable_age_setting_falls_back_instead_of_failing_import(self):
+        import os
+        from app.config import nonnegative_float_env
+        for raw in ["", "abc", "nan", "inf", "-1"]:
+            with patch.dict(os.environ, {"DIKARYA_AGE_PROBE": raw}):
+                self.assertEqual(nonnegative_float_env("DIKARYA_AGE_PROBE", 30), 30.0, raw)
+        for raw, want in [("0", 0.0), (" 7.5 ", 7.5)]:
+            with patch.dict(os.environ, {"DIKARYA_AGE_PROBE": raw}):
+                self.assertEqual(nonnegative_float_env("DIKARYA_AGE_PROBE", 30), want)
 
     def test_valid_zero_hit_result_still_returns_empty(self):
         payload = json.dumps({"BlastOutput2": [{"report": {"results": {"search": {"hits": []}}}}]})
@@ -268,6 +285,9 @@ class MycomapOrgFragmentTests(unittest.TestCase):
                 result = org.fetch_results("1", include_ncbi=False)
         self.assertEqual(result["local_fragment_count"], 1)
         self.assertEqual(result["errors"], [])
+        # Carried per record so the import route counts only fragments that
+        # survive its contaminant/conflict filtering and dedup.
+        self.assertTrue(result["sequences"][0]["_mycomap_local_fragment"])
 
 
 class VoucherMultipleQrTests(unittest.TestCase):
@@ -303,7 +323,7 @@ class MapAccuracyTests(unittest.TestCase):
         self.assertIn("const INEXACT_ACCURACY_M = 10000;", js)
         self.assertIn("Number(card.accuracy_m) > INEXACT_ACCURACY_M", js)
         html = (REPO / "app" / "templates" / "job_viewer.html").read_text(encoding="utf-8")
-        self.assertIn("tree_map_view.js') }}?v=7", html)
+        self.assertIn("tree_map_view.js') }}?v=8", html)
 
 
 if __name__ == "__main__":

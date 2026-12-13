@@ -60,6 +60,38 @@ def test_a_non_numeric_pstat_cell_does_not_hide_a_failing_row(tmp_path, rows):
     json.dumps(result, allow_nan=False)  # no NaN may reach tree_metadata.json
 
 
+def test_an_infinite_psrf_fails_convergence(tmp_path):
+    from app.services.tree_builder_service import _read_mrbayes_convergence
+
+    nexus = tmp_path / "mrbayes_input.nex"
+    passing = "TL\t1.0\t0.1\t0.5\t1.5\t1.0\t500\t600\t1.00"
+    infinite = "alpha\t1.0\t0.1\t0.5\t1.5\t1.0\t500\t600\tinf"
+    Path(f"{nexus}.pstat").write_text(
+        "[ID: 1]\n" + "\n".join([PSTAT_HEADER, passing, infinite, NA_ROW]) + "\n"
+    )
+    result = _read_mrbayes_convergence(nexus, logging.getLogger("test"))
+
+    assert result["converged"] is False
+    assert result["psrf_infinite"] is True
+    assert result["max_psrf"] == pytest.approx(1.0)
+    json.dumps(result, allow_nan=False)
+
+
+def test_reroot_on_tip_ignores_an_internal_label_with_the_same_text(tmp_path):
+    from Bio import Phylo
+    from app.services.tree_builder_service import _reroot_tree_file_on_tip
+
+    path = tmp_path / "tree.newick"
+    path.write_text("((A:1,B:1)'82/99':1,'82/99':2,C:1);\n")
+    path.chmod(0o664)
+    assert _reroot_tree_file_on_tip(path, "82/99")
+    tree = Phylo.read(str(path), "newick")
+    root_children = tree.root.clades
+    assert any(c.is_terminal() and c.name == "82/99" for c in root_children)
+    assert (path.stat().st_mode & 0o777) == 0o664
+    assert list(tmp_path.iterdir()) == [path]
+
+
 def test_a_nan_asdsf_is_dropped_not_recorded(tmp_path):
     from app.services.tree_builder_service import _read_mrbayes_convergence
 
@@ -160,6 +192,21 @@ def test_v1_recompute_overrides_are_persisted_without_control_flags(tmp_path):
     assert persisted["sequence"] == FASTA
     assert "outgroup_changed" not in persisted
     assert "use_current_input" not in persisted
+
+
+def test_v1_recompute_retry_after_a_failed_run_still_changes_the_outgroup(tmp_path):
+    # A -> B failed after B was persisted: the live tree is still built on A.
+    tree_dir = tmp_path / JOB_ID / "tree"
+    tree_dir.mkdir(parents=True)
+    (tree_dir / "tree_metadata.json").write_text(json.dumps({"outgroup": "A"}))
+    stored = {"tree_method": "fasttree", "outgroup": "B", "sequence": FASTA}
+    _response, _persisted, queued = _recompute(tmp_path, {"outgroup": "B"}, stored)
+    assert queued["outgroup_changed"] is True
+
+    # Once the live generation is built on B, the same request is no change.
+    (tree_dir / "tree_metadata.json").write_text(json.dumps({"outgroup": "B"}))
+    _response, _persisted, queued = _recompute(tmp_path, {"outgroup": "B"}, stored)
+    assert "outgroup_changed" not in queued
 
 
 def test_v1_recompute_without_overrides_leaves_input_info_alone(tmp_path):

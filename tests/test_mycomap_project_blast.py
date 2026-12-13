@@ -282,3 +282,15 @@ def test_search_warns_about_an_incomplete_build(cache, monkeypatch):
     result = svc.search_projects(SEQ, [7])
     assert result["projects"][0]["missing_count"] == 5
     assert any("could not be downloaded" in w for w in result["warnings"])
+
+
+def test_kept_incomplete_build_still_reports_its_missing_count(cache, monkeypatch):
+    _project_dir, meta = _previous_build(cache, count=2, age=0)
+    meta["missing_count"] = 10
+    meta["refresh_incomplete"] = True
+    monkeypatch.setattr(svc, "ensure_project_db", lambda pid, deadline: (meta, False))
+    monkeypatch.setattr(svc, "run_command", lambda *a, **k: (0, "", ""))
+    result = svc.search_projects(SEQ, [7])
+    assert result["projects"][0]["missing_count"] == 10
+    assert not any("complete copy" in w for w in result["warnings"])
+    assert any("missing 10 sequence(s)" in w for w in result["warnings"])

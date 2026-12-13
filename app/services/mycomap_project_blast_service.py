@@ -792,10 +792,15 @@ def search_projects(query_sequence: str, project_ids: List[int], *,
                 "searched its copy from "
                 f"{time.strftime('%Y-%m-%d', time.gmtime(meta['built_at']))}.")
         elif meta.get("refresh_incomplete"):
+            # The kept build can itself be one that was missing sequences.
+            kept_missing = meta.get("missing_count") or 0
             warnings.append(
                 f"MycoMap.com did not deliver all of \"{meta['project']['name']}\"'s "
-                "sequences; searched its complete copy from "
-                f"{time.strftime('%Y-%m-%d', time.gmtime(meta['built_at']))}.")
+                "sequences; searched its "
+                f"{'complete ' if not kept_missing else ''}copy from "
+                f"{time.strftime('%Y-%m-%d', time.gmtime(meta['built_at']))}"
+                + (f", which is itself missing {kept_missing:,} sequence(s), so this "
+                   "search may be missing hits." if kept_missing else "."))
         elif meta.get("missing_count"):
             warnings.append(
                 f"{meta['missing_count']:,} sequence(s) of \"{meta['project']['name']}\" "
@@ -816,7 +821,7 @@ def search_projects(query_sequence: str, project_ids: List[int], *,
     projects_summary = [{
         "id": m["project"]["id"], "name": m["project"]["name"],
         "sequence_count": m.get("sequence_count", 0),
-        "missing_count": 0 if m.get("refresh_incomplete") else m.get("missing_count", 0),
+        "missing_count": m.get("missing_count", 0),
         "built_at": m.get("built_at"),
     } for m in builds]
     result = {"sequences": [], "projects": projects_summary, "warnings": warnings,

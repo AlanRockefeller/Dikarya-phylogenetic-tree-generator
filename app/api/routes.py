@@ -2069,15 +2069,28 @@ def _annotate_blast_type_hits(sequences, dedupe=False):
     NR_ records are copies of GenBank type records, so a type-only search often
     returns the same specimen twice. Two INSDC records are never collapsed this
     way -- a holotype and a paratype can share an ITS sequence -- and neither is
-    a pair whose organism is unknown.
+    a pair whose organism is unknown. When two or more INSDC records share the
+    key, which of them an NR_ record copies is unknown, so the NR_ record is
+    the one dropped whatever the ranking.
     Returns (sequences, number_dropped).
     """
     from app.services import type_specimen_service as types
+
+    def _dedupe_key(seq):
+        return ((seq.get('organism') or '').strip().lower(),
+                (seq.get('sequence') or '').upper().replace('-', ''))
 
     genbank_types = types.genbank_index()
     mycomap_types = types.mycomap_index()
     curation_types = types.curation_index()
     kept, seen, dropped = [], {}, 0
+    insdc_counts = {}
+    if dedupe:
+        for seq in sequences:
+            accession = (seq.get('name') or '').split()[0] if seq.get('name') else ''
+            if not accession.upper().startswith('NR_'):
+                key = _dedupe_key(seq)
+                insdc_counts[key] = insdc_counts.get(key, 0) + 1
     for seq in sequences:
         accession = (seq.get('name') or '').split()[0] if seq.get('name') else ''
         info = types.lookup(accession, genbank_types, mycomap_types, curation_types) if accession else None
@@ -2086,11 +2099,12 @@ def _annotate_blast_type_hits(sequences, dedupe=False):
             if info.get('organism') and not seq.get('organism'):
                 seq['organism'] = info['organism']
         if dedupe:
-            key = ((seq.get('organism') or '').strip().lower(),
-                   (seq.get('sequence') or '').upper().replace('-', ''))
+            key = _dedupe_key(seq)
             is_refseq = accession.upper().startswith('NR_')
             kinds = seen.setdefault(key, set()) if key[0] and key[1] else set()
-            if (not is_refseq) in kinds:
+            if (not is_refseq) in kinds or (
+                is_refseq and key[0] and key[1] and insdc_counts.get(key, 0) > 1
+            ):
                 # The other half of a RefSeq/GenBank pair is already kept.
                 dropped += 1
                 continue
@@ -2954,9 +2968,15 @@ def gather_mycomap_sequences_for_queue(url, include_ncbi=True, include_local=Tru
     except Exception:
         logger.warning("GenBank location fill failed for MycoMap hits", exc_info=True)
     sequences = uniquify_mycomap_sequence_names(sequences)
+    # Fragments are counted after filtering and dedup: a hit that was also a
+    # contaminant, or collapsed into another record, was not imported.
+    local_fragment_count = sum(
+        1 for seq in sequences if seq.get('_mycomap_local_fragment')
+    )
     for seq in sequences:
         seq.pop('_mycomap_original_name', None)
         seq.pop('_org_metric', None)
+        seq.pop('_mycomap_local_fragment', None)
     metrics_attached_count = sum(
         1 for seq in sequences if seq.get('blast_metrics_available')
     )
@@ -3001,7 +3021,6 @@ def gather_mycomap_sequences_for_queue(url, include_ncbi=True, include_local=Tru
         )
     if result['errors']:
         msg += f" (warnings: {'; '.join(result['errors'])})"
-    local_fragment_count = int(result.get('local_fragment_count') or 0)
     if local_fragment_count:
         msg += (
             f" -- {local_fragment_count} local hit{'s were' if local_fragment_count != 1 else ' was'} "
@@ -5435,10 +5454,11 @@ def recompute_tree_job(job_id):
                 }), 400
             # Decided before the merge: a recompute that names a different
             # outgroup must root on it rather than on the viewer's older choice.
-            new_outgroup = str(overrides.get("outgroup") or "").strip()
-            outgroup_changed = bool(
-                "outgroup" in overrides and new_outgroup
-                and new_outgroup != str(params_dict.get("outgroup") or "").strip()
+            # Compared with what the live tree was built on, so retrying a
+            # failed recompute with the same outgroup still roots on it.
+            from app.services.tree_edit_service import recompute_outgroup_changed
+            outgroup_changed = "outgroup" in overrides and recompute_outgroup_changed(
+                job_dir, overrides.get("outgroup"), params_dict.get("outgroup")
             )
             params_dict.update(overrides)
         else:
@@ -6449,7 +6469,9 @@ def download_alignment_inspection(job_id):
 
     trimming_details = job_details.get("trimming_details") or {}
     if recomputed:
-        # The recompute trimmed its own realigned set; its details are here.
+        # The recompute trimmed its own realigned set; its details are here,
+        # and only here: the first build's would describe different files.
+        trimming_details = {}
         metadata_path = job_dir / "tree" / "tree_pruned_metadata.json"
         try:
             with open_artifact(metadata_path, "rt") as handle:
@@ -6461,7 +6483,11 @@ def download_alignment_inspection(job_id):
         except (OSError, ValueError, TypeError):
             logger.warning("Could not read recompute trimming details for job %s", job_id)
     terminal_details = trimming_details.get("terminal_overhang_trim") or {}
-    method = str(trimming_details.get("method") or job_details.get("trimming_method") or "unknown")
+    method = str(
+        trimming_details.get("method")
+        or (None if recomputed else job_details.get("trimming_method"))
+        or "unknown"
+    )
     readme_lines = [
         "Dikarya alignment trimming inspection bundle",
         "",

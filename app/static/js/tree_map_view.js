@@ -414,11 +414,14 @@
         const map = state.map;
         const source = map.getSource('tips');
         const clusterId = feature.properties.cluster_id;
-        source.getClusterLeaves(clusterId, 200, 0).then((leaves) => {
-            if (state.popup) state.popup.remove();
-            const box = el('div', 'tree-map-cluster-list');
-            box.appendChild(el('div', 'tree-map-cluster-title', `${leaves.length} tips at this spot`));
-            const list = el('ul');
+        // Alan 12/13/26 - The title counts the whole cluster (point_count), and
+        // tips past the first page are reachable through "Show more" instead of
+        // being silently dropped; each request stays bounded at CLUSTER_PAGE.
+        const CLUSTER_PAGE = 200;
+        const total = Number(feature.properties.point_count) || 0;
+        let list = null;
+        let shown = 0;
+        function appendLeaves(leaves) {
             leaves.forEach((leaf) => {
                 const item = el('li');
                 const button = el('button', '', leaf.properties.name);
@@ -431,6 +434,29 @@
                 item.appendChild(button);
                 list.appendChild(item);
             });
+            shown += leaves.length;
+            if (leaves.length === CLUSTER_PAGE && shown < total) {
+                const item = el('li');
+                const more = el('button', '', `Show more (${total - shown} left)`);
+                more.type = 'button';
+                more.addEventListener('click', () => {
+                    more.disabled = true;
+                    source.getClusterLeaves(clusterId, CLUSTER_PAGE, shown).then((next) => {
+                        item.remove();
+                        appendLeaves(next);
+                    }).catch(() => { more.disabled = false; });
+                });
+                item.appendChild(more);
+                list.appendChild(item);
+            }
+        }
+        source.getClusterLeaves(clusterId, CLUSTER_PAGE, 0).then((leaves) => {
+            if (state.popup) state.popup.remove();
+            const box = el('div', 'tree-map-cluster-list');
+            box.appendChild(el('div', 'tree-map-cluster-title',
+                `${Math.max(total, leaves.length)} tips at this spot`));
+            list = el('ul');
+            appendLeaves(leaves);
             box.appendChild(list);
             state.popup = new window.maplibregl.Popup({ closeButton: true, maxWidth: '320px' })
                 .setLngLat(lngLat).setDOMContent(box).addTo(map);

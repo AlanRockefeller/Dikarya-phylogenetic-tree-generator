@@ -2503,6 +2503,54 @@ def _reapply_rooting_after_recompute(job_dir: Path, tree_json: Dict[str, Any],
     return tree_json
 
 
+def _rooting_intent(state: Optional[Dict[str, Any]]) -> Tuple[str, Any]:
+    """The user-authored rooting choice in a tree state: (mode, target)."""
+    state = state or {}
+    return (str(state.get("root_mode") or "").lower(), state.get("root_target"))
+
+
+def installed_generation_outgroup(job_dir: Path) -> Tuple[bool, Optional[str]]:
+    """(known, outgroup) the installed tree generation was actually rooted on.
+
+    Read from the builder metadata of the live generation (the recompute's
+    tree_pruned_metadata.json, else the original tree_metadata.json). ``known``
+    is False for a generation whose metadata predates recording it.
+    """
+    tree_dir = Path(job_dir) / "tree"
+    path = tree_dir / "tree_pruned_metadata.json"
+    if not artifact_exists(path):
+        path = tree_dir / "tree_metadata.json"
+    try:
+        with open_artifact(path, "rt") as handle:
+            metadata = json.load(handle)
+    except (OSError, ValueError):
+        return False, None
+    if not isinstance(metadata, dict):
+        return False, None
+    if "outgroup" in metadata:
+        return True, metadata.get("outgroup") or None
+    applied = metadata.get("parameters_applied")
+    if isinstance(applied, dict) and "outgroup" in applied:
+        return True, applied.get("outgroup") or None
+    return False, None
+
+
+def recompute_outgroup_changed(job_dir: Path, requested: Any, stored: Any) -> bool:
+    """Whether a recompute names an outgroup the live tree is not built on.
+
+    Compared with the outgroup the installed generation actually applied, not
+    with the stored request: a failed recompute has already persisted its
+    outgroup, so a retry of the same request must still count as a change.
+    Jobs whose metadata does not record it fall back to the stored setting.
+    """
+    requested = str(requested or "").strip()
+    if not requested:
+        return False
+    known, applied = installed_generation_outgroup(job_dir)
+    baseline = applied if known else stored
+    return requested != str(baseline or "").strip()
+
+
 def commit_recompute_tree_state(job_dir: Path,
                                 new_structure: Dict[str, Any],
                                 initial_state: Optional[Dict[str, Any]] = None,
@@ -2552,10 +2600,21 @@ def commit_recompute_tree_state(job_dir: Path,
             previous_target = (
                 initial_state.get("root_target") or initial_state.get("root")
             )
+        if (requested_outgroup and initial_state.get("root_mode")
+                and _rooting_intent(state) != _rooting_intent(initial_state)):
+            # The user picked a rooting WHILE this recompute ran: that choice
+            # is newer than the outgroup request, so it wins. (No recorded
+            # starting mode means nothing to compare against.)
+            if task_logger:
+                task_logger.info(
+                    "event=recompute.requested_outgroup_superseded outgroup=%s mode=%s",
+                    requested_outgroup, previous_mode,
+                )
+            requested_outgroup = None
         if requested_outgroup:
             # This recompute was asked for a different outgroup: that request is
-            # newer than any stored viewer rooting. The outgroup branch of
-            # _reapply_rooting_after_recompute falls back to midpoint if the
+            # newer than the viewer rooting it started from. The outgroup branch
+            # of _reapply_rooting_after_recompute falls back to midpoint if the
             # tip is gone.
             previous_mode, previous_target = "outgroup", requested_outgroup
 

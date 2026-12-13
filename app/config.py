@@ -154,6 +154,27 @@ def nonnegative_int_env(name, default):
     return value
 
 
+def nonnegative_float_env(name, default):
+    """Read a finite number >= 0, or ``default`` (with a warning) if unusable.
+
+    For ages where 0 is meaningful ("never reuse"), which timeout_env refuses.
+    Never raises, for the same import-time reason as the helpers above.
+    """
+    raw = os.environ.get(name)
+    if raw is None:
+        return float(default)
+    try:
+        value = float(str(raw).strip())
+    except (TypeError, ValueError):
+        value = float("nan")
+    if math.isfinite(value) and value >= 0:
+        return value
+    logging.getLogger(__name__).warning(
+        "%s=%r ignored (not a finite number >= 0); using %s", name, raw, default
+    )
+    return float(default)
+
+
 # Ceiling on CLAUDE_REVIEW_MAX_BUDGET_USD, which is the only setting that spends
 # money and which travels through sudo into a root-owned wrapper as a plain
 # string. Without a ceiling the per-invocation cap could simply be configured
@@ -459,8 +480,8 @@ class Config:
     # A cached NCBI BLAST answer is reused only while it is this fresh. GenBank
     # grows every day, so a hit list ages; a zero-hit answer ages fastest,
     # because one new relative turns it into a usable search.
-    BLAST_CACHE_MAX_AGE_DAYS = float(os.environ.get('BLAST_CACHE_MAX_AGE_DAYS', '30'))
-    BLAST_CACHE_EMPTY_MAX_AGE_DAYS = float(os.environ.get('BLAST_CACHE_EMPTY_MAX_AGE_DAYS', '1'))
+    BLAST_CACHE_MAX_AGE_DAYS = nonnegative_float_env('BLAST_CACHE_MAX_AGE_DAYS', 30)
+    BLAST_CACHE_EMPTY_MAX_AGE_DAYS = nonnegative_float_env('BLAST_CACHE_EMPTY_MAX_AGE_DAYS', 1)
     # Type-specimen reference data (type_specimen_service.py): the MycoMap list
     # snapshot and GenBank's /type_material answers. Under cache/ like the BLAST
     # cache, because both the tree account (refresh script) and the service

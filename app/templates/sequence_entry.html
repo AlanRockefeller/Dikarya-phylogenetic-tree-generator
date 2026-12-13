@@ -2662,16 +2662,17 @@
             }).join('');
         }
 
-        // Alan 12/10/26 - Guarded like populateOutgroupDropdown below: test harnesses lift this
-        // function out of the page on its own.
-        if (typeof refreshQuickTreeRooting === 'function') refreshQuickTreeRooting();
-
         // Auto-update outgroup dropdown if RAxML is selected and function exists
         if (typeof populateOutgroupDropdown === 'function' &&
             document.getElementById('tree_method') &&
             document.getElementById('tree_method').value === 'raxml') {
             populateOutgroupDropdown();
         }
+
+        // Alan 12/10/26 - Guarded like populateOutgroupDropdown above: test harnesses lift this
+        // function out of the page on its own. After the dropdown, which can auto-select an
+        // "outgroup"-labelled record, so the label never says midpoint while one is set.
+        if (typeof refreshQuickTreeRooting === 'function') refreshQuickTreeRooting();
 
         // Alan 5/8/26 - Make the MycoMap filter discoverable by surfacing when it can be used.
         // Update the footer hint and button state so users can see how many metric-bearing hits are in the queue.
@@ -2883,10 +2884,16 @@
     // Whether a key match really makes `incoming` a duplicate of `existing`. Only the
     // identical-sequence-and-place key needs a second look: it may fold a RefSeq NR_
     // copy into the GenBank record it copies, never two ordinary accessions.
+    // A group already holding an NR_ record and one ordinary accession must not take a
+    // second ordinary accession through that NR_ record: that would merge two collections.
     function queueKeyMatchAllowed(key, existing, incoming) {
         if (!key.startsWith('mycomap-identical-sequence-location\u0000')) return true;
-        return mycomapRecordIds(existing).some(isTypeSequenceId)
-            || isTypeSequenceId(mycomapRecordId(incoming));
+        const ids = mycomapRecordIds(existing).concat([mycomapRecordId(incoming)]).filter(Boolean);
+        if (!ids.some(isTypeSequenceId)) return false;
+        const ordinary = new Set(ids
+            .filter(id => !isTypeSequenceId(id))
+            .map(id => String(id).trim().toLocaleUpperCase().replace(/\.\d+$/, '')));
+        return ordinary.size <= 1;
     }
 
     function stripLeadingRecordId(name, id) {
@@ -3060,6 +3067,10 @@
     // Alan 12/10/26 - Search NCBI's type material for the sequences closest to one queued
     // sequence (pasted, uploaded or imported) and add them to the queue. Uses the NCBI
     // panel's Min Identity and Max Results, and leaves the sequence of interest alone.
+    // Bumped by clearQueue(), so a type search that was running when the queue was
+    // cleared does not refill it.
+    let queueClearGeneration = 0;
+
     async function findTypeSequencesFor(index) {
         const entry = sequenceQueue[index];
         const sequence = String(entry?.sequence || '').replace(/[\s-]+/g, '');
@@ -3070,6 +3081,7 @@
         }
         const minIdentity = document.getElementById('blast_min_identity').value;
         const maxSequences = document.getElementById('blast_max_sequences').value;
+        const clearGeneration = queueClearGeneration;
         blastRunning = true;
         updateBlastButtonState();
         updateAddSequencesButtonState();
@@ -3090,6 +3102,10 @@
                     {expected: true, blastPending: true});
             }
             if (!resp.ok) throw httpError(resp, data.error || 'Type-material BLAST failed');
+            if (clearGeneration !== queueClearGeneration) {
+                showStatus('The queue was cleared while the type-material search ran, so its results were not added.', 'info');
+                return;
+            }
             const found = (data.sequences || []).length;
             const added = addSequences(data.sequences || []);
             if (!found) {
@@ -3121,6 +3137,8 @@
         selectedQueueOutgroup = '';
         // A MycoMap BLAST's deferred NCBI hits must not refill the cleared queue.
         mycomapNcbiCollection++;
+        // Nor may a running type-material search.
+        queueClearGeneration++;
         // Alan 12/12/26 - Nor may its MycoMap result URL describe whatever is queued next.
         lastMycomapBlastUrl = '';
         updateQueueDisplay();

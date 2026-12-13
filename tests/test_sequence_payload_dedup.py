@@ -75,3 +75,15 @@ def test_type_filter_keeps_two_insdc_types_and_unknown_organisms(monkeypatch):
         {"name": "NR_1.1", "organism": "", "sequence": SEQ},
     ])
     assert dropped == 0 and len(kept) == 4
+
+
+def test_type_filter_keeps_both_insdc_types_when_refseq_ranks_first(monkeypatch):
+    hits = [
+        {"name": "NR_999.1 Amanita x", "organism": "Amanita x", "sequence": SEQ},
+        {"name": "AB123.1 holotype", "organism": "Amanita x", "sequence": SEQ},
+        {"name": "AB124.1 paratype", "organism": "Amanita x", "sequence": SEQ},
+    ]
+    for order in (hits, list(reversed(hits))):
+        kept, dropped = _type_hits(monkeypatch, [dict(h) for h in order])
+        assert dropped == 1
+        assert sorted(s["name"] for s in kept) == ["AB123.1 holotype", "AB124.1 paratype"]
