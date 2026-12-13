@@ -298,10 +298,14 @@ def _unambiguous_repairs(text, *, automatic=False):
         # A DNA-looking first line could itself be sequence, so never rename it.
         # Automatically only with positive evidence of a name: a letter that
         # is no nucleotide code. 'ACGT*ACGT' is a DNA row with a stray mark,
-        # not a header, and stays in the preview.
+        # not a header, and stays in the preview. One such letter is not enough
+        # either: a wrapped sequence row with a single typo ('...ACGTXACGT...')
+        # would lose its whole row to the name, so the row must look like a
+        # name (_looks_like_header_text), not like DNA with a stray letter.
         if (not header.startswith(">") and not (automatic and ">" in header)
                 and not (automatic and not any(
                     c.isalpha() and c.upper() not in VALID_DNA_SYMBOLS for c in header))
+                and not (automatic and not _looks_like_header_text(header))
                 and not all(c.upper() in VALID_DNA_SYMBOLS for c in re.sub(r"\s+", "", header))
                 and following and all(c.upper() in VALID_DNA_SYMBOLS for c in "".join("".join(following).split()))):
             raw_lines[first] = ">" + header
@@ -325,7 +329,11 @@ def _split_glued_headers(text):
         line = raw.strip()
         if line and not line.startswith(">") and ">" in line:
             prefix, rest = (part.strip() for part in line.split(">", 1))
-            if prefix and rest and _is_dna(prefix) and not _is_dna(rest):
+            # A second '>' in the remainder means more than one record was
+            # flattened onto this line; splitting only the first would turn
+            # the intervening record's sequence into part of a header.
+            if (prefix and rest and ">" not in rest
+                    and _is_dna(prefix) and not _is_dna(rest)):
                 out.extend([prefix, ">" + rest])
                 changes.append(
                     f"Line {number}: move the header '>{_shorten(rest)}' onto its "
