@@ -6360,7 +6360,14 @@ def _review_attempt_counts(response):
     retries it on its own. Counted, those retries turned a short wait into the
     4-per-minute 429 on 2026-11-18. The 120-per-hour ceiling below still counts
     them, so a client looping on them is bounded.
+
+    The same goes for a cached read served while a re-run of that review is
+    still running (X-Review-Refresh-Pending): after a re-run's 409 the viewer
+    polls the cache every 15 s until the new review lands, and those polls
+    reached the 429 too.
     """
+    if response.headers.get("X-Review-Refresh-Pending") == "1":
+        return False
     return not (response.status_code in (409, 503)
                 and "Retry-After" in response.headers)
 
@@ -6523,7 +6530,7 @@ def claude_review(job_id):
         "event=claude_review.served cached=%s model=%s elapsed=%s",
         payload.get("cached"), payload.get("model"), payload.get("elapsed_seconds"),
     )
-    return jsonify({
+    response = jsonify({
         "status": "ok",
         "cached": payload.get("cached", False),
         "model": payload.get("model"),
@@ -6531,6 +6538,10 @@ def claude_review(job_id):
         "review": payload.get("review"),
         "metrics": payload.get("metrics"),
     })
+    if payload.get("cached") and payload.get("refresh_in_flight"):
+        # Not charged by _review_attempt_counts(): a poll waiting for a re-run.
+        response.headers["X-Review-Refresh-Pending"] = "1"
+    return response
 
 
 # =============================================================================

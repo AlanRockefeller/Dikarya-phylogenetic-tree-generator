@@ -3606,6 +3606,16 @@ def _acquire_fingerprint_lock(key: str) -> Optional[_FingerprintLock]:
         return None
 
 
+def _fingerprint_lock_held(key: str) -> bool:
+    """Is a review with this fingerprint running right now? False when unknown."""
+    try:
+        from app.workers.queue import get_redis_connection
+
+        return bool(get_redis_connection().exists(FINGERPRINT_LOCK_PREFIX + key))
+    except Exception:
+        return False
+
+
 def _build_user_message(context: Dict[str, Any]) -> str:
     return (
         "Review this phylogenetic analysis.\n\n"
@@ -4385,6 +4395,10 @@ def review_job(job_dir: Path, *, force_refresh: bool = False) -> Dict[str, Any]:
     if not force_refresh:
         cached = load_cached_review(job_dir, key)
         if cached is not None:
+            # A re-run of this same review is still out: the viewer is polling
+            # this cache until generated_at changes, so the route must not
+            # charge these reads against the per-minute review allowance.
+            cached["refresh_in_flight"] = _fingerprint_lock_held(key)
             return cached
 
     # Claimed before the slot and before the daily reservation: a duplicate of a

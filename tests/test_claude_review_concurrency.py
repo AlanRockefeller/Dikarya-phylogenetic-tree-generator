@@ -63,6 +63,9 @@ class _FakeRedis:
     def delete(self, key):
         return int(self.values.pop(key, None) is not None)
 
+    def exists(self, key):
+        return int(key in self.values)
+
     def eval(self, script, numkeys, key, arg):
         # The only script this module runs is compare-and-delete, and this fake
         # implements exactly that. Check both halves case-insensitively: a bare
@@ -517,3 +520,46 @@ def test_other_internal_api_limits_answer_in_json_but_pages_and_v1_do_not():
     for path in ("/tree", "/api/v1/jobs"):
         with app.test_request_context(path):
             assert _json_rate_limit_response(limit) is None
+
+
+def test_a_cached_read_during_a_rerun_is_not_charged(tmp_path):
+    """After a re-run's 409 the viewer polls the cache until the new review
+    lands; those polls must not use up the 4-per-minute allowance."""
+    redis = _FakeRedis()
+    redis.set(service.FINGERPRINT_LOCK_PREFIX + "same-numbers", "token", nx=True, ex=300)
+    cached = {"cached": True, "generated_at": 1.0, "review": {}}
+
+    with (
+        _with_redis(redis),
+        patch.object(service, "is_configured", return_value=True),
+        patch.object(service, "build_context", return_value={"tree": {}}),
+        patch.object(service, "fingerprint", return_value="same-numbers"),
+        patch.object(service, "load_cached_review", return_value=cached),
+    ):
+        payload = service.review_job(tmp_path)
+    assert payload["refresh_in_flight"] is True
+
+    (tmp_path / JOB_ID).mkdir(exist_ok=True)
+    app = Flask(__name__)
+    original_view = inspect.unwrap(routes.claude_review)
+    with (
+        app.test_request_context(method="POST", json={}),
+        patch.object(Config, "JOB_DIR", tmp_path),
+        patch.object(routes, "check_job_access", return_value=(None, None, 200)),
+        patch.object(service, "is_configured", return_value=True),
+        patch.object(service, "review_job", return_value=payload),
+    ):
+        response = original_view(JOB_ID)
+        assert response.headers["X-Review-Refresh-Pending"] == "1"
+        assert not routes._review_attempt_counts(response)
+
+    # With no re-run running, an ordinary cached read still counts.
+    redis.delete(service.FINGERPRINT_LOCK_PREFIX + "same-numbers")
+    with (
+        _with_redis(redis),
+        patch.object(service, "is_configured", return_value=True),
+        patch.object(service, "build_context", return_value={"tree": {}}),
+        patch.object(service, "fingerprint", return_value="same-numbers"),
+        patch.object(service, "load_cached_review", return_value=dict(cached)),
+    ):
+        assert service.review_job(tmp_path)["refresh_in_flight"] is False
