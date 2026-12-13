@@ -773,7 +773,10 @@ def search_from_query(query, *, min_identity=90.0, max_sequences=50,
 
     result = fetch_results(result_id, include_ncbi=include_ncbi, include_local=True,
                            time_budget=remaining())
-    remaining()
+    # No deadline check here: fetch_results() is itself bounded by that
+    # budget, and when the NCBI downloads spent the last of it the local hits
+    # it already loaded must come back with NCBI in failed_sources, not be
+    # discarded by a TimeoutError.
     local_failed = "local" in (result.get("failed_sources") or []) or "local" in (
         result.get("pending_sources") or [])
     if local_failed or (result.get("errors") and not include_ncbi):
@@ -1039,6 +1042,23 @@ def _local_metadata(ids, *, deadline=None):
     return output
 
 
+# Alan 12/12/26 - Formatting a stored sequence may carry and nothing else:
+# whitespace, GenBank-style position numbers and alignment gaps. U is read as
+# T, as the FASTA validator does. Any other character (an invalid letter, an
+# embedded annotation) means the record is malformed, and deleting it would
+# silently splice the bases on either side together.
+_RECORD_FORMATTING_RE = re.compile(r"[\s\d\-.]+")
+_RECORD_BASES_RE = re.compile(r"[ACGTNRYSWKMBDHV]+")
+
+
+def _normalize_record_bases(value):
+    """The bases of a MycoMap.org sequence field, or "" when it is malformed."""
+    if not isinstance(value, str):
+        return ""
+    bases = _RECORD_FORMATTING_RE.sub("", value).upper().replace("U", "T")
+    return bases if _RECORD_BASES_RE.fullmatch(bases) else ""
+
+
 def fetch_sequence(sequence_id):
     """One MycoMap.org sequence, for a /sequences/<id> link: the record itself.
 
@@ -1053,10 +1073,16 @@ def fetch_sequence(sequence_id):
                 None)
     if not item:
         raise OrgResultError(f"MycoMap.org has no sequence {sequence_id}.", 404)
-    sequence = re.sub(r"[^ACGTNRYSWKMBDHV]", "", str(item.get("sequence") or "").upper())
-    if not sequence:
+    raw_sequence = item.get("sequence")
+    if raw_sequence is None or (isinstance(raw_sequence, str) and not raw_sequence.strip()):
         raise OrgResultError(
             f"MycoMap.org sequence {sequence_id} has no DNA sequence attached.", 404)
+    sequence = _normalize_record_bases(raw_sequence)
+    if not sequence:
+        raise OrgResultError(
+            f"MycoMap.org sequence {sequence_id} is not a readable DNA sequence "
+            "(it contains characters that are not nucleotide codes).",
+            422, retryable=False)
     taxon = str(item.get("scientificName") or "").strip()
     observation_token = (
         f"iNat{item['inatObservationId']}" if item.get("inatObservationId")
@@ -1874,8 +1900,9 @@ def fetch_results(result_id, *, include_ncbi=True, include_local=True,
             if source == "ncbi":
                 sequence = hit["full_sequence"]
             else:
-                sequence = (re.sub(r"[^ACGTNRYSWKMBDHV]", "",
-                                   str(item.get("sequence") or "").upper())
+                # A malformed stored sequence falls back to the BLAST
+                # subject text, exactly as a missing one does.
+                sequence = (_normalize_record_bases(item.get("sequence"))
                             or hit["sequence"])
             result["sequences"].append({
                 "name": name, "sequence": sequence, "source": "mycomap",

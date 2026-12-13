@@ -252,6 +252,25 @@ def test_failed_ncbi_half_keeps_the_local_hits(search):
     assert result["local_count"] == 1
 
 
+def test_ncbi_downloads_spending_the_budget_keep_the_local_hits(search):
+    """An incomplete NCBI download that used up the deadline is a partial result."""
+    search.statuses.return_value = {
+        "status": "complete", "local": LOCAL_DONE,
+        "ncbi": {"status": "complete", "has_results": True},
+    }
+    search.result["failed_sources"] = ["ncbi"]
+    search.result["errors"] = ["Could not fetch full NCBI sequences for 3 BLAST hits"]
+
+    def slow_fetch(*args, **kwargs):
+        search.clock.now += kwargs["time_budget"] + 5
+        return search.result
+
+    search.fetch.side_effect = slow_fetch
+    result = org.search_from_query(QUERY, time_budget=40)
+    assert result["local_count"] == 1
+    assert result["failed_sources"] == ["ncbi"]
+
+
 def test_hit_limit_applies_to_each_source(search):
     search.result["sequences"] = [
         {"name": "n1", "identity": 99, "hit_source": "ncbi"},

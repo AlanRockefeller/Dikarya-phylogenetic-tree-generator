@@ -2988,7 +2988,7 @@ def fetch_mycomap_sequence_record():
         try:
             entry = org.fetch_sequence(org_sequence_id)
         except org.OrgResultError as exc:
-            status = exc.status if exc.status in (404, 429) else 502
+            status = exc.status if exc.status in (404, 422, 429) else 502
             return jsonify({"status": "error", "error": str(exc)}), status
         except Exception as e:
             return _server_error(e, where="mycomap_org_sequence")
@@ -3203,8 +3203,13 @@ def mycomap_saved_hit_counts():
     The Tree Builder uses this to default its refresh hit limits to what
     MycoBLAST already returned. mycomap.com results answer empty counts.
     """
-    data = request.get_json(silent=True) or {}
-    url = str(data.get('url') or '').strip()
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"status": "error", "error": "Provide a JSON object."}), 400
+    url = data.get('url')
+    if not isinstance(url, str) or not url.strip():
+        return jsonify({"status": "error", "error": "Provide a MycoMap result URL."}), 400
+    url = url.strip()
     from app.services.mycomap_service import (
         normalize_mycomap_url, resolve_mycomap_result_reference,
     )

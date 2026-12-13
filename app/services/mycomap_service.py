@@ -2610,8 +2610,10 @@ def parse_mycomap_result_reference(url: str) -> Optional[dict]:
             return None
         path = parsed.path.rstrip('/')
         direct = re.fullmatch(r'/mycoblast/(\d+)', path)
+        # Bounded like parse_mycomap_org_sequence_url(): an unbounded digit
+        # run made int() raise ValueError past Python's int-str limit.
         linked = re.fullmatch(
-            r'/(?:admin/)?blast-results/(\d{1,12})/(\d+)', path
+            r'/(?:admin/)?blast-results/0*(\d{1,12})/0*([1-9]\d{0,11})', path
         )
         observation = re.fullmatch(r'/(?:admin/)?blast-results/(\d{1,12})', path)
         if direct:
