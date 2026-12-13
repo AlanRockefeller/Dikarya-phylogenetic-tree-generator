@@ -3157,9 +3157,20 @@ document.addEventListener('DOMContentLoaded', async () => {
     function autoRootNoticeLabel(info, target) {
         if (info.chosen_by === 'most_divergent_hit') return `Auto root used the most divergent hit: ${target}`;
         const cladeTips = Number((info.root_clade || {}).tip_count) || 1;
-        return cladeTips > 1
+        const label = cladeTips > 1
             ? `Auto root chose an outgroup clade of ${cladeTips} sequences, including ${target}`
             : `Auto root chose outgroup: ${target}`;
+        // Alan 12/12/26 - Carry the server's fallback warning (labelled outgroups that do not
+        // form one clade, so only the first was used) in the persistent rooting chip too.
+        const warning = labeledOutgroupWarning(info);
+        return warning ? `${label}. ${warning}` : label;
+    }
+
+    // Alan 12/12/26 - root_on_labeled_outgroup() records a warning when several tips labelled
+    // OUTGROUP are not one clade and it rooted on the first; it was persisted but never shown.
+    function labeledOutgroupWarning(info) {
+        if (!info || info.reason !== 'labeled_outgroup' || !Array.isArray(info.warnings)) return '';
+        return info.warnings.filter(Boolean).map(String).join(' ');
     }
 
     function rootingFinalStatus(mode, result) {
@@ -3182,10 +3193,13 @@ document.addEventListener('DOMContentLoaded', async () => {
             // Alan 5/31/26 - Keep the chosen-outgroup message up (sticky) so it can actually be read.
             // Alan 8/4/26 - The persistent banner now carries this, so suppress the duplicate
             // toast whenever the banner accepted it; a short confirmation is enough.
+            // Alan 12/12/26 - A labelled-outgroup fallback is a warning, not a plain success.
+            const outgroupWarning = labeledOutgroupWarning(info);
             if (setRootingNotice(label)) {
+                if (outgroupWarning) return { msg: outgroupWarning, type: "warning", timeout: 10000 };
                 return { msg: "Rooting updated.", type: "success", timeout: 2500 };
             }
-            return { msg: label, type: "success", timeout: 0 };
+            return { msg: label, type: outgroupWarning ? "warning" : "success", timeout: 0 };
         }
         if (mode === 'midpoint') return { msg: "Midpoint root applied.", type: "success", timeout: 2500 };
         if (mode === 'unrooted') return { msg: "Unrooted layout is not yet rendered; tree shown as rooted.", type: "warning", timeout: 4000 };
@@ -3462,6 +3476,8 @@ document.addEventListener('DOMContentLoaded', async () => {
                     // toast when the banner is missing, otherwise the same rooting sentence
                     // renders twice on screen.
                     if (!setRootingNotice(label)) showStatus(label, "info", 0);
+                    // Alan 12/12/26 - Also flag the labelled-outgroup fallback as a warning on load.
+                    else if (labeledOutgroupWarning(loadedInfo)) showStatus(labeledOutgroupWarning(loadedInfo), "warning", 10000);
                 // Alan 11/4/26 - A recompute after pruning the root tip falls back to midpoint
                 // rooting on the server; say so instead of silently changing the root.
                 } else if (!opts.fromAction && loadedMode === 'midpoint' && loadedInfo.chosen_by === 'recompute_root_tip_pruned') {
