@@ -700,6 +700,8 @@ def test_failed_request_query_redacts_quoted_and_form_encoded_credentials():
         assert _redacted_query(query) == "q=<redacted>", query
     assert sanitize_log_text(_redacted_query("q=password%3Dfirst%26second")) == "q=<redacted>"
     assert _redacted_query("q=Amanita+muscaria&sort=name") == "q=Amanita+muscaria&sort=name"
+    logged = sanitize_log_text(_redacted_query("%7B%22password%22%3A%22supersecret%22%7D=&a=1"))
+    assert "supersecret" not in logged and logged.endswith("&a=1")
 
 
 def test_sanitize_log_text_redacts_the_dikarya_token_shape():

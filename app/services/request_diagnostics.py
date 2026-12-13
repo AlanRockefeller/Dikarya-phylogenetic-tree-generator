@@ -152,7 +152,10 @@ def _redacted_query(query_string):
         if not field:
             continue
         raw_name, sep, raw_value = field.partition("=")
-        if is_credential_name(unquote_plus(raw_name)) or _hides_encoded_credential(raw_value):
+        if _hides_encoded_credential(raw_name):
+            # The name itself carries a credential once decoded: withhold both.
+            parts.append("<redacted>=<redacted>")
+        elif is_credential_name(unquote_plus(raw_name)) or _hides_encoded_credential(raw_value):
             parts.append(f"{raw_name}=<redacted>")
         else:
             parts.append(f"{raw_name}{sep}{raw_value}")
