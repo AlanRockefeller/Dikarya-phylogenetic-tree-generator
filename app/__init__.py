@@ -254,6 +254,22 @@ def create_app(config_name='default'):
             abort(404)
         return send_from_directory(os.path.join(app.static_folder, 'files'), filename)
 
+    # Alan 12/10/26 - Papers (PDFs) served from /var/www/dikarya/papers/, which
+    # is gitignored: the PDFs live only on the server, never in the repository.
+    # Deliberately no index page: a paper is reachable only by someone who
+    # already knows its exact path, and X-Robots-Tag keeps search engines from
+    # listing one they find linked elsewhere.
+    papers_dir = os.path.join(os.path.dirname(app.root_path), 'papers')
+
+    @app.route('/papers/<path:filename>')
+    def paper_file(filename):
+        parts = [part for part in filename.split('/') if part]
+        if not parts or any(part.startswith('.') for part in parts):
+            abort(404)
+        response = send_from_directory(papers_dir, filename)
+        response.headers['X-Robots-Tag'] = 'noindex, nofollow'
+        return response
+
     # Configure Logging for Gunicorn
     import logging
     under_gunicorn = False
@@ -426,6 +442,10 @@ def create_app(config_name='default'):
 
     from app.monitoring import bp as monitoring_bp
     app.register_blueprint(monitoring_bp)
+
+    # Standalone taxon pages (static folders under taxa/) at /taxa/<Name>.
+    from app.taxa import bp as taxa_bp
+    app.register_blueprint(taxa_bp)
 
     # Public token-authenticated API. CSRF-exempt as a whole -- protection
     # comes from the bearer token requirement, not from CSRF cookies. The

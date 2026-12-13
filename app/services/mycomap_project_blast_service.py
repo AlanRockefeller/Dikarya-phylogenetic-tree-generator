@@ -46,6 +46,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from app.services.api_diagnostics import diagnostic_urlopen
+from app.services.mycomap_org_service import credentialed_open
 from app.services.subprocess_utils import EXIT_CODE_JOB_TIMEOUT, run_command
 
 logger = logging.getLogger(__name__)
@@ -63,8 +64,14 @@ MAX_PROJECTS_PER_SEARCH = 5
 MAX_PROJECT_RECORDS = 30000
 MIN_DB_SEQUENCE_BP = 50
 MAX_DB_SEQUENCE_BP = 20000
-BUILD_LOCK_WAIT_SECONDS = 240
 BLASTN_TIMEOUT_SECONDS = 120
+# Name resolution runs before search_projects() opens its own budget, so it
+# gets a short one of its own: the request as a whole stays inside nginx's
+# proxy_read_timeout (300 s) at RESOLVE_BUDGET_SECONDS + the search's 240 s.
+RESOLVE_BUDGET_SECONDS = 20
+# A build some of whose sequences could not be downloaded (MycoMap.com or NCBI
+# failing part-way) is retried after this, not trusted for the full TTL.
+INCOMPLETE_DB_TTL_SECONDS = 3600
 CACHE_FORMAT_VERSION = 1
 
 OBSERVATION_SOURCES = {43: "inat", 11: "mo", 45: "mp"}
@@ -99,7 +106,14 @@ def _api_key() -> str:
     return key
 
 
-def _api_get(path: str, params: Optional[dict] = None, *, attempts: int = 3):
+def _api_get(path: str, params: Optional[dict] = None, *, deadline: float,
+             attempts: int = 3):
+    """GET a MycoMap.com API path, every attempt and retry wait inside ``deadline``.
+
+    ``deadline`` is absolute (``time.monotonic()``). Raises TimeoutError once
+    it leaves no room for another attempt, ProjectSearchError when MycoMap.com
+    keeps failing, and returns None for a 404.
+    """
     key = _api_key()
     token = base64.b64encode(f"{key}:".encode("utf-8")).decode("ascii")
     url = f"{API_BASE}/{path}"
@@ -107,6 +121,9 @@ def _api_get(path: str, params: Optional[dict] = None, *, attempts: int = 3):
         url = f"{url}?{urllib.parse.urlencode(params)}"
     last_error = None
     for attempt in range(attempts):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError
         request = urllib.request.Request(url, headers={
             "User-Agent": "Dikarya-TreeBuilder/1.0",
             "Accept": "application/json",
@@ -114,7 +131,10 @@ def _api_get(path: str, params: Optional[dict] = None, *, attempts: int = 3):
             "X-API-Key": key,
         })
         try:
-            with diagnostic_urlopen(request, timeout=REQUEST_TIMEOUT) as resp:
+            # credentialed_open: urllib would copy the key and the Basic
+            # credentials onto a redirect to any host.
+            with diagnostic_urlopen(request, timeout=min(REQUEST_TIMEOUT, remaining),
+                                    opener=credentialed_open) as resp:
                 return json.loads(resp.read().decode("utf-8", errors="replace"))
         except urllib.error.HTTPError as exc:
             if exc.code == 404:
@@ -125,7 +145,11 @@ def _api_get(path: str, params: Optional[dict] = None, *, attempts: int = 3):
         except (http.client.IncompleteRead, urllib.error.URLError, TimeoutError,
                 ConnectionError, json.JSONDecodeError) as exc:
             last_error = exc
-        time.sleep(1 + attempt * 2)
+        if attempt + 1 < attempts:
+            pause = 1 + attempt * 2
+            if time.monotonic() + pause >= deadline:
+                raise TimeoutError
+            time.sleep(pause)
     logger.warning("event=mycomap_project.api_failed path=%s error=%s",
                    path.split("/")[0], type(last_error).__name__)
     raise ProjectSearchError(
@@ -166,10 +190,20 @@ def _normalize_name(name: str) -> str:
     return re.sub(r"\s+", " ", str(name or "")).strip().casefold()
 
 
-def project_index(*, force: bool = False) -> List[dict]:
+def project_index(*, force: bool = False, deadline: Optional[float] = None) -> List[dict]:
     """Every MycoMap.com project as ``{"id", "name"}``, cached for an hour."""
+    if deadline is None:
+        deadline = time.monotonic() + RESOLVE_BUDGET_SECONDS
     path = _cache_root() / "projects_index.json"
-    with _index_lock:
+    while not _index_lock.acquire(timeout=0.5):
+        if time.monotonic() >= deadline:
+            try:
+                return json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                raise ProjectSearchError(
+                    "MycoMap.com's project list is still loading. Please try again.",
+                    503) from None
+    try:
         if not force:
             try:
                 if time.time() - path.stat().st_mtime < PROJECT_INDEX_TTL_SECONDS:
@@ -177,13 +211,17 @@ def project_index(*, force: bool = False) -> List[dict]:
             except (OSError, ValueError):
                 pass
         try:
-            body = _api_get("projects/all")
-        except ProjectSearchError as exc:
+            body = _api_get("projects/all", deadline=deadline)
+        except (ProjectSearchError, TimeoutError) as exc:
             # A stale list still resolves names correctly for every project
             # that existed an hour ago. Without one, the API's own error.
             try:
                 return json.loads(path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
+                if isinstance(exc, TimeoutError):
+                    raise ProjectSearchError(
+                        "MycoMap.com did not answer in time. Please try again in a "
+                        "few minutes.", 504) from None
                 raise exc from None
         projects = [
             {"id": int(row["id"]), "name": str(row.get("name") or "").strip()}
@@ -193,18 +231,25 @@ def project_index(*, force: bool = False) -> List[dict]:
         if projects:
             _write_json_atomic(path, projects)
         return projects
+    finally:
+        _index_lock.release()
 
 
-def resolve_projects(entries: List[str]) -> Tuple[List[dict], List[dict]]:
+def resolve_projects(entries: List[str], *,
+                     deadline: Optional[float] = None) -> Tuple[List[dict], List[dict]]:
     """Match what the user typed to MycoMap.com projects.
 
     Each entry is a project name (case and spacing ignored) or a numeric
     project ID. Returns ``(resolved, problems)``; a problem is
     ``{"entry", "reason": "not_found"|"ambiguous", "candidates": [...]}``.
     Names are not unique on MycoMap.com ("Plate 54" twice), so an ambiguous
-    name lists the IDs to choose from instead of guessing.
+    name lists the IDs to choose from instead of guessing. Bounded by
+    ``deadline`` (absolute monotonic), RESOLVE_BUDGET_SECONDS from now if
+    not given.
     """
-    index = project_index()
+    if deadline is None:
+        deadline = time.monotonic() + RESOLVE_BUDGET_SECONDS
+    index = project_index(deadline=deadline)
     by_id = {p["id"]: p for p in index}
     by_name: Dict[str, List[dict]] = {}
     for project in index:
@@ -228,7 +273,13 @@ def resolve_projects(entries: List[str]) -> Tuple[List[dict], List[dict]]:
             project_id = int(id_match.group(1))
             project = by_id.get(project_id)
             if project is None:
-                detail = _api_get(f"projects/{project_id}", {"limit": 1})
+                try:
+                    detail = _api_get(f"projects/{project_id}", {"limit": 1},
+                                      deadline=deadline)
+                except TimeoutError:
+                    raise ProjectSearchError(
+                        "MycoMap.com did not answer in time. Please try again in a "
+                        "few minutes.", 504) from None
                 if detail and detail.get("id"):
                     project = {"id": int(detail["id"]),
                                "name": str(detail.get("name") or "").strip()}
@@ -297,8 +348,15 @@ def _clean_bases(text) -> str:
     return bases if re.fullmatch(r"[ACGTURYKMSWBDHVN]*", bases) else ""
 
 
-def _fetch_project_records(project_id: int, deadline: float) -> Tuple[dict, List[dict]]:
-    first = _api_get(f"projects/{project_id}", {"limit": PAGE_SIZE, "page": 1})
+def _fetch_project_records(project_id: int, deadline: float) -> Tuple[dict, List[dict], int]:
+    """Return ``(project, records, missing)``.
+
+    ``missing`` counts records the listing promised (``totalResults``) but no
+    page delivered: a page MycoMap.com answered 404 or short. Those are a
+    failed download, not records that do not exist.
+    """
+    first = _api_get(f"projects/{project_id}", {"limit": PAGE_SIZE, "page": 1},
+                     deadline=deadline)
     if not first:
         raise ProjectSearchError(f"MycoMap project {project_id} was not found.", 404,
                                  retryable=False)
@@ -316,7 +374,8 @@ def _fetch_project_records(project_id: int, deadline: float) -> Tuple[dict, List
     def page(number):
         if time.monotonic() > deadline:
             raise TimeoutError
-        body = _api_get(f"projects/{project_id}", {"limit": PAGE_SIZE, "page": number})
+        body = _api_get(f"projects/{project_id}", {"limit": PAGE_SIZE, "page": number},
+                        deadline=deadline)
         return ((body or {}).get("records") or {}).get("results") or []
 
     if pages > 1:
@@ -325,15 +384,21 @@ def _fetch_project_records(project_id: int, deadline: float) -> Tuple[dict, List
                 records.extend(rows)
     project = {"id": int(first.get("id") or project_id),
                "name": str(first.get("name") or "").strip()}
-    return project, records
+    return project, records, max(0, total - len(records))
 
 
 def _fetch_project_sequences(project_id: int, records: List[dict], deadline: float):
-    """Return (entries, skipped) for one project's records."""
+    """Return (entries, skipped) for one project's records.
+
+    ``skipped["download_failed"]`` counts records whose sequences were not
+    delivered (a batch MycoMap.com did not answer); ``genbank_unavailable``
+    counts accessions NCBI did not return, which may be transient as well.
+    Either makes the build incomplete (see ``_missing_count``).
+    """
     sequence_ids, observation_refs, accessions = set(), set(), {}
     location_by_sequence, location_by_observation = {}, {}
     skipped = {"no_sequence": 0, "not_in_project": 0, "too_short": 0,
-               "too_long": 0, "genbank_unavailable": 0}
+               "too_long": 0, "genbank_unavailable": 0, "download_failed": 0}
     for record in records:
         location = _record_location(record)
         source_id = record.get("source_id")
@@ -364,12 +429,20 @@ def _fetch_project_sequences(project_id: int, records: List[dict], deadline: flo
         if time.monotonic() > deadline:
             raise TimeoutError
         kind, values = chunk
-        body = _api_get("sequences/batch", {kind: ",".join(map(str, values))})
-        return (body or {}).get("results") or []
+        body = _api_get("sequences/batch", {kind: ",".join(map(str, values))},
+                        deadline=deadline)
+        if not isinstance(body, dict):
+            # No answer at all (a 404 or a non-object): the batch was not
+            # delivered. A batch that answers without some ids has answered.
+            return None
+        return body.get("results") or []
 
     sequences = {}
     with ThreadPoolExecutor(FETCH_THREADS) as pool:
-        for rows in pool.map(batch, chunks):
+        for chunk, rows in zip(chunks, pool.map(batch, chunks)):
+            if rows is None:
+                skipped["download_failed"] += len(chunk[1])
+                continue
             for row in rows:
                 if isinstance(row, dict) and row.get("id"):
                     sequences[int(row["id"])] = row
@@ -405,19 +478,33 @@ def _fetch_project_sequences(project_id: int, records: List[dict], deadline: flo
         })
 
     if accessions:
-        entries.extend(_fetch_genbank_entries(accessions, skipped))
+        entries.extend(_fetch_genbank_entries(accessions, skipped, deadline))
     return entries, skipped
 
 
-def _fetch_genbank_entries(accessions: Dict[str, str], skipped: dict) -> List[dict]:
-    from app.services.blast_service import fetch_fasta_for_accessions
+def _fetch_genbank_entries(accessions: Dict[str, str], skipped: dict,
+                           deadline: float) -> List[dict]:
+    from app.services.blast_service import (
+        _end_request_budget, _start_request_budget, fetch_fasta_for_accessions,
+    )
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError
+    # The search's deadline becomes blast_service's request budget, so every
+    # NCBI call, retry wait and the curation lookup inside the fetch stop by
+    # it (BudgetExhausted, a TimeoutError) instead of running on unbounded.
+    budget = _start_request_budget(remaining)
     try:
         fasta = fetch_fasta_for_accessions(sorted(accessions))
+    except TimeoutError:
+        raise
     except Exception as exc:
         logger.warning("event=mycomap_project.genbank_fetch_failed count=%s error=%s",
                        len(accessions), type(exc).__name__)
         skipped["genbank_unavailable"] += len(accessions)
         return []
+    finally:
+        _end_request_budget(budget)
     entries, found, returned = [], set(), set()
     header, chunks = None, []
 
@@ -458,6 +545,10 @@ def _fetch_genbank_entries(accessions: Dict[str, str], skipped: dict) -> List[di
     return entries
 
 
+ENTRIES_FILE = "entries.jsonl"        # "<key>\t<entry JSON>" per line
+LEGACY_ENTRIES_FILE = "entries.json"  # builds before 2026-12-12: one JSON list
+
+
 def _current_build(project_dir: Path) -> Optional[dict]:
     try:
         meta = json.loads((project_dir / "current.json").read_text(encoding="utf-8"))
@@ -465,15 +556,94 @@ def _current_build(project_dir: Path) -> Optional[dict]:
         return None
     if meta.get("version") != CACHE_FORMAT_VERSION:
         return None
-    if not (project_dir / meta.get("build", "") / "entries.json").is_file():
+    build_dir = project_dir / meta.get("build", "")
+    if not ((build_dir / ENTRIES_FILE).is_file()
+            or (build_dir / LEGACY_ENTRIES_FILE).is_file()):
         return None
     return meta
 
 
-def _build_project_db(project_id: int, project_dir: Path, deadline: float) -> dict:
+def _is_fresh(meta: Optional[dict]) -> bool:
+    """True while a build may be searched without trying to refresh it."""
+    if not meta:
+        return False
+    now = time.time()
+    ttl = INCOMPLETE_DB_TTL_SECONDS if meta.get("missing_count") else PROJECT_DB_TTL_SECONDS
+    return now - meta["built_at"] < ttl or now < float(meta.get("recheck_at") or 0)
+
+
+def _missing_count(skipped: dict, records_missing: int) -> int:
+    return (records_missing + skipped.get("download_failed", 0)
+            + skipped.get("genbank_unavailable", 0))
+
+
+def _write_entries(path: Path, entries: List[dict]) -> None:
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            for entry in entries:
+                handle.write(f"{entry['key']}\t{json.dumps(entry)}\n")
+        os.chmod(tmp, 0o664)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _read_entries(build_dir: Path, keys) -> Dict[str, dict]:
+    """The entries of one build whose key is in ``keys``, and only those.
+
+    A search needs the full record of its hits alone, so the file is
+    streamed and only matching lines are decoded; a project of tens of
+    thousands of sequences is never held in memory for one BLAST.
+    """
+    keys = set(keys)
+    found: Dict[str, dict] = {}
+    if not keys:
+        return found
+    path = build_dir / ENTRIES_FILE
+    if path.is_file():
+        with open(path, encoding="utf-8") as handle:
+            for line in handle:
+                key, sep, payload = line.partition("\t")
+                if sep and key in keys:
+                    found[key] = json.loads(payload)
+        return found
+    legacy = build_dir / LEGACY_ENTRIES_FILE
+    for entry in json.loads(legacy.read_text(encoding="utf-8")):
+        if entry.get("key") in keys:
+            found[entry["key"]] = entry
+    return found
+
+
+def _build_project_db(project_id: int, project_dir: Path, deadline: float,
+                      previous: Optional[dict] = None) -> dict:
+    """Download and publish a new build, or keep ``previous`` when it is better.
+
+    A build with sequences missing because a download failed is published
+    only when there is no previous build at least as large, and then only
+    for INCOMPLETE_DB_TTL_SECONDS; otherwise the previous build stays
+    current, marked ``refresh_incomplete``, and is rechecked after the same
+    interval rather than re-downloaded on every search.
+    """
     started = time.monotonic()
-    project, records = _fetch_project_records(project_id, deadline)
+    project, records, records_missing = _fetch_project_records(project_id, deadline)
     entries, skipped = _fetch_project_sequences(project_id, records, deadline)
+    missing = _missing_count(skipped, records_missing)
+    if missing and previous and previous.get("sequence_count", 0) >= len(entries):
+        kept = dict(previous)
+        kept["refresh_incomplete"] = True
+        kept["recheck_at"] = time.time() + INCOMPLETE_DB_TTL_SECONDS
+        _write_json_atomic(project_dir / "current.json", kept)
+        logger.warning(
+            "event=mycomap_project.refresh_incomplete project=%s missing=%s "
+            "sequences=%s kept_build=%s kept_sequences=%s",
+            project_id, missing, len(entries), previous.get("build"),
+            previous.get("sequence_count", 0))
+        return kept
     build_name = f"b{int(time.time())}"
     build_dir = project_dir / build_name
     build_dir.mkdir(exist_ok=True)
@@ -500,12 +670,12 @@ def _build_project_db(project_id: int, project_dir: Path, deadline: float) -> di
             shutil.rmtree(build_dir, ignore_errors=True)
             raise ProjectSearchError("Could not build the BLAST database for this "
                                      "MycoMap project.", 500)
-    _write_json_atomic(build_dir / "entries.json", entries)
+    _write_entries(build_dir / ENTRIES_FILE, entries)
     meta = {
         "version": CACHE_FORMAT_VERSION, "build": build_name,
         "project": project, "built_at": time.time(),
         "record_count": len(records), "sequence_count": len(entries),
-        "skipped": skipped,
+        "skipped": skipped, "missing_count": missing,
     }
     previous = _current_build(project_dir)
     _write_json_atomic(project_dir / "current.json", meta)
@@ -514,10 +684,11 @@ def _build_project_db(project_id: int, project_dir: Path, deadline: float) -> di
         if (child.is_dir() and child.name.startswith("b")
                 and child.name not in (build_name, (previous or {}).get("build"))):
             shutil.rmtree(child, ignore_errors=True)
-    logger.info(
+    logger.log(
+        logging.WARNING if missing else logging.INFO,
         "event=mycomap_project.db_built project=%s records=%s sequences=%s "
-        "skipped=%s seconds=%.1f",
-        project_id, len(records), len(entries),
+        "missing=%s skipped=%s seconds=%.1f",
+        project_id, len(records), len(entries), missing,
         ",".join(f"{k}:{v}" for k, v in skipped.items() if v),
         time.monotonic() - started,
     )
@@ -534,7 +705,7 @@ def ensure_project_db(project_id: int, *, deadline: float) -> Tuple[dict, bool]:
     project_dir = _cache_root() / str(int(project_id))
     project_dir.mkdir(exist_ok=True)
     meta = _current_build(project_dir)
-    if meta and time.time() - meta["built_at"] < PROJECT_DB_TTL_SECONDS:
+    if _is_fresh(meta):
         return meta, False
     with open(project_dir / ".lock", "a+") as lock:
         while True:
@@ -552,10 +723,11 @@ def ensure_project_db(project_id: int, *, deadline: float) -> Tuple[dict, bool]:
         try:
             # Another request may have finished the build while this one waited.
             fresh = _current_build(project_dir)
-            if fresh and time.time() - fresh["built_at"] < PROJECT_DB_TTL_SECONDS:
+            if _is_fresh(fresh):
                 return fresh, False
+            meta = fresh or meta
             try:
-                return _build_project_db(project_id, project_dir, deadline), False
+                return _build_project_db(project_id, project_dir, deadline, meta), False
             except TimeoutError:
                 if meta:
                     return meta, True
@@ -574,13 +746,27 @@ def ensure_project_db(project_id: int, *, deadline: float) -> Tuple[dict, bool]:
 # Search
 # ---------------------------------------------------------------------------
 
-_OUTFMT = "6 sseqid pident length slen qcovs bitscore evalue"
+# sstart/send give the subject span: ``length`` counts alignment columns,
+# query-side gaps included, so length/slen overstated subject coverage.
+_OUTFMT = "6 sseqid pident length slen qcovs bitscore evalue sstart send"
+_OUTFMT_FIELDS = len(_OUTFMT.split()) - 1
+
+
+def _subject_cover(sstart: int, send: int, slen: int) -> float:
+    """Percent of the subject the HSP spans; send < sstart on the minus strand."""
+    return min(100.0, 100.0 * (abs(send - sstart) + 1) / max(1, slen))
 
 
 def search_projects(query_sequence: str, project_ids: List[int], *,
                     min_identity: float = 90.0, max_sequences: int = 50,
-                    time_budget: float = 240) -> dict:
-    """BLAST ``query_sequence`` against the given projects' sequences."""
+                    time_budget: float = 240, deadline: Optional[float] = None) -> dict:
+    """BLAST ``query_sequence`` against the given projects' sequences.
+
+    Everything -- downloads, lock waits, makeblastdb and blastn -- finishes
+    within ``time_budget`` seconds, or by ``deadline`` (absolute monotonic)
+    when that is sooner, so a caller can share one deadline with
+    resolve_projects().
+    """
     if not project_ids:
         raise ProjectSearchError("Choose at least one MycoMap project.", 400,
                                  retryable=False)
@@ -592,7 +778,10 @@ def search_projects(query_sequence: str, project_ids: List[int], *,
     # by ``deadline``, leaving the rest of ``overall`` for blastn.
     started = time.monotonic()
     overall = started + time_budget
-    deadline = min(overall, started + max(30, time_budget - BLASTN_TIMEOUT_SECONDS / 2))
+    if deadline is not None:
+        overall = min(overall, deadline)
+    budget = overall - started
+    deadline = min(overall, started + max(min(30, budget), budget - BLASTN_TIMEOUT_SECONDS / 2))
     builds, warnings = [], []
     for project_id in project_ids:
         meta, stale = ensure_project_db(project_id, deadline=deadline)
@@ -602,9 +791,24 @@ def search_projects(query_sequence: str, project_ids: List[int], *,
                 f"MycoMap.com could not be reached to refresh \"{meta['project']['name']}\"; "
                 "searched its copy from "
                 f"{time.strftime('%Y-%m-%d', time.gmtime(meta['built_at']))}.")
+        elif meta.get("refresh_incomplete"):
+            # The kept build can itself be one that was missing sequences.
+            kept_missing = meta.get("missing_count") or 0
+            warnings.append(
+                f"MycoMap.com did not deliver all of \"{meta['project']['name']}\"'s "
+                "sequences; searched its "
+                f"{'complete ' if not kept_missing else ''}copy from "
+                f"{time.strftime('%Y-%m-%d', time.gmtime(meta['built_at']))}"
+                + (f", which is itself missing {kept_missing:,} sequence(s), so this "
+                   "search may be missing hits." if kept_missing else "."))
+        elif meta.get("missing_count"):
+            warnings.append(
+                f"{meta['missing_count']:,} sequence(s) of \"{meta['project']['name']}\" "
+                "could not be downloaded, so this search may be missing hits. "
+                "They are retried within the hour.")
 
     root = _cache_root()
-    entries_by_id, db_paths = {}, []
+    build_dirs, db_paths = {}, []
     for meta in builds:
         build_dir = root / str(meta["project"]["id"]) / meta["build"]
         if not meta.get("sequence_count"):
@@ -612,17 +816,17 @@ def search_projects(query_sequence: str, project_ids: List[int], *,
                             "sequences to search.")
             continue
         db_paths.append(str(build_dir / "db"))
-        for entry in json.loads((build_dir / "entries.json").read_text(encoding="utf-8")):
-            entry["project"] = meta["project"]
-            entries_by_id[f"p{meta['project']['id']}_{entry['key']}"] = entry
+        build_dirs[int(meta["project"]["id"])] = (build_dir, meta)
 
     projects_summary = [{
         "id": m["project"]["id"], "name": m["project"]["name"],
         "sequence_count": m.get("sequence_count", 0),
+        "missing_count": m.get("missing_count", 0),
         "built_at": m.get("built_at"),
     } for m in builds]
     result = {"sequences": [], "projects": projects_summary, "warnings": warnings,
-              "searched_sequence_count": len(entries_by_id)}
+              "searched_sequence_count": sum(m.get("sequence_count", 0)
+                                             for _d, m in build_dirs.values())}
     if not db_paths:
         return result
 
@@ -649,23 +853,42 @@ def search_projects(query_sequence: str, project_ids: List[int], *,
                      code, (err or "")[-300:])
         raise ProjectSearchError("The BLAST search of the MycoMap projects failed.", 500)
 
-    hits = []
+    rows = []
     for line in out.splitlines():
         parts = line.split("\t")
-        if len(parts) != 7:
+        if len(parts) != _OUTFMT_FIELDS:
             continue
         subject_id = parts[0].split("|")[-1]
-        entry = entries_by_id.get(subject_id)
         try:
             identity = float(parts[1])
-            length, slen = int(parts[2]), int(parts[3])
+            slen = int(parts[3])
             qcovs, bitscore = float(parts[4]), float(parts[5])
+            sstart, send = int(parts[7]), int(parts[8])
         except ValueError:
             continue
-        if entry is None or identity < min_identity:
+        if identity < min_identity:
             continue
-        hits.append((bitscore, identity, qcovs, min(100.0, 100.0 * length / max(1, slen)),
-                     entry))
+        rows.append((subject_id, bitscore, identity, qcovs,
+                     _subject_cover(sstart, send, slen)))
+
+    # Full records for the hits only, read from each build's entries file.
+    wanted: Dict[int, set] = {}
+    for subject_id, *_rest in rows:
+        match = re.match(r"^p(\d+)_(.+)$", subject_id)
+        if match and int(match.group(1)) in build_dirs:
+            wanted.setdefault(int(match.group(1)), set()).add(match.group(2))
+    entries_by_id = {}
+    for project_id, keys in wanted.items():
+        build_dir, meta = build_dirs[project_id]
+        for key, entry in _read_entries(build_dir, keys).items():
+            entry["project"] = meta["project"]
+            entries_by_id[f"p{project_id}_{key}"] = entry
+
+    hits = []
+    for subject_id, bitscore, identity, qcovs, scover in rows:
+        entry = entries_by_id.get(subject_id)
+        if entry is not None:
+            hits.append((bitscore, identity, qcovs, scover, entry))
     hits.sort(key=lambda h: (-h[0], -h[1]))
 
     seen = set()

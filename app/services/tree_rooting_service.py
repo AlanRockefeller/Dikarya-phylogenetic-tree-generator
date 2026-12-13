@@ -307,6 +307,13 @@ def _patristic_distances(tree, focal_name: str) -> Dict[str, TipDistance]:
     # BFS out from the focal tip. The branch leading to a clade is that clade's
     # branch_length, so stepping up uses the node's length and stepping down uses
     # the child's length.
+    # A bifurcating root is not a node of the unrooted tree: its two branches
+    # are one edge. Treat it as pass-through so the choice cannot depend on
+    # where the tree currently happens to be rooted (a midpoint root on a
+    # rogue tip's branch used to make that tip "most distant").
+    root = tree.root
+    pass_through_root = len(root.clades) == 2
+
     dist: Dict[Any, float] = {focal: 0.0}
     hops: Dict[Any, int] = {focal: 0}
     queue = deque([focal])
@@ -317,7 +324,8 @@ def _patristic_distances(tree, focal_name: str) -> Dict[str, TipDistance]:
         parent = parents.get(node)
         if parent is not None and parent not in dist:
             dist[parent] = base + float(node.branch_length or 0.0)
-            hops[parent] = step
+            # Stepping into a pass-through root is not a hop; leaving it is.
+            hops[parent] = hops[node] if (parent is root and pass_through_root) else step
             queue.append(parent)
         for child in children.get(node, ()):
             if child not in dist:
@@ -333,6 +341,10 @@ def _patristic_distances(tree, focal_name: str) -> Dict[str, TipDistance]:
             continue
         total = float(dist[t])
         own_branch = float(t.branch_length or 0.0)
+        if pass_through_root and parents.get(t) is root:
+            # The tip's unrooted branch runs through the root to its sibling.
+            sibling = next(c for c in root.clades if c is not t)
+            own_branch += float(sibling.branch_length or 0.0)
         out[t.name] = TipDistance(
             patristic=total,
             attachment=max(0.0, total - own_branch),

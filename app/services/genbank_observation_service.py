@@ -201,25 +201,35 @@ def lookup_observation_references(
         if deadline is None:
             deadline = time.monotonic() + DEFAULT_LOOKUP_SECONDS
 
+        # Two versions of one accession can carry different annotation, so
+        # the bare key is only trustworthy when every version agrees.
+        bare_answers: Dict[str, set] = {}
         for _batch, records in fetch_annotation_records(to_fetch, deadline=deadline):
             if records is None:
                 continue
             for record in records.values():
                 reference = observation_reference_from_record(record)
-                keys = [
-                    str(record.get("accession") or "").upper(),
-                    str(record.get("version") or "").upper(),
-                ]
-                _cache_put(keys, reference)
-                if reference:
-                    for key in keys:
-                        if key:
-                            references[key] = reference
+                bare = str(record.get("accession") or "").upper()
+                version = str(record.get("version") or "").upper()
+                _cache_put([version], reference)
+                if version and reference:
+                    references[version] = reference
+                if bare:
+                    bare_answers.setdefault(bare, set()).add(reference)
+        for bare, answers in bare_answers.items():
+            reference = next(iter(answers)) if len(answers) == 1 else ""
+            _cache_put([bare], reference)
+            if reference:
+                references[bare] = reference
+            else:
+                references.pop(bare, None)
 
-    # A header may cite "PX860295" while NCBI answers with "PX860295.1", or the
-    # other way round, so resolve each requested accession against its bare form.
+    # A header may cite "PX860295" while NCBI answers with "PX860295.1", so an
+    # unversioned request is resolved through its bare form. A versioned
+    # request is answered only by that exact version (audit F04): the bare
+    # form may belong to a different version with different annotation.
     for accession in requested:
-        if accession in references:
+        if accession in references or "." in accession:
             continue
         base = accession.split(".")[0]
         if base in references:

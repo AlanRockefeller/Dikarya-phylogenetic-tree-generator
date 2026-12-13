@@ -126,5 +126,66 @@ class MergedAccessionDedupTests(unittest.TestCase):
         self.assertEqual(result["added_per_batch"], [1, 1])
 
 
+class QueueIdentityTests(unittest.TestCase):
+    """Audit 2026-12-12: queue merges must not cross collections."""
+
+    def test_one_refseq_record_does_not_merge_two_ordinary_accessions(self):
+        result = run_batches([[
+            mycomap("AB123456 Amanita muscaria", SEQ),
+            mycomap("NR_123456 Amanita muscaria", SEQ),
+            mycomap("CD123456 Amanita muscaria", SEQ),
+        ]])
+        self.assertEqual(result["added_per_batch"], [2])
+        self.assertEqual(len(result["queue"]), 2)
+
+    def test_project_mushroom_observer_hits_stay_separate(self):
+        """Every project MO label starts "MO #", whose first word is just "MO"."""
+        first = mycomap("MO #111111 Amanita muscaria Oregon US", SEQ,
+                        hit_source="local", identity=99, mycomap_sequence_id="111111")
+        second = mycomap("MO #222222 Amanita muscaria Indiana US",
+                         "TTGGCCAATTGGCCAATTGGCCAA", hit_source="local",
+                         identity=97, mycomap_sequence_id="222222")
+        result = run_batches([[first, second]])
+        self.assertEqual(result["added_per_batch"], [2])
+        self.assertEqual(
+            [(e["name"], e["sequence"]) for e in result["queue"]],
+            [(first["name"], first["sequence"]), (second["name"], second["sequence"])],
+        )
+
+    def test_the_same_mushroom_observer_record_still_collapses(self):
+        result = run_batches([
+            [mycomap("MO #111111 Amanita muscaria Oregon US", SEQ, hit_source="local")],
+            [mycomap("MO #111111 Amanita muscaria Oregon US", SEQ + "AA", hit_source="local")],
+        ])
+        self.assertEqual(result["added_per_batch"], [1, 0])
+        self.assertEqual(result["queue"][0]["sequence"], SEQ + "AA")
+
+    def test_identical_sequence_same_place_different_accessions_stay_separate(self):
+        """Only a RefSeq NR_ copy folds into the GenBank record it copies."""
+        result = run_batches([[mycomap("AB123 Amanita muscaria", SEQ),
+                               mycomap("CD456 Amanita muscaria", SEQ)]])
+        self.assertEqual(result["added_per_batch"], [2])
+
+    def test_pasted_records_with_identical_dna_from_one_place_stay_separate(self):
+        plain = {"name": "iNat111 Amanita muscaria", "sequence": SEQ,
+                 "location": "California, US"}
+        other = dict(plain, name="iNat222 Amanita muscaria")
+        result = run_batches([[plain, other]])
+        self.assertEqual(result["added_per_batch"], [2])
+
+    def test_an_exact_repeat_is_still_dropped(self):
+        plain = {"name": "iNat111 Amanita muscaria", "sequence": SEQ,
+                 "location": "California, US"}
+        result = run_batches([[plain], [dict(plain)]])
+        self.assertEqual(result["added_per_batch"], [1, 0])
+
+    def test_the_longer_read_keeps_its_own_identity(self):
+        result = run_batches([
+            [mycomap("AB123 Amanita muscaria", SEQ, identity=90)],
+            [mycomap("AB123 Amanita muscaria", SEQ + "TT", identity=99)],
+        ])
+        self.assertEqual(result["queue"][0]["identity"], 99)
+
+
 if __name__ == "__main__":
     unittest.main()

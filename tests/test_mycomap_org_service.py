@@ -147,6 +147,32 @@ def test_fetch_sequence_labels_it_like_a_local_hit():
     assert caught.value.status == 404
 
 
+@pytest.mark.parametrize("raw, expected", [
+    ("ACGUacgu", "ACGTACGT"),                      # internal U read as T
+    ("1 acgtnn acgt\n61 ttga", "ACGTNNACGTTTGA"),  # GenBank-style formatting
+])
+def test_fetch_sequence_normalizes_only_formatting(raw, expected):
+    row = {"id": "5", "scientificName": "X", "sequence": raw}
+    with patch.object(org, "_json", return_value={"sequences": [row]}):
+        assert org.fetch_sequence("5")["sequence"] == expected
+
+
+@pytest.mark.parametrize("raw", [
+    "ACGTXACGT",                    # invalid letter
+    "ACGT [primer ITS1F] ACGT",     # embedded annotation
+    "ACGT*ACGT",
+    ["ACGT"],                       # malformed field
+    {"bases": "ACGT"},
+])
+def test_fetch_sequence_refuses_malformed_records(raw):
+    row = {"id": "5", "scientificName": "X", "sequence": raw}
+    with patch.object(org, "_json", return_value={"sequences": [row]}):
+        with pytest.raises(org.OrgResultError) as caught:
+            org.fetch_sequence("5")
+    assert caught.value.status == 422
+    assert caught.value.retryable is False
+
+
 def test_observation_link_resolves_through_sequence_metadata():
     metadata = {
         "inatObservationId": 332221330,
@@ -374,7 +400,7 @@ def test_rerun_uses_api_key_header_and_fixed_endpoint(monkeypatch):
         def read(self, _limit):
             return json.dumps({"status": "queued"}).encode()
 
-    def urlopen(request, timeout):
+    def urlopen(request, timeout, **_kwargs):
         seen["url"] = request.full_url
         seen["auth"] = request.get_header("Authorization")
         seen["key"] = request.get_header("X-api-key")
@@ -406,7 +432,7 @@ def test_rerun_rate_limit_is_retryable_but_a_refusal_is_not(monkeypatch):
     monkeypatch.setenv("MYCOMAP_ORG_API_KEY", "example-key")
 
     def answer(code):
-        def urlopen(request, timeout):
+        def urlopen(request, timeout, **_kwargs):
             raise urllib.error.HTTPError(request.full_url, code, "x", {"Retry-After": "300"},
                                          io.BytesIO(b"{}"))
         return urlopen
@@ -482,7 +508,7 @@ def test_refresh_asks_mycomap_to_rename_sequences(monkeypatch):
     monkeypatch.setenv("MYCOMAP_ORG_API_KEY", "example-key")
     seen = []
 
-    def urlopen(request, timeout):
+    def urlopen(request, timeout, **_kwargs):
         seen.append({
             "url": request.full_url,
             "auth": request.get_header("Authorization"),
@@ -534,7 +560,7 @@ def test_refresh_sends_one_observation_per_request_and_syncs_in_hundreds(monkeyp
     monkeypatch.setenv("MYCOMAP_ORG_API_KEY", "example-key")
     refreshed, synced = [], []
 
-    def urlopen(request, timeout):
+    def urlopen(request, timeout, **_kwargs):
         body = json.loads(request.data)
         if request.full_url.endswith("/sync-batch"):
             synced.append(len(body["observations"]))
@@ -552,7 +578,7 @@ def test_refresh_sends_one_observation_per_request_and_syncs_in_hundreds(monkeyp
 def test_refresh_not_granted_names_the_admin_page_and_logs_the_body(monkeypatch, caplog):
     monkeypatch.setenv("MYCOMAP_ORG_API_KEY", "secret-key-value")
 
-    def urlopen(request, timeout):
+    def urlopen(request, timeout, **_kwargs):
         raise _http_error(request, 403, {"code": "API_KEY_REFRESH_NOT_GRANTED",
                                          "echo": "secret-key-value"})
 
@@ -583,7 +609,7 @@ def test_refresh_rate_limit_honours_retry_after_and_stops_calling(monkeypatch):
     monkeypatch.setenv("MYCOMAP_ORG_API_KEY", "example-key")
     calls = []
 
-    def urlopen(request, timeout):
+    def urlopen(request, timeout, **_kwargs):
         calls.append(request.full_url)
         raise _http_error(request, 429, {"error": "Too many"}, {"Retry-After": "240"})
 
@@ -604,7 +630,7 @@ def test_refresh_rate_limit_honours_retry_after_and_stops_calling(monkeypatch):
 def test_refresh_bad_reference_explains_the_accepted_forms(monkeypatch):
     monkeypatch.setenv("MYCOMAP_ORG_API_KEY", "example-key")
 
-    def urlopen(request, timeout):
+    def urlopen(request, timeout, **_kwargs):
         raise _http_error(request, 400, {"error": "Invalid observation"})
 
     with patch.object(org, "diagnostic_urlopen", side_effect=urlopen), \
@@ -759,7 +785,7 @@ def test_refresh_keeps_going_after_a_404_on_the_first_reference(monkeypatch):
     monkeypatch.setenv("MYCOMAP_ORG_API_KEY", "example-key")
     refreshed = []
 
-    def urlopen(request, timeout):
+    def urlopen(request, timeout, **_kwargs):
         body = json.loads(request.data)
         if request.full_url.endswith("/sync-batch"):
             return _JsonResponse({})
@@ -790,7 +816,7 @@ def test_refresh_429_on_the_first_call_reports_every_reference(monkeypatch):
     monkeypatch.setattr(ncbi_pacing, "connection", lambda: FakeRedis())
     monkeypatch.setenv("MYCOMAP_ORG_API_KEY", "example-key")
 
-    def urlopen(request, timeout):
+    def urlopen(request, timeout, **_kwargs):
         if request.full_url.endswith("/sync-batch"):
             return _JsonResponse({})
         raise _http_error(request, 429, {"error": "Too many"}, {"Retry-After": "60"})
@@ -811,7 +837,7 @@ def test_refused_key_on_the_first_reference_raises_its_message_without_syncing(m
     monkeypatch.setenv("MYCOMAP_ORG_API_KEY", "example-key")
     calls = []
 
-    def urlopen(request, timeout):
+    def urlopen(request, timeout, **_kwargs):
         calls.append(request.full_url)
         raise _http_error(request, 403, {"code": "API_KEY_REFRESH_NOT_GRANTED"})
 
@@ -908,3 +934,41 @@ def test_metadata_update_uses_the_reference_read_from_the_saved_label(tmp_path):
         tmp_path, read_input_info(tmp_path), labels["settled_tips"], refresh,
         labels["settled_references"])
     assert [c["new_taxon"] for c in changes] == ["Podaxis pistillaris"]
+
+
+# Sequence ids are bounded before int(): past Python's int-str limit an
+# unbounded digit run raised ValueError instead of being refused.
+@pytest.mark.parametrize("path", ["blast-results/1/", "admin/blast-results/0/"])
+def test_oversized_linked_sequence_id_is_refused(path):
+    assert parse_mycomap_result_reference(f"https://mycomap.org/{path}" + "9" * 5000) is None
+    assert parse_mycomap_result_reference(f"https://mycomap.org/{path}" + "9" * 13) is None
+
+
+def test_oversized_sequence_page_id_is_refused():
+    assert parse_mycomap_org_sequence_url("https://mycomap.org/sequences/" + "9" * 5000) is None
+    assert parse_mycomap_org_sequence_url("https://mycomap.org/sequences/" + "9" * 13) is None
+
+
+def test_zero_padded_ids_are_canonical_in_both_parsers():
+    reference = parse_mycomap_result_reference(
+        "https://mycomap.org/blast-results/" + "0" * 20 + "42/" + "0" * 20 + "761935")
+    assert reference["observation_id"] == "42" and reference["sequence_id"] == "761935"
+    assert parse_mycomap_org_sequence_url(
+        "https://mycomap.org/sequences/" + "0" * 20 + "909151") == "909151"
+    assert parse_mycomap_result_reference("https://mycomap.org/blast-results/42/000") is None
+
+
+@pytest.mark.parametrize("body", ["[1, 2]", '"https://mycomap.org/mycoblast/1"', "7", "null",
+                                  '{"url": 5}', '{"url": ["x"]}', '{"url": "  "}', "{}"])
+def test_hit_count_endpoint_refuses_a_non_object_or_non_string_url(body):
+    from flask import Flask
+    from app.api import routes
+
+    view = routes.mycomap_saved_hit_counts
+    while hasattr(view, "__wrapped__"):
+        view = view.__wrapped__
+    app = Flask(__name__)
+    with app.test_request_context("/api/mycomap/hit-counts", method="POST", data=body,
+                                  content_type="application/json"):
+        response, status = view()
+    assert status == 400 and response.get_json()["status"] == "error"

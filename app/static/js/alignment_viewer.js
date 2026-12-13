@@ -34,9 +34,14 @@
 
     // Alan 8/4/26 - Draggable names/alignment splitter. Width persists across sessions like the color scheme.
     const NAMES_MIN_WIDTH = 110;
-    const NAMES_DEFAULT_WIDTH = 352; // Matches the old 22rem CSS max.
+    const NAMES_DEFAULT_WIDTH = 440; // Old 22rem CSS max plus the coverage column (12/11/26).
     const CELLS_MIN_WIDTH = 160;
     const NAMES_WIDTH_STORAGE_KEY = 'av-names-width';
+    // Alan 12/11/26 - Width reserved beside each name for the coverage bar + "diffs/shared" count.
+    const COVERAGE_ROOM = 132;
+    // Alan 12/11/26 - Fewer shared positions than this and a difference count says little about how related
+    // two sequences are: an ITS1-only and an ITS2-only read can share 20 columns and look nearly identical.
+    const LOW_OVERLAP_POSITIONS = 100;
 
     // Alan 5/12/26 - Cache controls so callbacks don't repeatedly query the DOM.
     const $ = (id) => document.getElementById(id);
@@ -71,6 +76,9 @@
         '-': 'av-gap', '.': 'av-gap'
     };
     const AMBIG = new Set(['N', 'R', 'Y', 'S', 'W', 'K', 'M', 'B', 'D', 'H', 'V']);
+    // Alan 12/12/26 - '?' is missing data (fasta_utils.VALID_DNA_SYMBOLS accepts it): unknown when comparing,
+    // like N, which is how comparableBase() and the coverage counts already treat it.
+    const UNKNOWN_BASES = new Set([...AMBIG, '?']);
 
     // Alan 5/12/26 - Persistent state for the currently open viewer session.
     const state = {
@@ -145,6 +153,8 @@
         const w = Math.round(Math.min(Math.max(px, NAMES_MIN_WIDTH), max));
         state.namesWidth = w;
         gridEl.style.gridTemplateColumns = `${w}px 1fr`;
+        // Alan 12/12/26 - Too narrow for the coverage cell and a readable name: the name wins.
+        gridEl.classList.toggle('av-names-narrow', w < COVERAGE_ROOM + 110);
         if (state._dom && state._dom.resizer) {
             state._dom.resizer.style.left = `${w}px`;
             // Alan 8/23/26 - Every path that changes the width -- drag, arrow keys,
@@ -177,7 +187,7 @@
         }
         // 8px padding each side, the score badge when a similarity sort is active, plus a little slack.
         const scoreRoom = (state.sortMode === 'similar' || state.sortMode === 'different') ? 52 : 0;
-        return Math.ceil(max + 16 + scoreRoom + 6);
+        return Math.ceil(max + 16 + scoreRoom + COVERAGE_ROOM + 6);
     }
 
     // Alan 5/13/26 - Read persisted color scheme; fall back to "moss" default if missing or invalid.
@@ -231,6 +241,7 @@
         state.warnings = n
             ? base.concat([`${n} sequence${n === 1 ? ' has' : 's have'} a suspected dirty read end (hatched; hover the ⚠ for details). Not trimmed.`])
             : base.slice();
+        if (state.overlapWarning) state.warnings.push(state.overlapWarning);
         renderWarnings();
     }
 
@@ -275,6 +286,107 @@
         return [lo, hi];
     }
 
+    // Alan 12/11/26 - Per-row comparability against the active baseline, over ALL columns (so the numbers do
+    // not move with the column toggles). A position is shared when the row and the baseline both hold an
+    // unambiguous base; against the consensus, when at least one other displayed row does. Ambiguity codes
+    // and N are unknown, never a difference, matching cellClass(). Returns Map name -> stats.
+    const UNAMBIGUOUS = { A: 1, C: 2, G: 3, T: 4, U: 4 };
+    // Alan 12/12/26 - The one base policy every comparison uses (column selection, consensus, cells, coverage):
+    // uppercase, U is T, and a gap or ambiguity code (N included) is no base at all -- unknown, never a difference.
+    function comparableBase(ch) {
+        const up = (ch || '-').toUpperCase();
+        if (!UNAMBIGUOUS[up]) return null;
+        return up === 'U' ? 'T' : up;
+    }
+    // Alan 12/12/26 - Columns per coverage-bar bin: the bar draws shared stretches at this resolution.
+    const COVERAGE_BINS = 120;
+    function computeRowCoverage(rows, refSeq) {
+        const L = state.alignmentLength || (rows[0] ? rows[0].sequence.length : 0);
+        const out = new Map();
+        let support = null;
+        let baseline = refSeq;
+        if (!refSeq) {
+            // Consensus mode: per-column count of unambiguous bases and the majority base among them.
+            support = new Uint32Array(L);
+            const tally = [new Uint32Array(L), new Uint32Array(L), new Uint32Array(L), new Uint32Array(L)];
+            for (const r of rows) {
+                const seq = r.sequence;
+                for (let i = 0; i < L; i++) {
+                    const code = UNAMBIGUOUS[(seq[i] || '-').toUpperCase()];
+                    if (code) { support[i]++; tally[code - 1][i]++; }
+                }
+            }
+            const letters = 'ACGT';
+            const chars = new Array(L);
+            for (let i = 0; i < L; i++) {
+                let best = -1, bestN = 0, atBest = 0;
+                for (let b = 0; b < 4; b++) {
+                    if (tally[b][i] > bestN) { best = b; bestN = tally[b][i]; atBest = 1; }
+                    else if (bestN && tally[b][i] === bestN) atBest++;
+                }
+                // '*' = no single majority base: every row there counts as differing (see computeConsensus).
+                chars[i] = best < 0 ? '-' : (atBest > 1 ? '*' : letters[best]);
+            }
+            baseline = chars.join('');
+        }
+        // Alan 12/12/26 - Shared positions are also tallied per display bin, so the bar can draw the comparable
+        // runs rather than one span from the first to the last shared column across every gap between them.
+        const nBins = Math.max(1, Math.min(L, COVERAGE_BINS));
+        for (const r of rows) {
+            const seq = r.sequence;
+            const bins = new Uint16Array(nBins);
+            let shared = 0, diffs = 0, lo = -1, hi = -1, slo = -1, shi = -1;
+            for (let i = 0; i < L; i++) {
+                const ch = (seq[i] || '-').toUpperCase();
+                if (!isGap(ch)) { if (lo < 0) lo = i; hi = i + 1; }
+                const code = UNAMBIGUOUS[ch];
+                if (!code) continue;
+                const bch = (baseline[i] || '-').toUpperCase();
+                const bcode = bch === '*' ? -1 : UNAMBIGUOUS[bch];
+                if (!bcode || (support && support[i] < 2)) continue;
+                shared++;
+                bins[Math.min(nBins - 1, Math.floor(i * nBins / L))]++;
+                if (slo < 0) slo = i;
+                shi = i + 1;
+                if (code !== bcode) diffs++;
+            }
+            // Alan 12/12/26 - Keyed by the row object, not its name: after a viewer rename two different
+            // sequences can share a display name, and the second would overwrite the first's statistics.
+            out.set(r, { shared, diffs, lo, hi, slo, shi, length: L, bins });
+        }
+        return out;
+    }
+
+    function coverageFor(row) {
+        return (state.rowCoverage && row) ? state.rowCoverage.get(row) || null : null;
+    }
+
+    function isLowOverlap(cov) {
+        return !!cov && cov.shared < LOW_OVERLAP_POSITIONS;
+    }
+
+    // Alan 12/11/26 - One banner line when displayed rows cannot be judged against the baseline.
+    function overlapWarning(rows) {
+        const refName = state.referenceName;
+        // Alan 12/12/26 - Skip only the resolved reference row, never a second row that shares its name.
+        const refRow = getReferenceRow();
+        let none = 0, low = 0;
+        for (const r of rows) {
+            if (isReferenceRow(r, refRow)) continue;
+            const cov = coverageFor(r);
+            if (!cov) continue;
+            if (cov.shared === 0) none++;
+            else if (cov.shared < LOW_OVERLAP_POSITIONS) low++;
+        }
+        if (!none && !low) return null;
+        const against = refName ? 'the reference' : 'any other displayed sequence';
+        const parts = [];
+        if (none) parts.push(`${none} sequence${none === 1 ? ' shares' : 's share'} no aligned positions with ${against}`);
+        if (low) parts.push(`${low} share${low === 1 ? 's' : ''} fewer than ${LOW_OVERLAP_POSITIONS}`);
+        return parts.join(' and ') + ', so differences counted there cannot show how related the sequences are '
+            + '(e.g. an ITS1-only read against an ITS2-only read). Check the coverage bars beside the names.';
+    }
+
     // Alan 5/13/26 - Build the corner label shown above the names column: sort mode + variable/conserved column counts.
     const SORT_MODE_LABELS = {
         tree: 'Tree order',
@@ -299,6 +411,12 @@
         return state.sequences.find(r => r.name === state.referenceName) || null;
     }
 
+    // Alan 12/12/26 - The reference is one row object, not every row carrying its name: two renamed tips can
+    // share a display name, and only the resolved row is the baseline (ranking, warnings, cells, coverage).
+    function isReferenceRow(row, refRow) {
+        return !!refRow && row === refRow;
+    }
+
     // Alan 5/13/26 - Variability ignores gaps and N so a column with one base plus gaps is not "variable".
     // Operates on the rows passed in (the filter-aware, pruned-respecting displayedRows), never on DOM.
     // Alan 8/4/26 - With a reference sequence chosen, "variable" means "some displayed row differs from the
@@ -314,19 +432,22 @@
             let firstBase = null;
             let varied = false;
             const refCh = refSeq ? (refSeq[i] || '-').toUpperCase() : null;
-            const useRef = !!refCh && !isGap(refCh) && refCh !== 'N';
+            // Alan 12/12/26 - Bases compared through comparableBase(), as the cells and coverage are: an
+            // ambiguous reference base falls back like N did, and A,A,R,R or T,U is not a variable column.
+            const refBase = refCh ? comparableBase(refCh) : null;
+            const useRef = !!refBase;
             // Alan 10/5/26 - Against a reference: outside its data span nothing is comparable; an internal
             // reference gap is an indel, so any base in another row there is a difference.
             const outsideRef = !!refSeq && (i < span[0] || i >= span[1]);
             const refIndel = !!refCh && isGap(refCh) && !outsideRef;
-            if (useRef) firstBase = refCh;
+            if (useRef) firstBase = refBase;
             for (let r = 0; r < rows.length; r++) {
                 const ch = rows[r].sequence[i] || '-';
                 const gap = isGap(ch);
                 if (!hasNonGap && !gap) hasNonGap = true;
                 if (state.variableOnly && !varied && !gap && !outsideRef) {
-                    const up = ch.toUpperCase();
-                    if (up === 'N') continue;
+                    const up = comparableBase(ch);
+                    if (!up) continue;
                     if (refIndel) { varied = true; continue; }
                     if (firstBase === null) firstBase = up;
                     else if (up !== firstBase) varied = true;
@@ -341,8 +462,11 @@
     }
 
     function computeConsensus(rows, visibleIdx, refSeq) {
-        if (!rows.length) { state.variableColumnCount = 0; return ''; }
+        if (!rows.length) { state.variableColumnCount = 0; state.consensusTies = null; return ''; }
         const out = new Array(state.alignmentLength).fill('-');
+        // Alan 12/11/26 - Columns with no single majority base. Every row there differs: otherwise the tie
+        // is broken by row order and, with two sequences, one is shown 3 differences and the other 1.
+        const ties = new Uint8Array(state.alignmentLength);
         // Alan 5/13/26 - Count variable columns (>1 distinct non-gap/non-N base) while computing consensus for the corner label.
         let variable = 0;
         const span = dataSpan(refSeq);
@@ -353,26 +477,40 @@
             // Alan 8/4/26 - Against a reference, a column counts as variable when any row differs from the
             // reference base, so the corner label matches what Variable Columns Only actually shows.
             const refCh = refSeq ? (refSeq[i] || '-').toUpperCase() : null;
-            const useRef = !!refCh && refCh !== '-' && refCh !== '.' && refCh !== 'N';
+            // Alan 12/12/26 - Same base policy as buildVisibleColumnIndexes()/cellClass(): U is T, ambiguity
+            // codes are unknown. hasAmbig only decides whether an all-ambiguous column reads N rather than gap.
+            const refBase = refCh ? comparableBase(refCh) : null;
+            const useRef = !!refBase;
             let differsFromRef = false;
+            let hasAmbig = false;
             for (let r = 0; r < rows.length; r++) {
-                const c = (rows[r].sequence[i] || '-').toUpperCase();
-                if (c === '-' || c === '.' || c === 'N') continue;
+                const raw = (rows[r].sequence[i] || '-').toUpperCase();
+                const c = comparableBase(raw);
+                if (!c) { if (!isGap(raw)) hasAmbig = true; continue; }
                 if (counts[c] === undefined) { counts[c] = 1; distinct++; }
                 else counts[c]++;
-                if (useRef && c !== refCh) differsFromRef = true;
+                if (useRef && c !== refBase) differsFromRef = true;
             }
             const outsideRef = !!refSeq && (i < span[0] || i >= span[1]);
             const refIndel = !!refCh && (refCh === '-' || refCh === '.') && !outsideRef && distinct > 0;
-            let best = '-';
+            // Alan 12/12/26 - Majority and ties over unambiguous bases only, as computeRowCoverage() counts
+            // them: A,A,R,R is an A column, not a tie. A column of only ambiguity codes is unknown (N).
+            let best = (distinct > 0 || hasAmbig) ? 'N' : '-';
             let bestN = 0;
+            let atBest = 0;
             for (const k2 in counts) {
-                if (counts[k2] > bestN) { best = k2; bestN = counts[k2]; }
+                if (counts[k2] > bestN) { best = k2; bestN = counts[k2]; atBest = 1; }
+                else if (counts[k2] === bestN) atBest++;
             }
             out[i] = best;
-            if (refSeq ? (useRef ? differsFromRef : refIndel) : distinct > 1) variable++;
+            if (atBest > 1) ties[i] = 1;
+            // Alan 12/12/26 - An ambiguous or N reference base falls back to the distinct-base rule inside the
+            // reference's span, exactly as buildVisibleColumnIndexes() does, so the count matches the columns shown.
+            const fallback = !outsideRef && !refIndel && distinct > 1;
+            if (refSeq ? (useRef ? differsFromRef : (refIndel || fallback)) : distinct > 1) variable++;
         }
         state.variableColumnCount = variable;
+        state.consensusTies = ties;
         return out.join('');
     }
 
@@ -525,9 +663,25 @@
             // reference sequence, or the consensus when none is selected.
             const refSeq = state.baselineSeq || (rows[0] && rows[0].sequence);
             if (!refSeq) return rows.slice();
-            const scored = rows.map(r => ({ row: r, score: percentIdentity(refSeq, r.sequence) }));
-            scored.sort((a, b) => (mode === 'similar' ? b.score - a.score : a.score - b.score));
-            for (const s of scored) s.row.__score = s.score;
+            // Alan 12/11/26 - A row sharing too few positions has no meaningful identity (20 matching
+            // columns would score 100%), so it is never ranked: it sinks to the bottom in both directions.
+            // Alan 12/12/26 - Reference resolved once, by row identity rather than display name.
+            const refRow = getReferenceRow();
+            const scored = rows.map(r => {
+                const cov = coverageFor(r);
+                const isRef = isReferenceRow(r, refRow);
+                const rankable = isRef || !isLowOverlap(cov);
+                const score = cov && cov.shared ? (cov.shared - cov.diffs) / cov.shared : percentIdentity(refSeq, r.sequence);
+                return { row: r, score, rankable };
+            });
+            scored.sort((a, b) => {
+                if (a.rankable !== b.rankable) return a.rankable ? -1 : 1;
+                // Alan 12/12/26 - Two unrankable rows keep their input order (sort is stable), so flipping
+                // between Similarity and Most different does not reshuffle rows whose badges both say —.
+                if (!a.rankable) return 0;
+                return mode === 'similar' ? b.score - a.score : a.score - b.score;
+            });
+            for (const s of scored) s.row.__score = s.rankable ? s.score : null;
             return scored.map(s => s.row);
         }
         return rows.slice();
@@ -583,10 +737,14 @@
         let cls = 'av-cell ';
         cls += NUC_CLASS[up] || (AMBIG.has(up) ? 'av-amb' : 'av-amb');
         // Alan 8/4/26 - An N in the baseline is unknown, not a mismatch, so it never marks a whole column diff.
-        if (consensusCh && consensusCh.toUpperCase() !== 'N') {
-            const consUp = consensusCh.toUpperCase();
-            if (up === consUp && up !== '-') cls += ' av-match';
-            else if (up !== consUp && !isGap(ch)) cls += ' is-diff';
+        // Alan 12/12/26 - Ambiguity codes on either side are unknown too, as in computeRowCoverage().
+        // Alan 12/12/26 - '?' included (UNKNOWN_BASES), so a cell never marks a difference coverage excludes.
+        if (consensusCh && !UNKNOWN_BASES.has(consensusCh.toUpperCase()) && !UNKNOWN_BASES.has(up)) {
+            // Alan 12/12/26 - U and T are the same base here, as in comparableBase().
+            const consUp = consensusCh.toUpperCase().replace('U', 'T');
+            const cmp = up.replace('U', 'T');
+            if (cmp === consUp && up !== '-') cls += ' av-match';
+            else if (cmp !== consUp && !isGap(ch)) cls += ' is-diff';
         }
         return cls;
     }
@@ -880,14 +1038,86 @@
         const frag = document.createDocumentFragment();
         for (let k = cs; k < ce; k++) {
             const i = idx[k];
-            const ch = consensus[i] || '-';
+            // Alan 12/12/26 - A tied consensus column has no baseline base: show '*' rather than whichever
+            // base happened to be counted first, since every row there is marked as differing.
+            const tied = !state.baselineIsRef && state.consensusTies && state.consensusTies[i];
+            const ch = tied ? '*' : (consensus[i] || '-');
             const span = document.createElement('span');
-            span.className = cellClass(ch, null) + ' av-consensus-cell';
+            span.className = cellClass(ch, null) + ' av-consensus-cell' + (tied ? ' av-consensus-tie' : '');
             span.style.cssText = `position:absolute;left:${k * CELL_WIDTH}px;width:${CELL_WIDTH}px;`;
+            if (tied) span.title = `Column ${i + 1}: no majority base (tie), so every sequence counts as differing here.`;
             span.textContent = ch;
             frag.appendChild(span);
         }
         inner.replaceChildren(frag);
+    }
+
+    // Alan 12/11/26 - Coverage bar + "diffs/shared" beside each name. The bar is the whole alignment: grey is
+    // where this row has sequence, green is the stretch it can actually be compared over. A bare difference
+    // count is never shown without the number of positions it was counted over.
+    function pct(n, L) { return (L ? (100 * n / L) : 0).toFixed(2) + '%'; }
+    function renderCoverageCell(row, isRef) {
+        const cov = coverageFor(row);
+        if (!cov) return null;
+        const wrap = document.createElement('span');
+        wrap.className = 'av-cov';
+        const bar = document.createElement('span');
+        bar.className = 'av-cov-bar';
+        if (cov.lo >= 0) {
+            const own = document.createElement('span');
+            own.className = 'av-cov-own';
+            own.style.left = pct(cov.lo, cov.length);
+            own.style.width = pct(cov.hi - cov.lo, cov.length);
+            bar.appendChild(own);
+        }
+        if (!isRef && cov.slo >= 0) {
+            // Alan 12/12/26 - One green segment per run of bins holding shared positions, so a large missing
+            // region between two comparable stretches stays visible instead of being painted as coverage.
+            const bins = cov.bins;
+            const n = bins.length;
+            const shClass = 'av-cov-shared' + (isLowOverlap(cov) ? ' av-cov-shared-low' : '');
+            for (let b = 0; b < n; b++) {
+                if (!bins[b]) continue;
+                let e = b;
+                while (e + 1 < n && bins[e + 1]) e++;
+                const sh = document.createElement('span');
+                sh.className = shClass;
+                sh.style.left = (100 * b / n).toFixed(2) + '%';
+                sh.style.width = (100 * (e + 1 - b) / n).toFixed(2) + '%';
+                bar.appendChild(sh);
+                b = e;
+            }
+        }
+        wrap.appendChild(bar);
+        const text = document.createElement('span');
+        text.className = 'av-cov-text';
+        const baselineName = state.referenceName ? 'the reference' : 'the other displayed sequences';
+        const diffAgainst = state.referenceName ? 'from the reference' : 'from the consensus';
+        const span = cov.lo >= 0 ? `columns ${cov.lo + 1}–${cov.hi} of ${cov.length}` : 'no sequence';
+        if (isRef) {
+            text.textContent = 'ref';
+            wrap.classList.add('av-cov-ref');
+            wrap.title = `Reference sequence: ${span}.`;
+        } else if (cov.shared === 0) {
+            text.textContent = 'no overlap';
+            wrap.classList.add('av-cov-none');
+            wrap.title = `Has sequence in ${span}, but shares no aligned positions with ${baselineName}, `
+                + 'so it cannot be compared at all. Showing no differences here means nothing.';
+        } else {
+            text.textContent = `${cov.diffs}/${cov.shared}`;
+            const ident = ((cov.shared - cov.diffs) / cov.shared * 100).toFixed(1);
+            wrap.title = `${cov.diffs} difference${cov.diffs === 1 ? '' : 's'} ${diffAgainst} over ${cov.shared} positions `
+                + `shared with ${baselineName} (${ident}% identity; gaps, N and ambiguity codes not counted`
+                + `${state.referenceName ? '' : '; a column with no majority base counts as a difference for every sequence'}). `
+                + `Sequence spans ${span}; green marks the comparable stretches.`;
+            if (isLowOverlap(cov)) {
+                wrap.classList.add('av-cov-low');
+                wrap.title += `\nFewer than ${LOW_OVERLAP_POSITIONS} shared positions: too few to tell how related `
+                    + 'these sequences are, even if the count is small.';
+            }
+        }
+        wrap.appendChild(text);
+        return wrap;
     }
 
     function renderNamesWindow(rs, re) {
@@ -896,12 +1126,13 @@
         const frag = document.createDocumentFragment();
         const showScores = state.sortMode === 'similar' || state.sortMode === 'different';
         // Alan 8/4/26 - Mark the reference row and expose the name for the delegated click handler.
-        const refName = state.referenceName;
+        // Alan 12/12/26 - The reference is the resolved row object; a same-named second row is not it.
+        const refRow = getReferenceRow();
         for (let r = rs; r < re; r++) {
             const row = rows[r];
             const div = document.createElement('div');
             // Alan 5/13/26 - Tag every odd logical row with av-row-alt so CSS can apply alternating shading.
-            const isRef = !!refName && row.name === refName;
+            const isRef = isReferenceRow(row, refRow);
             div.className = 'av-name-row av-name-row-clickable' + (r % 2 === 1 ? ' av-row-alt' : '')
                 + (isPreferredRow(row) ? ' av-focus-row' : '') + (isRef ? ' av-ref-row' : '');
             div.style.cssText = `position:absolute;top:${r * ROW_HEIGHT}px;left:0;right:0;height:${ROW_HEIGHT}px;`;
@@ -948,12 +1179,15 @@
                 }
             }
             div.appendChild(nameText);
-            if (showScores && typeof row.__score === 'number') {
+            if (showScores && (typeof row.__score === 'number' || row.__score === null)) {
                 const score = document.createElement('span');
                 score.className = 'av-name-score';
-                score.textContent = (row.__score * 100).toFixed(1) + '%';
+                score.textContent = row.__score === null ? '—' : (row.__score * 100).toFixed(1) + '%';
+                if (row.__score === null) score.title = 'Too little overlap with the baseline to rank';
                 div.appendChild(score);
             }
+            const coverageEl = renderCoverageCell(row, isRef);
+            if (coverageEl) div.appendChild(coverageEl);
             frag.appendChild(div);
         }
         inner.replaceChildren(frag);
@@ -964,8 +1198,9 @@
         const idx = state.visibleColumnIndexes;
         // Alan 8/4/26 - Compare against the active baseline (reference sequence or consensus).
         const consensus = state.baselineSeq || state.consensus;
-        const refName = state.referenceName;
-        const refSpan = refName && state.baselineSeq !== state.consensus ? dataSpan(state.baselineSeq) : null;
+        // Alan 12/12/26 - Reference resolved by row identity, as in renderNamesWindow().
+        const refRow = getReferenceRow();
+        const refSpan = state.baselineIsRef ? dataSpan(state.baselineSeq) : null;
         const sizer = state._dom.cellsSizer;
         const frag = document.createDocumentFragment();
         // Alan 5/13/26 - In diff mode, av-match cells render as a middle dot; new cells from scroll inherit this.
@@ -975,7 +1210,7 @@
             // Alan 5/13/26 - Tag odd logical rows so the schemed alt-row tint shows through.
             // Alan 8/4/26 - The reference row keeps its literal bases in diff mode; dotting it would hide the
             // very sequence everything else is being read against.
-            const isRef = !!refName && rows[r].name === refName;
+            const isRef = isReferenceRow(rows[r], refRow);
             rowDiv.className = 'av-cell-row' + (r % 2 === 1 ? ' av-row-alt' : '')
                 + (isPreferredRow(rows[r]) ? ' av-focus-row' : '') + (isRef ? ' av-ref-row' : '');
             rowDiv.style.cssText = `position:absolute;top:${r * ROW_HEIGHT}px;left:${cs * CELL_WIDTH}px;height:${ROW_HEIGHT}px;`;
@@ -986,7 +1221,9 @@
                 const ch = seq[i] || '-';
                 const span = document.createElement('span');
                 // Alan 10/5/26 - Past the reference's ends there is no baseline: compare against N (= unknown).
-                const cls = cellClass(ch, refSpan && (i < refSpan[0] || i >= refSpan[1]) ? 'N' : consensus[i]);
+                // Alan 12/11/26 - Against the consensus, a tied column has no majority: '*' marks every base a diff.
+                const tied = !state.baselineIsRef && state.consensusTies && state.consensusTies[i];
+                const cls = cellClass(ch, refSpan && (i < refSpan[0] || i >= refSpan[1]) ? 'N' : (tied ? '*' : consensus[i]));
                 span.className = dirtyInfo && inDirtyEnd(dirtyInfo, i) ? cls + ' av-dirty' : cls;
                 // Alan 5/13/26 - Replace matches with · only when highlight-differences is on; gaps are unaffected.
                 if (diffMode && !isRef && cls.indexOf('av-match') !== -1) {
@@ -1022,6 +1259,12 @@
             state.baselineSeq = '';
             gridEl.innerHTML = '';
             state._dom = null;
+            // No rows shown, so no overlap or dirty-end lines either; forget the row set so clearing the
+            // filter recomputes them even when it brings back exactly the rows shown before.
+            state.overlapWarning = null;
+            state.dirtyEnds = new Map();
+            state._diffComputedFor = '';
+            renderAllWarnings();
             emptyEl.textContent = 'No sequences match the current filter.';
             emptyEl.classList.remove('hidden');
             updateStats();
@@ -1040,9 +1283,24 @@
             state.consensus = computeConsensus(rows, state.visibleColumnIndexes, refSeq);
             state._diffComputedFor = fp;
             state.dirtyEnds = dirtyEndsForRows(rows);
+            // Alan 12/12/26 - Coverage is over all columns, so the column-only toggles (Variable Columns Only,
+            // Compact Gaps) must not recompute it: at the endpoint's size limit that is ~0.65 s of blocked UI
+            // per toggle. Keyed on the fetched row set (array identity, since the Map is keyed by row object),
+            // the displayed names and the reference.
+            const covKey = rows.map(r => r.name).sort().join('\x1f') + '|ref=' + (state.referenceName || '');
+            if (state._coverageSeqs !== state.sequences || state._coverageKey !== covKey) {
+                state.rowCoverage = computeRowCoverage(rows, refSeq);
+                state._coverageSeqs = state.sequences;
+                state._coverageKey = covKey;
+            }
+            // Cheap, and cleared while a filter matched nothing, so not tied to the coverage cache.
+            state.overlapWarning = overlapWarning(rows);
             renderAllWarnings();
         }
         state.baselineSeq = refSeq || state.consensus;
+        // Alan 12/12/26 - Which baseline is active, decided by selection, never by comparing strings: a
+        // reference can be base-for-base identical to the consensus.
+        state.baselineIsRef = !!refSeq;
         const visibleIdx = state.visibleColumnIndexes;
 
         // Alan 8/4/26 - Sort after the baseline exists so "Similarity to reference" uses the same yardstick.
@@ -1299,7 +1557,19 @@
                 lines.push(r.sequence);
             }
         }
-        return { text: lines.join('\n') + '\n', compact: useCompact && idx && idx.length !== state.alignmentLength };
+        // Alan 12/13/26 - Say when constant columns were dropped (not just gap-only ones), and how many columns the file holds.
+        const compact = Boolean(useCompact && idx && idx.length !== state.alignmentLength);
+        const gapOnlyHidden = state.compactGaps ? (state.gapOnlyHidden || 0) : 0;
+        const variableColumns = Boolean(compact && state.variableOnly && idx.length < state.alignmentLength - gapOnlyHidden);
+        const columns = compact ? idx.length : state.alignmentLength;
+        return { text: lines.join('\n') + '\n', compact, variableColumns, columns };
+    }
+
+    // Alan 12/13/26 - File-name suffix and toast note naming what the export left out.
+    function exportColumnLabels(exported) {
+        if (exported.variableColumns) return { suffix: '_variable_columns', note: ' (variable columns only)' };
+        if (exported.compact) return { suffix: '_compact', note: ' (gap-only columns removed)' };
+        return { suffix: '', note: '' };
     }
 
     function downloadFasta() {
@@ -1308,12 +1578,19 @@
             showStatusMsg('No sequences to download.', 'warning', 2500);
             return;
         }
-        const { text, compact } = exportFastaText();
+        const exported = exportFastaText();
+        // Alan 12/13/26 - Refuse a FASTA with no columns (every column filtered out) instead of writing empty records.
+        if (exported.columns === 0) {
+            showStatusMsg('No columns to download: untick "Variable columns only" to export every column.', 'warning', 3500);
+            return;
+        }
+        const text = exported.text;
         const blob = new Blob([text], { type: 'text/plain' });
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
-        const suffix = compact ? '_compact' : '';
+        // Alan 12/13/26 - "_variable_columns" when constant sites were dropped, "_compact" for gap-only compaction.
+        const suffix = exportColumnLabels(exported).suffix;
         a.download = `alignment_view_${state.jobId || 'job'}${suffix}.fasta`;
         document.body.appendChild(a);
         a.click();
@@ -1327,10 +1604,17 @@
             showStatusMsg('No sequences to copy.', 'warning', 2500);
             return;
         }
-        const { text, compact } = exportFastaText();
+        const exported = exportFastaText();
+        // Alan 12/13/26 - Refuse to copy a FASTA with no columns.
+        if (exported.columns === 0) {
+            showStatusMsg('No columns to copy: untick "Variable columns only" to export every column.', 'warning', 3500);
+            return;
+        }
+        const text = exported.text;
         try {
             await navigator.clipboard.writeText(text);
-            const note = compact ? ' (compacted columns)' : '';
+            // Alan 12/13/26 - Name what was removed: variable columns only vs gap-only compaction.
+            const note = exportColumnLabels(exported).note;
             showStatusMsg(`Copied ${rows.length} sequence${rows.length === 1 ? '' : 's'} as FASTA${note}.`, 'success', 2000);
         } catch (e) {
             showStatusMsg('Copy failed: ' + e.message, 'danger', 3000);

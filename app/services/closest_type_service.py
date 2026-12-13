@@ -20,6 +20,7 @@ created or saved.
 """
 import json
 import logging
+import re
 from pathlib import Path
 from typing import Any, Dict, Iterable, Optional
 
@@ -80,8 +81,29 @@ def pairwise_identity(a: str, b: str) -> Dict[str, int]:
     return {"compared": compared, "matches": matches}
 
 
-def _type_phrase(status: str, organism: str) -> str:
-    """'the holotype of X' / 'an ex-type culture of X' / 'a type of X'."""
+_TYPIFIED_NAME_RE = re.compile(r"\bof\s+(.+)$", re.IGNORECASE)
+
+
+def typified_name(info: Dict[str, Any]) -> str:
+    """The name the type material typifies ("holotype of X" -> "X"), or "".
+
+    A record's organism is its current name; the type it carries can be of a
+    different (often earlier) name -- AF011950 is filed as Trichoderma
+    strictipile and is the holotype of Trichoderma fasciculatum.
+    """
+    text = " ".join(str((info or {}).get("type_material") or "").split())
+    match = _TYPIFIED_NAME_RE.search(text)
+    if not match:
+        return ""
+    return match.group(1).strip().rstrip(".;,").strip()
+
+
+def _type_phrase(status: str, organism: str, typified: str = "") -> str:
+    """'the holotype of X' / 'an ex-type culture of X' / 'a type of X'.
+
+    When the type material typifies another name than the record's organism,
+    'the holotype of <typified> (listed as <organism>)'.
+    """
     status = (status or "").strip().lower() or "type"
     if status == "type":
         noun = "a type specimen"
@@ -89,7 +111,16 @@ def _type_phrase(status: str, organism: str) -> str:
         noun = f"an {status} culture"
     else:
         noun = f"the {status}"
+    if typified and typified.lower() != (organism or "").lower():
+        if organism:
+            return f"{noun} of {typified} (listed as {organism})"
+        return f"{noun} of {typified}"
     return f"{noun} of {organism}" if organism else noun
+
+
+def _named_taxon(info: Dict[str, Any]) -> str:
+    """The name a callout would print for this type: typified name, else organism."""
+    return (typified_name(info) or str(info.get("organism") or "")).strip()
 
 
 def closest_type_for_job(job_dir: Path) -> Dict[str, Any]:
@@ -140,8 +171,10 @@ def closest_type_for_job(job_dir: Path) -> Dict[str, Any]:
     if not query:
         return {"closest": None, "reason": "focal_not_in_alignment"}
 
-    best = None
-    for tip, info in types.items():
+    # Iterated in sorted order so an exact tie is decided the same way in
+    # every process (a set's order depends on the hash seed).
+    scored = []
+    for tip, info in sorted(types.items()):
         row = sequences.get(tip)
         if not row or len(row) != len(query):
             continue
@@ -149,32 +182,64 @@ def closest_type_for_job(job_dir: Path) -> Dict[str, Any]:
         if score["compared"] < MIN_COMPARED_BP:
             continue
         identity = score["matches"] / score["compared"]
-        key = (identity, score["compared"])
-        if best is None or key > best[0]:
-            best = (key, tip, info, score)
+        scored.append(((identity, score["compared"]), tip, info, score))
+    best = None
+    for candidate in scored:
+        if best is None or candidate[0] > best[0]:
+            best = candidate
     if best is None:
         return {"closest": None, "reason": "insufficient_overlap"}
 
     (identity, _), tip, info, score = best
     organism = str(info.get("organism") or "").strip()
     status = str(info.get("status") or "type").strip()
+    typified = typified_name(info)
     percent = round(identity * 100, 1)
+    summary = (
+        f"Your sequence is {percent:g}% identical to "
+        f"{_type_phrase(status, organism, typified)}"
+    )
+    # Exact ties with a type of a different name are reported, not hidden:
+    # the pick among them is only an ordering convention.
+    best_taxon = _named_taxon(info).lower()
+    equally_close = []
+    seen_taxa = {best_taxon}
+    for key, other_tip, other_info, _other_score in scored:
+        if other_tip == tip or key != best[0]:
+            continue
+        taxon = _named_taxon(other_info)
+        if not taxon or taxon.lower() in seen_taxa:
+            continue
+        seen_taxa.add(taxon.lower())
+        other_organism = str(other_info.get("organism") or "").strip()
+        other_status = str(other_info.get("status") or "type").strip()
+        equally_close.append({
+            "type_tip": other_tip,
+            "accession": other_info.get("accession"),
+            "status": other_status,
+            "organism": other_organism,
+            "typified_name": typified_name(other_info) or None,
+            "phrase": _type_phrase(other_status, other_organism, typified_name(other_info)),
+        })
+    if equally_close:
+        summary += "; equally close to " + " and ".join(e["phrase"] for e in equally_close)
+    closest = {
+        "sequence_of_interest": focal,
+        "type_tip": tip,
+        "accession": info.get("accession"),
+        "status": status,
+        "organism": organism,
+        "typified_name": typified or None,
+        "identity_percent": percent,
+        "compared_bp": score["compared"],
+        "differences": score["compared"] - score["matches"],
+        "alignment": path.name.replace(".gz", ""),
+        "type_tips_compared": len(scored),
+        "summary": summary,
+    }
+    if equally_close:
+        closest["equally_close"] = equally_close
     return {
-        "closest": {
-            "sequence_of_interest": focal,
-            "type_tip": tip,
-            "accession": info.get("accession"),
-            "status": status,
-            "organism": organism,
-            "identity_percent": percent,
-            "compared_bp": score["compared"],
-            "differences": score["compared"] - score["matches"],
-            "alignment": path.name.replace(".gz", ""),
-            "type_tips_compared": len(types),
-            "summary": (
-                f"Your sequence is {percent:g}% identical to "
-                f"{_type_phrase(status, organism)}"
-            ),
-        },
+        "closest": closest,
         "reason": "ok",
     }

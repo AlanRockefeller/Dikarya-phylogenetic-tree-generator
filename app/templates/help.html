@@ -74,6 +74,7 @@
             <a href="#quick-start">Quick Start</a>
             <a href="#tree-viewer">Tree Viewer</a>
             <a href="#alignment-viewer">Alignment Viewer</a>
+            <a href="#record-cards-map">Record Cards &amp; Map</a>
             <a href="#annotations">Annotations</a>
             <a href="#annotation-colors">Colored Annotations</a>
             <a href="#getting-sequences-in">Getting Sequences In</a>
@@ -94,6 +95,7 @@
                     <li><a href="#quick-start">Quick Start</a></li>
                     <li><a href="#tree-viewer">Tree Viewer</a></li>
                     <li><a href="#alignment-viewer">Alignment Viewer</a></li>
+                    <li><a href="#record-cards-map">Record Cards &amp; Map</a></li>
                     <li><a href="#annotations">Annotations</a></li>
                     <li><a href="#annotation-colors">Colored Annotations</a></li>
                     <li><a href="#getting-sequences-in">Getting Sequences In</a></li>
@@ -191,7 +193,8 @@
                     <h3 class="dk-h3 text-white">Right-click a branch tip or internal node</h3>
                     <p class="mt-2 text-sm leading-relaxed text-gray-200">
                         A tip menu can open its source observation, prune the clicked tip (or the current multi-tip
-                        selection), copy sequence names or iNaturalist numbers, and rename one tip. <strong>Rename 1
+                        selection), copy sequence names or iNaturalist numbers, show its
+                        <a href="#record-cards-map">record card or map pin</a>, and rename one tip. <strong>Rename 1
                         node</strong> appears below the prune action when no tip is selected, or when the right-clicked
                         tip is the only selected tip. It changes the displayed tree-tip name, not the DNA sequence.
                     </p>
@@ -233,6 +236,85 @@
                             Filter names; sort in tree order, by similarity, difference, length, or leading gaps; and
                             optionally include pruned sequences. Copy or download the displayed records as FASTA when
                             you want to work with that subset elsewhere.
+                        </p>
+                    </div>
+                </div>
+            </section>
+
+            <section id="record-cards-map" aria-labelledby="record-cards-map-title">
+                <h2 id="record-cards-map-title" class="dk-h2 text-journal-dark dark:text-gray-100">Record cards and the collection map</h2>
+                <p class="mt-3 leading-relaxed">
+                    Many tips name the record they came from: an iNaturalist number, a Mushroom Observer number, or a
+                    GenBank accession. Dikarya looks those records up so you can see the specimen behind a sequence
+                    without leaving the tree, and plot where the sequences were collected.
+                </p>
+                <div class="mt-6 space-y-7">
+                    <div>
+                        <h3 class="dk-h3 text-journal-dark dark:text-journal-gold-light">Hover a tip for its record card</h3>
+                        <p class="mt-2 leading-relaxed">
+                            Rest the mouse on a tip label and a card appears with the photo (and its credit), the
+                            species, who observed or collected it and when, the place, and the GPS coordinates with a
+                            copy button. GenBank records also show the specimen voucher and the paper the sequence was
+                            published in, with a PubMed link when there is one. A tip that names more than one record
+                            shows a section for each. You can move the mouse onto the card to click its links.
+                        </p>
+                        <p class="mt-2 leading-relaxed">
+                            On a phone or tablet, tap the tip and choose <strong>Show record card</strong> from its
+                            menu. That keeps the card open until you tap elsewhere or press
+                            <kbd class="rounded border px-1.5 py-0.5 font-mono text-xs dark:border-gray-600">Esc</kbd>; it works the same way with a mouse.
+                        </p>
+                        <p class="mt-2 text-sm leading-relaxed text-gray-600 dark:text-gray-400">
+                            The first hover on a tree takes a few seconds while the records are fetched. After that
+                            they are cached, for every tree that uses the same records.
+                        </p>
+                    </div>
+                    <div>
+                        <h3 class="dk-h3 text-journal-dark dark:text-journal-gold-light">The map</h3>
+                        <p class="mt-2 leading-relaxed">
+                            Click <strong>Map</strong> in the tree toolbar (or press <kbd class="rounded border px-1.5 py-0.5 font-mono text-xs dark:border-gray-600">M</kbd>) to show
+                            collection sites beside the tree; on a phone the map goes below it. Drag the divider to
+                            change how much room each gets. The button appears only when some tip links to a record,
+                            and the map stays open next time you load a tree until you close it.
+                        </p>
+                        <ul class="mt-3 list-disc space-y-1.5 pl-6 leading-relaxed">
+                            <li>Hover a pin to see its record card; the matching tip is underlined in the tree.</li>
+                            <li>Click a pin to scroll the tree to its tip and flash it.</li>
+                            <li>Numbered circles are groups of nearby pins. Click one to zoom in; when the pins are too
+                                close to separate, it lists them instead.</li>
+                            <li>The footer counts how many linked tips have coordinates. Many GenBank records carry
+                                none, so it is normal for a good share of tips to have no pin.</li>
+                            <li>The download button saves the mapped tips as GeoJSON for use in GIS software.</li>
+                        </ul>
+                    </div>
+                    <div>
+                        <h3 class="dk-h3 text-journal-dark dark:text-journal-gold-light">Mapping one clade or a selection</h3>
+                        <p class="mt-2 leading-relaxed">
+                            Right-click an internal node and choose <strong>Show clade on map</strong> to show only
+                            that clade's tips. If you have selected several tips (by dragging a box, or with
+                            <strong>All descendant branches</strong>), right-click any one of them and choose
+                            <strong>Show N selected tips on map</strong>. Click <strong>Show all</strong> in the map's
+                            header to bring every pin back. With nothing selected, a tip's <strong>Show on map</strong>
+                            just moves the map to that tip's pin.
+                        </p>
+                    </div>
+                    <div>
+                        <h3 class="dk-h3 text-journal-dark dark:text-journal-gold-light">Reading the pins</h3>
+                        <p class="mt-2 leading-relaxed">
+                            A pin's color says where its location came from: <span class="font-semibold text-[#2f7d32] dark:text-green-400">green</span>
+                            for iNaturalist, <span class="font-semibold text-[#7c3aed] dark:text-violet-400">purple</span>
+                            for Mushroom Observer and <span class="font-semibold text-[#1f6feb] dark:text-blue-400">blue</span>
+                            for GenBank. When a tip has more than one, the iNaturalist location is used first. If any
+                            mapped tip is in one of your color groups, the pins take the group colors instead, so the
+                            map matches the tree, and tips outside a group are grey. The key under the map lists only
+                            the colors actually shown.
+                        </p>
+                        <p class="mt-2 leading-relaxed">
+                            A solid pin is an exact location. A <strong>hollow ring</strong> is approximate: either an
+                            iNaturalist observation whose location is obscured (iNaturalist moves those points at
+                            random, often by many kilometers), or a Mushroom Observer observation with no GPS point,
+                            placed at the middle of its named location. Hover one to see a shaded circle of how far
+                            off it could be. The card says the same, so an approximate point is never passed off as a
+                            collection site. A <strong>gold ring</strong> marks a type specimen.
                         </p>
                     </div>
                 </div>

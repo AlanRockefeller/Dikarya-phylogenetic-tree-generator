@@ -232,6 +232,21 @@ def prepare_phylo_job_params(job_params: Dict[str, Any]) -> None:
     # (web /tree, API v1, iNaturalist auto-tree, Mushroom Observer) instead of
     # only the web one, and so a future entry point cannot silently skip it.
     from app.services.sequence_dedup_service import apply_observation_dedup
+
+    # Record how many records were submitted before dedup can shrink them, so
+    # the worker's "BLAST a single query" rule follows what the user sent, not
+    # what dedup left: two records of one observation collapsed to one must not
+    # quietly turn into a BLAST search nobody asked for. Not recorded for the
+    # iNaturalist/Mushroom Observer flows, whose records are built in the
+    # worker, nor when there is no inline FASTA (accessions, uploads).
+    sequence = job_params.get("sequence")
+    if (isinstance(sequence, str) and sequence.strip()
+            and not job_params.get("_inat_tree_preparation")
+            and not job_params.get("_mo_tree_preparation")):
+        from app.services.fasta_utils import parse_fasta_records
+        job_params.setdefault("submitted_record_count",
+                              len(parse_fasta_records(sequence)))
+
     apply_observation_dedup(job_params)
 
     # After dedup, so the count is the one the pipeline will actually align,
@@ -577,7 +592,15 @@ def _running_ahead(conn, queue_name: str) -> Dict[str, Any]:
     result: Dict[str, Any] = {"running": None, "running_since": None}
     try:
         registry = StartedJobRegistry(queue_name, connection=conn)
-        ids = registry.get_job_ids()
+        # Read-only on purpose: get_job_ids() defaults to cleanup=True, which
+        # in RQ 2.x handles expired executions (failure callbacks, retries)
+        # from inside a Gunicorn status poll. Entries whose expiry score has
+        # passed are skipped instead, leaving that cleanup to the workers.
+        import time as _time
+        ids = sorted({
+            registry.parse_job_id(entry)
+            for entry in conn.zrangebyscore(registry.key, _time.time(), "+inf")
+        })
         # A registry entry whose job hash has expired is not running anything.
         jobs = [job for job in RqJob.fetch_many(ids, connection=conn) if job]
         result["running"] = len(jobs)

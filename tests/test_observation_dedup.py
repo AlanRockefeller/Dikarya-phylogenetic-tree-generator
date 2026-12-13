@@ -471,3 +471,67 @@ class AccessionGroupDisplayTests(unittest.TestCase):
         dedup.record_dedup_details(params, removed)
         dedup.record_dedup_details(params, removed)
         self.assertEqual(params['import_filter_details']['duplicates']['removed_count'], 1)
+
+
+class BlastQueryFlagSurvivesDedupTests(unittest.TestCase):
+    """The flagged BLAST query is removed in favour of a record with no metadata row.
+
+    Both passes must hand the flag to the survivor: the offline one
+    prepare_phylo_job_params() runs at submit time and the GenBank-resolving
+    one run_phylo_job() runs in the worker.
+    """
+
+    def setUp(self):
+        self._real_lookup = dedup._resolve_genbank_references
+
+    def tearDown(self):
+        dedup._resolve_genbank_references = self._real_lookup
+
+    def _assert_flag_moved(self, job_params):
+        flagged = [row for row in job_params["sequence_metadata"]
+                   if row.get("blast_query") is True]
+        self.assertEqual(len(flagged), 1)
+        survivor = job_params["sequence"].split("\n", 1)[0][1:]
+        self.assertEqual(flagged[0]["fasta_header"], survivor)
+        removed = job_params["import_filter_details"]["duplicates"]["removed_records"]
+        self.assertFalse(any((r.get("metadata") or {}).get("blast_query")
+                             for r in removed))
+
+    def test_offline_pass_moves_the_flag_to_a_survivor_without_metadata(self):
+        query = "iNat280384724 BLAST query"
+        job_params = {
+            "sequence": _fasta(
+                ("iNat280384724 Panaeolus cinctulus", SEQUENCE),
+                (query, SEQUENCE[20:-20]),
+            ),
+            "sequence_metadata": [
+                {"name": query, "fasta_header": query, "blast_query": True},
+            ],
+        }
+        self.assertEqual(dedup.apply_observation_dedup(job_params), 1)
+        self._assert_flag_moved(job_params)
+
+    def test_resolving_pass_moves_the_flag_to_a_survivor_without_metadata(self):
+        def _resolve(records, references, accessions):
+            for index, accession in enumerate(accessions):
+                if accession == "PX860295" and not references[index]:
+                    references[index] = "inat:280384724"
+            return 1
+
+        dedup._resolve_genbank_references = _resolve
+        query = "PX860295 Panaeolus cinctulus"
+        job_params = {
+            "sequence": _fasta(
+                (query, SEQUENCE[20:-20]),
+                ("iNat280384724 Panaeolus cinctulus Greenwood", SEQUENCE),
+            ),
+            "sequence_metadata": [
+                {"name": query, "fasta_header": query, "blast_query": True,
+                 "genbank_accession": "PX860295"},
+            ],
+        }
+        self.assertEqual(
+            dedup.apply_observation_dedup(job_params, resolve_genbank_references=True),
+            1,
+        )
+        self._assert_flag_moved(job_params)

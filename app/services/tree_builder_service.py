@@ -327,6 +327,21 @@ def run_tree_builder(
                 collapse, output_newick, output_nexus, metadata, task_logger, job_id
             )
 
+        # Alan 12/10/26 - RAxML roots on the outgroup itself (_run_raxml). Every other
+        # method used to ignore it: the tree kept the builder's arbitrary root while the
+        # viewer said "Outgroup root" (11 jobs, e.g. m93g). Done after the identical
+        # sequences are restored, so every tip is present.
+        if params.outgroup and method != "raxml":
+            _root_on_requested_outgroup(output_newick, output_nexus, params.outgroup,
+                                        metadata, task_logger)
+        # Every method records the outgroup the finished tree is actually rooted
+        # on (None when none was applied); RAxML keeps it in parameters_applied.
+        # A recompute compares a requested outgroup against this, not against
+        # the stored request, which a failed run may already have updated.
+        metadata.setdefault(
+            "outgroup", (metadata.get("parameters_applied") or {}).get("outgroup")
+        )
+
         task_logger.info(f"Tree building completed successfully. Output: {output_newick}")
         return metadata
 
@@ -362,7 +377,7 @@ def _collapse_identical_sequences(
         return None
     message = (
         f"{collapse.removed_count} of {collapse.total_records} sequences are identical "
-        f"to another sequence in the alignment. Building the tree from the "
+        f"to another sequence over the trimmed alignment. Building the tree from the "
         f"{collapse.total_records - collapse.removed_count} distinct sequences; the "
         "identical ones are added back beside their twin at the end."
     )
@@ -395,7 +410,8 @@ def _restore_identical_sequences(
     _convert_newick_to_nexus(output_newick, output_nexus)
     metadata["identical_sequences"] = collapse.metadata()
     message = (
-        f"Added the {collapse.removed_count} identical sequences back to the tree "
+        f"Added the {collapse.removed_count} sequences identical over the trimmed "
+        "alignment back to the tree "
         "on zero-length branches beside their twin. The clades joining them carry "
         "no support value."
     )
@@ -992,19 +1008,121 @@ def _run_moose(
     )
     return None, alignment_fasta
 
+def _resolve_outgroup_tip(tip_names, outgroup: str) -> Optional[str]:
+    """The one tip an outgroup names: its full label, else its record ID.
+
+    Same rule as raxml_validator.resolve_outgroup_id (exact header first, then
+    the first word), and never a substring guess. None unless exactly one tip.
+    """
+    outgroup = str(outgroup or "").strip()
+    if not outgroup:
+        return None
+    exact = [name for name in tip_names if name == outgroup]
+    if len(exact) == 1:
+        return exact[0]
+    if exact:
+        return None
+    by_id = [name for name in tip_names if name and name.split(None, 1)[0] == outgroup]
+    return by_id[0] if len(by_id) == 1 else None
+
+
+def _root_on_requested_outgroup(output_newick: Path, output_nexus: Path, outgroup: str,
+                                metadata: Dict[str, Any], task_logger) -> bool:
+    """Root a non-RAxML tree on the requested outgroup, in place.
+
+    Records ``metadata["outgroup"]`` only when it was applied. A tree that cannot
+    be rooted is kept as built and reported as a degradation rather than failing
+    the run: the submission already checked the outgroup names one sequence, so
+    this is something removing it later (dedup), not a user error.
+    """
+    from app.services.log_context import log_degradation
+    try:
+        tree = Phylo.read(str(output_newick), "newick")
+        tip = _resolve_outgroup_tip([c.name for c in tree.get_terminals()], outgroup)
+        if tip is None:
+            log_degradation(task_logger, "outgroup_not_in_tree",
+                            "Requested outgroup is not exactly one tip of the tree; kept the builder's root",
+                            outgroup=outgroup)
+            metadata["outgroup_warning"] = (
+                f"The requested outgroup {outgroup!r} was not found in the finished tree, "
+                "so the tree was not rooted on it.")
+            return False
+        if not _reroot_tree_file_on_tip(output_newick, tip):
+            return False
+        _convert_newick_to_nexus(output_newick, output_nexus)
+    except Exception as exc:
+        log_degradation(task_logger, "outgroup_reroot_failed",
+                        "Could not root the tree on the requested outgroup; kept the builder's root",
+                        outgroup=outgroup, error=type(exc).__name__)
+        metadata["outgroup_warning"] = f"The tree could not be rooted on {outgroup!r}."
+        return False
+    metadata["outgroup"] = outgroup
+    task_logger.info("event=tree.rooted_on_outgroup outgroup=%s", outgroup)
+    return True
+
+
 def _reroot_tree_file_on_tip(tree_path: Path, tip_name: str) -> bool:
     """Reroot the Newick file in place on the named tip; False if it is absent.
 
     Shared by the primary RAxML tree and its TBE companion so both files carry
     the same rooting.
     """
+    import tempfile
+    from app.services.artifact_storage import default_file_mode
+
+    tree_path = Path(tree_path)
     tree = Phylo.read(str(tree_path), "newick")
-    target_clade = next((c for c in tree.find_clades() if c.name == tip_name), None)
+    # Terminals only: an internal support label can spell the same text as a
+    # tip (e.g. "82/99"), and find_clades() would return that clade first.
+    target_clade = next((c for c in tree.get_terminals() if c.name == tip_name), None)
     if target_clade is None:
         return False
     reroot_preserving_support(tree, lambda: tree.root_with_outgroup(target_clade))
-    write_tree_file(tree, tree_path, "newick")
+    # Write beside the file and replace it only once the write succeeded, so a
+    # failed write cannot destroy the inferred tree the caller means to keep.
+    mode = (tree_path.stat().st_mode & 0o777) if tree_path.exists() else default_file_mode()
+    fd, temp_name = tempfile.mkstemp(dir=tree_path.parent, prefix=tree_path.name + ".")
+    os.close(fd)
+    try:
+        write_tree_file(tree, temp_name, "newick")
+        os.chmod(temp_name, mode)
+        os.replace(temp_name, tree_path)
+    finally:
+        if os.path.exists(temp_name):
+            os.unlink(temp_name)
     return True
+
+
+_PROTEIN_ONLY_LETTERS = frozenset("EFILPQZJO")
+
+
+def _detect_alignment_type(alignment_fasta: Path, sample: int = 10) -> str:
+    """'AA' only when most sampled rows hold letters no nucleotide code uses.
+
+    Every IUPAC nucleotide code (ACGTU RYSWKM BDHV N) is also an amino-acid
+    letter, so a fraction-of-ACGT test cannot tell ambiguity-rich DNA from
+    protein. Protein-only letters can: they never pass Dikarya's DNA input
+    validation. Anything unreadable defaults to DNA.
+    """
+    if not HAS_BIOPYTHON:
+        return "DNA"
+    protein_votes = 0
+    checked = 0
+    try:
+        for i, record in enumerate(SeqIO.parse(str(alignment_fasta), "fasta")):
+            if i >= sample:
+                break
+            seq = str(record.seq).upper().replace("-", "").replace("?", "")
+            if not seq:
+                continue
+            checked += 1
+            if any(c in _PROTEIN_ONLY_LETTERS for c in seq):
+                protein_votes += 1
+    except Exception:
+        return "DNA"
+    if checked and protein_votes * 2 > checked:
+        return "AA"
+    return "DNA"
 
 
 def _run_raxml(
@@ -1030,44 +1148,14 @@ def _run_raxml(
     """
     from app.services.raxml_validator import validate_and_resolve_raxml_params
     
-    # 1. Detect Data Type
-    # Simple heuristic or check BioPython
-    mol_type = "DNA"
-    if HAS_BIOPYTHON:
-        try:
-             # Fast check first record using SeqIO.parse (stops lazy iterator after 1)
-             # Avoids loading full alignment into memory
-             # Fast heuristic check using first few records
-             dna_votes = 0
-             total_checked = 0
-             
-             for i, record in enumerate(SeqIO.parse(str(alignment_fasta), "fasta")):
-                 if i >= 10: break # Check max 10 records
-                 
-                 seq = str(record.seq).upper().replace("-", "").replace("?", "")
-                 if not seq: continue
-                 
-                 # Strong protein indicators: E, F, I, L, P, Q, Z
-                 # If we see these, it is almost certainly Protein (or bad data, but assume Protein)
-                 if any(c in seq for c in "EFILPQZ"):
-                     # Found protein-specific char
-                     total_checked += 1
-                     continue # Counts as non-DNA (AA)
-                     
-                 # DNA heuristic: Count ACGTU + N
-                 # Ambiguous DNA (R, Y, etc) exists, but high % of canonical bases implies DNA
-                 dna_chars = sum(1 for c in seq if c in "ACGTUN")
-                 if dna_chars / len(seq) > 0.85:
-                     dna_votes += 1
-                 total_checked += 1
-                 
-             # If majority of checked sequences look like AA, switch to AA.
-             # (Default is DNA, so we only switch if evidence suggests AA)
-             if total_checked > 0 and (dna_votes / total_checked) < 0.5:
-                 mol_type = "AA"
-                 
-        except Exception:
-            pass # Default DNA
+    # 1. Data type. Every Dikarya input path validates against the DNA
+    # alphabet (fasta_utils.VALID_DNA_SYMBOLS) and BLAST/GenBank additions are
+    # nucleotide, so this is DNA unless rows carry letters that are never
+    # IUPAC nucleotide codes (_PROTEIN_ONLY_LETTERS). The old rule also voted
+    # "AA" for any row under 85% ACGTUN, so an IUPAC-rich DNA alignment could
+    # flip to LG+G -- and which 10 rows it sampled changed when identical rows
+    # were collapsed. Ambiguity codes alone can no longer change the type.
+    mol_type = _detect_alignment_type(alignment_fasta)
 
     # 2. Validate & Resolve Parameters
     # We resolve again to sure we have the ResolvedRaxmlParams object and handle defaults robustly
@@ -1729,6 +1817,29 @@ def _mrbayes_lset_from_model(model_str: str, task_logger) -> Tuple[int, str, boo
     return nst, rates, equal_freqs, f"{base}{suffix}"
 
 
+def _finite_float(value) -> Optional[float]:
+    """Parse one diagnostic cell, or None when it is not a finite number.
+
+    MrBayes can write ``NA`` (or ``nan``/``inf``) for a degenerate parameter.
+    One such cell must not discard the other rows' diagnostics, and a NaN must
+    never reach ``min()``/``max()`` or the threshold comparisons, where it
+    silently passes every check.
+    """
+    try:
+        number = float(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _is_positive_infinity(value) -> bool:
+    """True for a diagnostic cell that reads as +infinity (e.g. ``inf``)."""
+    try:
+        return float(str(value).strip()) == math.inf
+    except (TypeError, ValueError):
+        return False
+
+
 def _read_mrbayes_convergence(nexus_input: Path, task_logger, *, log_result=True) -> Dict[str, Any]:
     """Read the convergence diagnostics MrBayes writes beside the tree.
 
@@ -1761,7 +1872,9 @@ def _read_mrbayes_convergence(nexus_input: Path, task_logger, *, log_result=True
             for name, value in zip(header, last_row):
                 lowered = name.strip().lower()
                 if "stddev" in lowered:
-                    diagnostics["asdsf"] = float(value)
+                    asdsf_value = _finite_float(value)
+                    if asdsf_value is not None:
+                        diagnostics["asdsf"] = asdsf_value
                 elif lowered == "gen":
                     # The last generation MrBayes actually sampled. With the
                     # stop rule on this is what ran, which is not necessarily
@@ -1781,15 +1894,29 @@ def _read_mrbayes_convergence(nexus_input: Path, task_logger, *, log_result=True
             ess_idx = header.index("miness") if "miness" in header else None
             psrf_idx = header.index("psrf") if "psrf" in header else None
             ess_values, psrf_values = [], []
+            psrf_infinite = False
             for row in rows[1:]:
+                # Each cell on its own: an "NA" or "nan" for one degenerate
+                # parameter is skipped, never allowed to drop the rest.
                 if ess_idx is not None and ess_idx < len(row):
-                    ess_values.append(float(row[ess_idx]))
+                    ess = _finite_float(row[ess_idx])
+                    if ess is not None:
+                        ess_values.append(ess)
                 if psrf_idx is not None and psrf_idx < len(row):
-                    psrf_values.append(float(row[psrf_idx]))
+                    psrf = _finite_float(row[psrf_idx])
+                    if psrf is not None:
+                        psrf_values.append(psrf)
+                    elif _is_positive_infinity(row[psrf_idx]):
+                        # Zero within-chain variance with differing chain
+                        # means: the runs have not mixed. A failed check,
+                        # not a missing one.
+                        psrf_infinite = True
             if ess_values:
                 diagnostics["min_ess"] = min(ess_values)
             if psrf_values:
                 diagnostics["max_psrf"] = max(psrf_values)
+            if psrf_infinite:
+                diagnostics["psrf_infinite"] = True
     except (OSError, ValueError) as exc:
         if log_result:
             task_logger.warning("Could not read MrBayes PSRF/ESS: %s", exc)
@@ -1801,6 +1928,8 @@ def _read_mrbayes_convergence(nexus_input: Path, task_logger, *, log_result=True
     max_psrf = diagnostics.get("max_psrf")
     if max_psrf is not None and max_psrf > MRBAYES_MAX_PSRF:
         problems.append(f"max PSRF={max_psrf:.3f} > {MRBAYES_MAX_PSRF}")
+    if diagnostics.get("psrf_infinite"):
+        problems.append("PSRF=inf (runs have not mixed)")
     min_ess = diagnostics.get("min_ess")
     if min_ess is not None and min_ess < MRBAYES_MIN_ESS:
         problems.append(f"min ESS={min_ess:.0f} < {MRBAYES_MIN_ESS:.0f}")
@@ -1814,7 +1943,7 @@ def _read_mrbayes_convergence(nexus_input: Path, task_logger, *, log_result=True
     # rather than set to False, because the run did not fail the check; it was
     # never checked.
     checked = [
-        name for name in ("asdsf", "max_psrf", "min_ess")
+        name for name in ("asdsf", "max_psrf", "psrf_infinite", "min_ess")
         if diagnostics.get(name) is not None
     ]
     diagnostics["convergence_checked"] = bool(checked)
@@ -2302,7 +2431,9 @@ def _convert_nexus_to_newick(nexus_path: Path, newick_path: Path):
             def _fmt_prob(s: str) -> str:
                 try:
                     x = float(s)
-                    return f"{x:.3f}".rstrip("0").rstrip(".")
+                    # Six decimals: three cut 0.9494 to 0.949 before the
+                    # later two-decimal write rounded it to 0.95.
+                    return f"{x:.6f}".rstrip("0").rstrip(".")
                 except (ValueError, TypeError):
                     return s
 
@@ -2349,12 +2480,12 @@ def _convert_fasta_to_nexus(fasta_path: Path, nexus_path: Path):
         # Detect molecule type
         if len(aln) > 0:
             seq_str = str(aln[0].seq).upper()
-            dna_chars = set("ACGTN-")
-            match_count = sum(1 for c in seq_str if c in dna_chars)
-            is_dna = (match_count / len(seq_str)) > 0.8
-            
+            # Ambiguity codes are not evidence of protein (see
+            # _detect_alignment_type); only protein-only letters are. The old
+            # first-row ">80% ACGTN-" test called IUPAC-rich DNA "protein".
+            is_dna = not any(c in _PROTEIN_ONLY_LETTERS for c in seq_str)
             mol_type = "DNA" if is_dna else "protein"
-            
+
             # Annotate records and sanitize IDs
             for record in aln:
                 record.annotations["molecule_type"] = mol_type

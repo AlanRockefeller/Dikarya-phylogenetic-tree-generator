@@ -144,9 +144,12 @@ def _render_newick(tree) -> str:
 
 def _biopython_newick(tree) -> str:
     handle = StringIO()
+    # format_confidence="%s": Biopython's default "%1.2f" turned a posterior
+    # of 0.949 into 0.95 (the "strong" cutoff) on every write.
     Phylo.write(
         tree, handle, "newick",
         format_branch_length=NEWICK_BRANCH_LENGTH_FORMAT,
+        format_confidence="%s",
     )
     return handle.getvalue().strip()
 
@@ -162,6 +165,50 @@ def _split_key(clade, all_ids: frozenset, anchor) -> Optional[frozenset]:
     if len(below) < 2 or len(all_ids) - len(below) < 2:
         return None
     return all_ids - below if anchor in below else below
+
+
+def _numeric_label_parts(name):
+    """``"82.7/87"`` -> [82.7, 87.0]; None when any part is not a number."""
+    if not isinstance(name, str) or not name.strip():
+        return None
+    parts = name.split("/")
+    try:
+        return [float(p) for p in parts]
+    except ValueError:
+        return None
+
+
+def merge_support_labels(kept, other):
+    """Merge two ``(confidence, name)`` annotations that describe ONE split.
+
+    Pruning or rerooting can leave two internal labels on what is a single
+    unrooted edge (both children of a bifurcating root, or a collapsed node and
+    its only child). Which node happened to survive depends on where the root
+    sits, so "survivor wins" made the reported support depend on the root.
+    Decided rule: two numeric supports keep the LARGER, which for bootstrap,
+    UFBoot and posterior is a true lower bound on the induced split's support.
+    Dual ``a/b`` labels with the same number of parts merge componentwise.
+    Anything non-numeric keeps the old behaviour: ``kept`` wins, and ``other``
+    is used only when ``kept`` carries nothing. Never returns both a name and
+    a confidence.
+    """
+    k_conf, k_name = kept
+    o_conf, o_name = other
+    if k_conf is None and k_name is None:
+        return (o_conf, o_name) if o_conf is None or o_name is None else (o_conf, None)
+    if k_conf is not None and o_conf is not None and o_name is None:
+        try:
+            return (k_conf if float(k_conf) >= float(o_conf) else o_conf), None
+        except (TypeError, ValueError):
+            return k_conf, None
+    if k_conf is None and o_conf is None and k_name is not None and o_name is not None:
+        k_parts, o_parts = _numeric_label_parts(k_name), _numeric_label_parts(o_name)
+        if k_parts and o_parts and len(k_parts) == len(o_parts) and len(k_parts) > 1:
+            k_text, o_text = k_name.split("/"), o_name.split("/")
+            merged = [kt if kv >= ov else ot
+                      for kv, ov, kt, ot in zip(k_parts, o_parts, k_text, o_text)]
+            return None, "/".join(merged)
+    return (k_conf, None) if k_conf is not None else (None, k_name)
 
 
 def reroot_preserving_support(tree, reroot) -> None:
@@ -193,13 +240,48 @@ def reroot_preserving_support(tree, reroot) -> None:
             continue
         key = _split_key(clade, all_ids, anchor)
         if key is not None and (clade.confidence is not None or clade.name is not None):
-            labels[key] = (clade.confidence, clade.name)
+            # Two nodes on one split (both children of a bifurcating root)
+            # merge by merge_support_labels() rather than "last in preorder
+            # wins", so the value cannot depend on child order.
+            current = (clade.confidence, clade.name)
+            labels[key] = (merge_support_labels(labels[key], current)
+                           if key in labels else current)
 
     reroot()
 
     for clade in tree.get_nonterminals():
         key = None if clade is tree.root else _split_key(clade, all_ids, anchor)
         clade.confidence, clade.name = labels.get(key, (None, None))
+
+
+def root_at_midpoint_preserving_lengths(tree) -> None:
+    """``tree.root_at_midpoint()`` without Biopython 1.87's length inflation.
+
+    When the midpoint falls on the branch of a child of the (bifurcating) root,
+    ``root_with_outgroup(..., outgroup_branch_length=x)`` gives the old root's
+    other child the outgroup's WHOLE original branch instead of what is left
+    after ``x`` is cut off, so that child's branch grows by exactly ``x``. In
+    ``root_at_midpoint`` the root is first moved onto a tip, so the child that
+    grows is that tip. A rerooting must never change the total length or any
+    tip-to-tip distance: the excess is taken back off that tip's branch.
+    """
+    before = float(tree.total_branch_length() or 0.0)
+    tree.root_at_midpoint()
+    excess = float(tree.total_branch_length() or 0.0) - before
+    if excess <= 1e-12 * max(1.0, before):
+        return
+    children = list(tree.root.clades)
+    tips = [c for c in children if c.is_terminal()]
+    if len(children) != 2 or not tips:
+        logger.warning(
+            "event=tree.midpoint_length_excess_unrepaired excess=%r children=%d",
+            excess, len(children),
+        )
+        return
+    # Exactly one tip in every tree of 3+ tips; with two tips (both children
+    # tips) the inflated one is the longer.
+    target = max(tips, key=lambda c: float(c.branch_length or 0.0))
+    target.branch_length = max(0.0, float(target.branch_length or 0.0) - excess)
 
 
 def tree_to_newick_string(tree) -> str:
@@ -383,7 +465,8 @@ def write_nexus_tree(tree, path, tree_name: str = "tree1",
 
 
 def tree_to_nexus_text(tree, tree_name: str = "tree1",
-                       comment: Optional[str] = None) -> str:
+                       comment: Optional[str] = None,
+                       rooted: Optional[bool] = None) -> str:
     """Render a single tree as valid NEXUS text.
 
     Biopython's own NEXUS writer cannot be used here (see the module
@@ -417,7 +500,12 @@ def tree_to_nexus_text(tree, tree_name: str = "tree1",
         for tip, name in original_names:
             tip.name = name
 
-    rooted_flag = "[&R]" if getattr(tree, "rooted", False) else "[&U]"
+    # ``tree.rooted`` is only set by an in-memory reroot (a Newick parse gives
+    # False), so the flag flipped with edit history. Callers that know the
+    # job's rooting pass ``rooted`` (see `job_tree_is_rooted`).
+    if rooted is None:
+        rooted = bool(getattr(tree, "rooted", False))
+    rooted_flag = "[&R]" if rooted else "[&U]"
 
     lines = ["#NEXUS", ""]
     if comment:
@@ -469,6 +557,7 @@ def write_tree_file(tree, path, fmt: str = "newick") -> None:
     Phylo.write(
         tree, str(path), fmt,
         format_branch_length=NEWICK_BRANCH_LENGTH_FORMAT,
+        format_confidence="%s",
     )
 
 
@@ -594,17 +683,60 @@ def newick_file_to_nexus(newick_path, nexus_path, comment: Optional[str] = None)
     return True
 
 
-def newick_file_to_nexus_text(newick_path, comment: Optional[str] = None) -> Optional[str]:
+ROOTED_TREE_STATE_MODES = frozenset({
+    "midpoint", "tip", "manual", "auto", "most_divergent_hit", "outgroup",
+})
+
+
+def read_tree_state_readonly(job_dir) -> dict:
+    """``tree_state.json`` as stored, or {}. Never creates or saves state."""
+    from app.services.artifact_storage import artifact_exists, open_artifact
+
+    path = Path(job_dir) / "tree_state.json"
+    try:
+        if not artifact_exists(path):
+            return {}
+        with open_artifact(path, "rt") as handle:
+            import json
+            state = json.load(handle)
+        return state if isinstance(state, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def job_tree_is_rooted(tree, state: Optional[dict] = None) -> bool:
+    """Whether a job's tree is rooted, for the NEXUS ``[&R]``/``[&U]`` flag.
+
+    Topology alone cannot decide it (thousands of auto-rooted trees have a
+    degree-3 root), so the viewer's rooting state decides first: an explicit
+    rooting mode or ``is_midpoint_rooted``. An explicit ``unrooted`` choice is
+    honoured whatever the root's degree. Otherwise a bifurcating root is read
+    as rooted.
+    """
+    state = state or {}
+    mode = str(state.get("root_mode") or "").lower()
+    if mode == "unrooted":
+        return False
+    if mode in ROOTED_TREE_STATE_MODES or state.get("is_midpoint_rooted") is True:
+        return True
+    return len(tree.root.clades) == 2
+
+
+def newick_file_to_nexus_text(newick_path, comment: Optional[str] = None,
+                              rooted=None) -> Optional[str]:
     """Render a Newick file as NEXUS text, or None if it cannot be read.
 
     The in-memory half of `newick_file_to_nexus`, for callers that want to hand
-    the result straight to a client instead of putting it on disk.
+    the result straight to a client instead of putting it on disk. ``rooted``
+    is a bool, or a callable taking the parsed tree and returning one.
     """
     if not HAS_BIOPYTHON:
         return None
     try:
         tree = Phylo.read(str(newick_path), "newick")
-        return tree_to_nexus_text(tree, comment=comment)
+        if callable(rooted):
+            rooted = rooted(tree)
+        return tree_to_nexus_text(tree, comment=comment, rooted=rooted)
     except Exception as exc:
         logger.error("Failed to convert %s to NEXUS: %s", newick_path, exc)
         return None
@@ -646,6 +778,8 @@ def build_nexus_download(job_dir) -> Optional[tuple]:
         except OSError:
             return False
 
+    state = read_tree_state_readonly(job_dir)
+
     # Same preference order as /download/tree/newick, so the two downloads can
     # never describe different trees.
     for nexus_name, newick_name in (
@@ -659,6 +793,18 @@ def build_nexus_download(job_dir) -> Optional[tuple]:
         if not has_nexus and not has_newick:
             continue
 
+        # The edited tree is always regenerated from its Newick, so its
+        # rooted flag comes from tree_state.json rather than from whichever
+        # edit last wrote the stored NEXUS. tree_original.nexus keeps the
+        # stored shortcut: the MrBayes con.tre copy carries annotations this
+        # writer does not reproduce.
+        pruned = nexus_name == "tree_pruned.nexus"
+        if pruned and has_newick:
+            text = newick_file_to_nexus_text(
+                newick_path, rooted=lambda tree: job_tree_is_rooted(tree, state))
+            if text is not None:
+                return text.encode("utf-8"), newick_name
+
         if has_nexus and validate_nexus_file(nexus_path)[0]:
             fresh = not has_newick or (
                 nexus_path.stat().st_mtime >= newick_path.stat().st_mtime
@@ -666,8 +812,8 @@ def build_nexus_download(job_dir) -> Optional[tuple]:
             if fresh:
                 return nexus_path.read_bytes(), nexus_name
 
-        if has_newick:
-            text = newick_file_to_nexus_text(newick_path)
+        if has_newick and not pruned:
+            text = newick_file_to_nexus_text(newick_path, rooted=job_tree_is_rooted)
             if text is not None:
                 return text.encode("utf-8"), newick_name
 

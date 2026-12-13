@@ -107,7 +107,15 @@ def _schemas():
                         },
                         "tree_method": {"type": "string"},
                         "tree_model": {"type": "string"},
-                        "bootstrap": {"type": "integer"},
+                        "bootstrap": {
+                            "type": ["integer", "null"],
+                            "description": (
+                                "Null for tree methods that do not read it: "
+                                "iqtree_fast, fasttree, mrbayes, nj and raxml "
+                                "(RAxML-NG runs adaptive autoMRE bootstrapping; "
+                                "see tree_metadata.json)."
+                            ),
+                        },
                         "alrt_replicates": {"type": "integer"},
                         "mcmc_generations": {"type": "integer"},
                         "mcmc_nruns": {"type": "integer"},
@@ -450,7 +458,7 @@ def _schemas():
                                           "mrbayes", "fasttree"]},
                 "tree_model": {"type": "string", "maxLength": 64},
                 "alignment_method": {"type": "string",
-                                      "enum": ["mafft", "muscle", "clustalo", "iqtree_builtin", "default"]},
+                                      "enum": ["mafft", "muscle", "clustalo", "default"]},
                 "trimming_method": {"type": "string",
                                      "enum": ["none", "trimal_gappy", "trimal", "bmge"]},
                 "fix_orientation": {
@@ -479,7 +487,11 @@ def _schemas():
                     "description": (
                         "Support replicates. For IQ-TREE UFBoot, use 0 to disable "
                         "or at least 1000; values 1-999 are invalid. Ignored by "
-                        "tree_method=iqtree_fast, fasttree, mrbayes and nj."
+                        "tree_method=iqtree_fast, fasttree, mrbayes and nj. "
+                        "Not used by tree_method=raxml either: RAxML-NG runs adaptive "
+                        "autoMRE bootstrapping (cap 500, cutoff 0.07), and the "
+                        "number of replicates actually run is reported in "
+                        "tree_metadata.json."
                     ),
                 },
                 "alrt_replicates": {
@@ -564,12 +576,18 @@ def _schemas():
                 "accessions": {
                     "type": "array",
                     "items": {"type": "string", "maxLength": 64},
-                    "maxItems": 500,
-                    "description": "List of GenBank accession numbers. Max 500 entries, 64 chars each.",
+                    "maxItems": 1,
+                    "description": (
+                        "For `accession_list` jobs: exactly one GenBank accession "
+                        "(64 chars max), which is BLASTed for homologs to build "
+                        "the tree. Not accepted with `pasted_sequence`; to build a "
+                        "tree from several known sequences, send them as FASTA "
+                        "in `sequence`."
+                    ),
                 },
                 "alignment_method": {
                     "type": "string",
-                    "enum": ["mafft", "muscle", "clustalo", "iqtree_builtin", "default"],
+                    "enum": ["mafft", "muscle", "clustalo", "default"],
                     "default": DEFAULT_ALIGNMENT_METHOD,
                 },
                 "trimming_method": {
@@ -629,7 +647,11 @@ def _schemas():
                         "Support replicates. For IQ-TREE UFBoot, use 0 to disable "
                         "or at least 1000; values 1-999 are invalid. Ignored by "
                         "tree_method=iqtree_fast, fasttree, mrbayes and nj, which "
-                        "run no bootstrap."
+                        "run no bootstrap, and reported as null for them. "
+                        "Not used by tree_method=raxml either: RAxML-NG runs adaptive "
+                        "autoMRE bootstrapping (cap 500, cutoff 0.07), and the "
+                        "number of replicates actually run is reported in "
+                        "tree_metadata.json."
                     ),
                 },
                 "alrt_replicates": {
@@ -1021,7 +1043,13 @@ def build_spec():
                     "summary": "Download a job artifact",
                     "description": (
                         "`name` must be one of the allowlisted artifact names returned "
-                        "by `/jobs/{id}/files` (e.g. `tree.newick`, `alignment.fasta`)."
+                        "by `/jobs/{id}/files` (e.g. `tree.newick`, `alignment.fasta`). "
+                        "`alignment.fasta` (aligned, untrimmed), `trimmed.fasta` (the tree "
+                        "builder's input) and `tree_metadata.json` always describe the tree "
+                        "currently shown: after a recompute they are the recomputed "
+                        "generation's. The first build's copies are then also offered as "
+                        "`alignment.original.fasta`, `trimmed.original.fasta` and "
+                        "`tree_metadata.original.json`."
                     ),
                     "security": [{"bearerAuth": ["jobs:read"]}],
                     "parameters": [

@@ -278,3 +278,37 @@ class StatusToastTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TodoNoteOnlySaveTests(unittest.TestCase):
+    """A stale "Save note" must not re-complete a suggestion reopened since."""
+
+    def test_note_only_save_leaves_a_reopened_suggestion_open(self):
+        from unittest.mock import patch
+
+        from app.extensions import db
+        from app.models import TodoSuggestion
+
+        from app.config import config as config_map
+
+        with patch.object(config_map["development"], "SQLALCHEMY_DATABASE_URI", "sqlite://"):
+            app = create_app("development")
+        app.config.update(TESTING=True, WTF_CSRF_ENABLED=False)
+        with app.app_context():
+            db.create_all()
+            try:
+                item = TodoSuggestion(name="n", suggestion="s", status="open")
+                db.session.add(item)
+                db.session.commit()
+                with patch.object(main_routes, "is_todo_admin", return_value=True):
+                    resp = app.test_client().post(
+                        f"/todo/{item.id}/status",
+                        data={"status": "done", "note_only": "1", "completion_note": "x"})
+                self.assertEqual(resp.status_code, 302)
+                db.session.refresh(item)
+                self.assertEqual(item.status, "open")
+                self.assertIsNone(item.completed_at)
+                self.assertFalse(item.completion_note)
+            finally:
+                db.session.remove()
+                db.drop_all()

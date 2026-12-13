@@ -530,10 +530,19 @@ snippet are in `ARCHITECTURE.md`. Rules that matter when editing it:
   not widen this to other routes or put `*` in the list.
 - **`test.html` and `dosage_embed.html` share `dosage_calculator.js`**, so an
   element ID added to one must be added to the other (a test fails otherwise).
+  The one exception is `#dosage-strength`, which only the embed has.
 - **The comparison chart is descriptive, never dosing.** It places the
   result among published measurements (`_reference_distribution()` in
   `app/dosage/service.py`); do not add dose thresholds or "effects" bands to
   it, and do not plot range-only rows as midpoints.
+- **The strength scale is the only part that turns milligrams into an
+  experience, and it is on the embed only.** Novel Health asked for "How
+  strong might this feel?" on 2026-12-09: levels 1 (microdose) to 10 (the
+  strong end of common use), plus 11 (likely unpleasant). The cut-offs and
+  wording are in `STRENGTH_SCALE` in `app/dosage/service.py`, and
+  `dosage_calculator.js` only draws them. `/test` has no `#dosage-strength`,
+  so the script skips the card there. Keep it that way unless the owner asks
+  otherwise.
 - **The full data table has two pages, one partial.** `/test/data` (Dikarya
   shell) and `/test/embed/data` (Novel Health look, linked from the embed and
   opened in a new tab, so it keeps `X-Frame-Options: DENY`) both render
@@ -779,10 +788,15 @@ When a new CLI version is published:
   `tree_metadata.json` records `bootstrap_cutoff`. The replay behind the
   default is in `ops/raxml/README.md`.
 - **Long tree runs leave identical sequences out and add them back.**
-  `run_tree_builder` hands RAxML-NG, the advanced IQ-TREE method and MrBayes
+  `run_tree_builder` hands RAxML-NG and the advanced IQ-TREE method
   (`COLLAPSE_METHODS` in `app/services/identical_sequences.py`) an alignment
-  with one record per group of identical sequences (exact match after
-  upper-casing, as RAxML-NG and `validate_pipeline_outputs` test). The
+  with one record per group of rows identical over the *trimmed* alignment
+  (exact match after upper-casing, as RAxML-NG and `validate_pipeline_outputs`
+  test; recorded as `basis: "trimmed_alignment"`). **MrBayes is not collapsed
+  (since 2026-12-13)**: a posterior on the reduced taxon set is not the
+  full-set posterior, so re-added tips would sit under clade probabilities they
+  never took part in. Do not add it back for speed; MrBayes jobs collapsed
+  before that date stay readable. The
   builders never see the full set. Afterwards, each group goes back onto
   `tree_original.newick` and the TBE tree as a zero-length polytomy with no
   support label, edited as text by `tree_io.expand_newick_tips`, and the stored
@@ -791,9 +805,9 @@ When a new CLI version is published:
   roots on it before the others are re-added. The collapse is skipped (the job
   runs exactly as before) when two records share a name, when fewer than 4
   distinct sequences would remain, or when the outgroup does not name exactly
-  one record. The raw builder files (`raxml_run.*`, `iqtree_run.*`, the
-  MrBayes `.nex.*` files and `sequence_names.tsv`) cover only the kept
-  records. `tree_metadata.json["identical_sequences"]` lists each group.
+  one record. The raw builder files (`raxml_run.*`, `iqtree_run.*`, and for
+  older collapsed MrBayes jobs the `.nex.*` files and `sequence_names.tsv`)
+  cover only the kept records. `tree_metadata.json["identical_sequences"]` lists each group.
 - **Link previews (Open Graph) for `/job/<id>/view` are server-rendered.**
   `app/services/social_preview_service.py` supplies the page `<title>`
   ("<Genus> phylogenetic tree — Dikarya", else "Phylogenetic tree — Dikarya"),
@@ -916,8 +930,10 @@ When a new CLI version is published:
   viewer itself loads `/download/tree/newick` and matches tips by name, so a
   server-side default would break it. The labelled Original Newick is edited
   as text by `tree_io.relabel_newick_text()`, touching only the type tips'
-  labels -- a Biopython round trip rounds every support value to two decimals,
-  and that download promises the builder's own file.
+  labels -- a Biopython round trip re-formats every branch length and support
+  value (support is written with `%s` since 2026-12-13, so it is no longer
+  rounded, but the text still changes), and that download promises the
+  builder's own file.
 - **The "closest type specimen" callout compares only type tips already in the
   tree.** `app/services/closest_type_service.py` (served by
   `/api/job/<id>/closest-type`, shown in `#notice-closest-type`) computes
@@ -925,6 +941,50 @@ When a new CLI version is published:
   rows hold an unambiguous base. It is not the BLAST `identity` in
   `sequence_metadata`, and it reads tree state without ever creating or saving
   it.
+- **Tip record cards and the map (added 2026-12-12) resolve references on the
+  server only.** `app/services/tip_record_service.py` works out which
+  `inat:N` / `mo:N` / `gb:ACC` records each input header names
+  (`tip_refs_for_job()`, the same header/metadata walk as
+  `type_specimens_for_job()`, through `extract_mycomap_observation_references()`
+  and `record_accession()` with the compact-MO provenance rule), and the viewer
+  gets the result as `window.TIP_RECORD_REFS`. There is deliberately **no JS
+  copy of the label patterns**; do not add one. The cards come from
+  `GET /api/job/<id>/tip-records`, which resolves only the job's own references
+  (never an id from the request), spends at most `REQUEST_BUDGET_SECONDS` (8 s)
+  per call, returns the rest as `pending`, and is polled by the viewer. It is
+  fetched on the first hover or when the map opens -- never during page load,
+  which keeps it off the `render()` -> `settleLayoutNow()` path.
+  - Fetchers: iNaturalist v2 through the shared iNat pacer
+    (`_take_inat_slot`), Mushroom Observer API2 (`detail=high`), GenBank through
+    `fetch_annotation_records()` with the MycoMap curated name overriding
+    GenBank's. `_parse_genbank_xml()` now also returns `references`.
+  - Cache: one JSON file per record under `Config.TIP_RECORD_CACHE_DIR`
+    (`cache/tip_records`, tree:dikarya 2775), shared by every job: 7 days for
+    iNat/MO, 90 for GenBank, 1 for not-found. A stale card is served while its
+    refresh fails. Bump `CARD_VERSION` when the card shape changes.
+  - The browser loads photos directly, so `photo.url` is kept only for
+    `PHOTO_HOSTS`. Cards are built with `createElement`/`textContent`
+    (`app/static/js/tree_tip_records.js`); record text never goes through
+    `innerHTML`. The card is an HTML element outside the SVG, so exports never
+    contain it.
+  - An obscured iNaturalist point (randomised by iNat) or a Mushroom Observer
+    point taken from its location box is always flagged (`obscured` /
+    `approximate` with `accuracy_m`), drawn as a hollow ring on the map, and
+    labelled in the card. Never present one as an exact collection site.
+  - The map (`app/static/js/tree_map_view.js`) is MapLibre GL JS 5.24.1,
+    vendored (`static/vendor/maplibre-gl-5.24.1.*`, hashes in
+    `VENDORED_HASHES.txt`) and loaded only when the map opens, on OpenFreeMap
+    tiles (positron/dark, no key). It sits in `#tree-split` beside the tree
+    (below it on narrow screens); open state and width are localStorage
+    preferences, not tree state. A map left open restores the split before the
+    first render so the tree is fitted once. A pin is coloured by its source
+    (iNat green, MO purple, GenBank blue) unless any mapped tip is in a colour
+    group; then pins follow the groups and ungrouped ones are grey, because the
+    group palette reuses those hues. The key lists only what is on the map.
+    `M` toggles it; the node menu has
+    "Show record card", "Show on map" and "Show clade on map"; a tip's
+    "Show on map" maps the whole selection when the tip is part of a
+    multi-tip one, like Prune and Copy.
 - **phylotree's built-in "Reroot on this node" stays off (`'reroot': false`).**
   It rerooted only the browser's copy, so every clade on the new root path
   hashed to a stable ID the server's tree lacks and Rotate failed with "Unknown
@@ -1048,9 +1108,15 @@ When a new CLI version is published:
   written by Biopython's TAXLABELS writer and do not parse, and
   `tree_pruned.nexus` exists for only ~5% of the jobs that have a
   `tree_pruned.newick`, so the old code also served the *unpruned* tree under
-  the current tree's name. The Newick beside it is the source of truth; the
-  stored NEXUS is used only when it is valid and no older. Nothing is written
-  back, so this stays clear of `tree_state` locking and the undo snapshot.
+  the current tree's name. The Newick beside it is the source of truth: the
+  `tree_pruned` NEXUS is always regenerated from it, and a stored
+  `tree_original.nexus` is used only when it is valid and no older (the MrBayes
+  `con.tre` copy carries annotations the writer does not reproduce). The
+  `[&R]`/`[&U]` flag comes from `job_tree_is_rooted()` (the viewer's
+  `root_mode`/`is_midpoint_rooted`, else a bifurcating root), never from
+  Biopython's `tree.rooted`, which flipped with edit history. Nothing is
+  written back, so this stays clear of `tree_state` locking and the undo
+  snapshot.
 - **A format that genuinely cannot hold a label must ship the key.** MrBayes is
   the only one: a NEXUS matrix label is whitespace-delimited, so the run uses
   `SEQnnnnnn` ids from `sanitize_fasta_headers()`. The download bundles

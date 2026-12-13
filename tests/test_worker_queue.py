@@ -133,3 +133,27 @@ class VoucherSyncQueueTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_running_ahead_reads_the_started_registry_without_cleanup():
+    """get_job_ids() defaults to cleanup=True in RQ 2.x, which runs expired-job
+    handling (failure callbacks, retries) from inside a Gunicorn status poll.
+    The status page must only read: live (unexpired) entries, no cleanup."""
+    from unittest.mock import MagicMock, patch as _patch
+
+    from rq.registry import StartedJobRegistry
+
+    from app.workers import queue as queue_module
+
+    conn = MagicMock()
+    conn.zrangebyscore.return_value = [b"job-a:exec-1", b"job-b:exec-2"]
+    fetched = [MagicMock(started_at=None), None]
+    with _patch.object(StartedJobRegistry, "cleanup") as cleanup, _patch.object(
+        queue_module.RqJob, "fetch_many", return_value=fetched,
+    ) as fetch_many:
+        result = queue_module._running_ahead(conn, "phylo_bulk")
+    cleanup.assert_not_called()
+    key, low, high = conn.zrangebyscore.call_args.args
+    assert key == "rq:wip:phylo_bulk" and high == "+inf" and low > 0
+    assert fetch_many.call_args.args[0] == ["job-a", "job-b"]
+    assert result["running"] == 1

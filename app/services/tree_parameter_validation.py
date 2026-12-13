@@ -53,7 +53,22 @@ def submitted_tree_count_error(params, submitted_count=None):
     # Match the worker: omitted/unknown modes mean auto, and BLAST only
     # augments a single query. Multi-record counts are already final here.
     if count == 1 and str(params.get("blast_mode") or "auto").strip().lower() != "off":
-        return None
+        # ...unless several were submitted and dedup left one: BLASTing that
+        # one is not what the user asked for, so the worker refuses it too
+        # (dedup_left_single_query_error in app/workers/tasks.py).
+        recorded = params.get("submitted_record_count")
+        submitted = max(
+            value for value in (submitted_count, recorded, 0)
+            if isinstance(value, int) and not isinstance(value, bool)
+        )
+        if submitted <= 1:
+            return None
+        return (
+            f"All {submitted} submitted sequences were duplicates of "
+            "one another, so only one sequence is left to build a tree from. "
+            "Add sequences from other collections, or submit just one sequence "
+            "to search for relatives with BLAST."
+        )
     return tree_sequence_count_error(params.get("tree_method"), count, submitted_count)
 
 

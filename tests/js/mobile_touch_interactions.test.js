@@ -62,7 +62,11 @@ function loadViewer() {
         CustomEvent: function (type, init) { this.type = type; this.detail = init?.detail; },
         addEventListener(type, fn) { windowListeners.set('window:' + type + ':' + fn, { type, fn }); },
         removeEventListener(type, fn) { windowListeners.delete('window:' + type + ':' + fn); },
-        d3v7: { select() { return { datum() { return null; } }; } }
+        d3v7: {
+            select() { return { datum() { return null; } }; },
+            // Alan 12/10/26 - zoomCamera reads the live camera to anchor the button zoom.
+            zoomTransform(node) { return node?.__zoom || { k: 1, x: 0, y: 0 }; }
+        }
     };
     const ctx = vm.createContext(sandbox);
     ctx.window = ctx; ctx.self = ctx; ctx.globalThis = ctx;
@@ -181,12 +185,34 @@ assert.strictEqual(viewer.stepHorizontalPercent(-1), 100, 'and back again');
 
 // Alan 8/28/26 - Programmatic buttons must use the same camera callback as pinch without
 // changing figure spacing; reciprocal button factors restore the original scale.
+// Alan 12/10/26 - Buttons now set the camera through set_camera, anchored on the visible
+// top-left of the tree, instead of zoom_by about the pane's middle; the record is the scale.
 const cameraFactors = [];
-viewer.tree = { display: { zoom_by(factor) { cameraFactors.push(factor); return true; } } };
+const cameraSvg = {
+    __zoom: { k: 1, x: 0, y: 0 },
+    getBoundingClientRect() { return { left: 0, top: 0, right: 390, bottom: 700, width: 390, height: 700 }; },
+    querySelector() {
+        return {
+            getBoundingClientRect() { return { left: 10, top: 20, width: 100, height: 100 }; },
+            getBBox() { return { x: 0, y: 0, width: 300, height: 5000 }; }
+        };
+    }
+};
+const containerQuerySelector = viewer.container.querySelector;
+viewer.container.querySelector = (selector) => (selector === 'svg' ? cameraSvg
+    : selector === 'svg .phylotree-container' ? cameraSvg.querySelector()
+        : containerQuerySelector.call(viewer.container, selector));
+viewer.cachedZoomNode = cameraSvg;
+viewer.tree = { display: { set_camera(k, x, y) {
+    cameraFactors.push(k / cameraSvg.__zoom.k); cameraSvg.__zoom = { k, x, y }; return true;
+} } };
 const spacingBeforeCamera = JSON.stringify(viewer.spacingState);
 assert.ok(viewer.zoomCamera(1.25), 'zoom + reaches the shared D3 camera API');
 assert.ok(viewer.zoomCamera(1 / 1.25), 'zoom - reaches the shared D3 camera API');
-assert.deepStrictEqual(cameraFactors, [1.25, 0.8], 'camera receives reciprocal scale factors in order');
+assert.deepStrictEqual(cameraFactors.map(f => Math.round(f * 1e9) / 1e9), [1.25, 0.8],
+    'camera receives reciprocal scale factors in order');
+assert.ok(Math.abs(cameraSvg.__zoom.x) < 1e-9 && Math.abs(cameraSvg.__zoom.y) < 1e-9,
+    'zooming in and back out about the tree corner returns the camera to where it was');
 assert.ok(Math.abs(cameraFactors.reduce((scale, factor) => scale * factor, 1) - 1) < 1e-12,
     'zoom in followed by zoom out returns to the original camera scale');
 assert.strictEqual(JSON.stringify(viewer.spacingState), spacingBeforeCamera,

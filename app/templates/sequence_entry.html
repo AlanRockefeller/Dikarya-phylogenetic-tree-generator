@@ -406,7 +406,7 @@
         align-items: center;
         display: grid;
         gap: 12px;
-        grid-template-columns: 26px 22px minmax(0, 1fr) auto 22px;
+        grid-template-columns: 26px 22px minmax(0, 1fr) auto 22px 22px;
         padding: 7px 28px;
     }
 
@@ -511,6 +511,33 @@
         color: #e36c5a;
     }
 
+    /* Alan 12/10/26 - Type-material badge and the per-sequence "find type sequences" button. */
+    /* The same gold superscript T the tree viewer puts on type tips; first, so it is never clipped. */
+    .queue-type {
+        color: var(--journal-gold);
+        font-family: var(--sans);
+        font-size: 10px;
+        font-weight: 700;
+        margin-right: 3px;
+        vertical-align: super;
+    }
+
+    .queue-find-types {
+        color: var(--text-mute);
+        font-size: 12px;
+        line-height: 1;
+        opacity: .55;
+    }
+
+    .queue-row:hover .queue-find-types,
+    .queue-find-types:focus-visible {
+        opacity: 1;
+    }
+
+    .queue-find-types:hover {
+        color: var(--journal-gold);
+    }
+
     .queue-footer {
         border-top: 1px solid var(--line-gold);
         padding: 16px;
@@ -578,7 +605,7 @@
     @media (max-width: 640px) {
         .queue-row {
             gap: 8px;
-            grid-template-columns: 22px 20px minmax(0, 1fr) auto 22px;
+            grid-template-columns: 22px 20px minmax(0, 1fr) auto 22px 22px;
             padding: 7px 12px;
         }
 
@@ -1149,6 +1176,18 @@
                     </div>
                 </div>
 
+                <label for="blast_type_only" class="flex items-start gap-2 text-sm text-gray-700 dark:text-gray-200 cursor-pointer">
+                    <input type="checkbox" id="blast_type_only"
+                        class="mt-0.5 w-4 h-4 shrink-0 rounded border-gray-300 text-journal-gold focus:ring-journal-gold">
+                    <span>
+                        <strong>Type material only</strong>
+                        <span class="block text-xs text-gray-500 dark:text-gray-400 mt-0.5">
+                            Search only sequences GenBank marks as coming from type specimens (holotypes,
+                            ex-types and so on). Lower Min Identity to reach the types of related species.
+                        </span>
+                    </span>
+                </label>
+
                 <div class="flex flex-wrap gap-3">
                     <button id="blast_btn" type="button" data-active-style="outline" class="btn w-full" disabled>
                         <i class="fas fa-search mr-2"></i> NCBI BLAST
@@ -1352,7 +1391,7 @@
                     </button>
                 </div>
                 <div class="pipeline-summary">
-                    Pipeline: <strong>MAFFT</strong> → <strong>IQ-TREE (5 iterations)</strong> · <strong>GTR+G</strong> · <strong>1000 SH-aLRT</strong> · midpoint root
+                    Pipeline: <strong>MAFFT</strong> → <strong>IQ-TREE (5 iterations)</strong> · <strong>GTR+G</strong> · <strong>1000 SH-aLRT</strong> · <span id="quick_tree_rooting">midpoint root</span>
                 </div>
                 <div class="queue-tools">
                     <button id="clear_queue_btn" class="btn btn-small" disabled>
@@ -1366,7 +1405,7 @@
                         title="Open filter panel (requires MycoMap sequences with metrics)">
                         <i class="fas fa-filter mr-1"></i> Filter
                     </button>
-                    <span id="queue-remove-hint" class="text-xs hidden">Click × to remove</span>
+                    <span id="queue-remove-hint" class="text-xs hidden">Tick a box to root on that sequence · × removes</span>
                 </div>
                 <p id="filter-hint" class="text-xs mt-3">
                         Import MycoMap results to enable filtering by query coverage, subject coverage, and identity.
@@ -1476,7 +1515,7 @@
         </div>
 
         <!-- ITS Region -->
-        <div>
+        <div id="its_region_block">
             <label for="its_region" class="block text-sm font-medium text-gray-700 dark:text-gray-200 mb-2">
                 ITS Region
             </label>
@@ -2606,13 +2645,17 @@
                         <span class="queue-index">${String(idx + 1).padStart(2, '0')}</span>
                         <input type="checkbox" class="outgroup-checkbox" ${isOutgroup ? 'checked' : ''}
                             onchange="setOutgroupFromQueue(${idx}, this.checked)"
-                            title="Use as outgroup">
+                            title="Outgroup: root the tree on this sequence"
+                            aria-label="Outgroup: root the tree on ${escapeHtml(name)}">
                         <div class="queue-name">
-                            <span class="queue-accession" title="${escapeHtml(name)}">${escapeHtml(name)}</span>
+                            ${seq.type_status ? `<span class="queue-type" title="Type material: ${escapeHtml(seq.type_status)}" aria-label="Type material: ${escapeHtml(seq.type_status)}">T</span>` : ''}<span class="queue-accession" title="${escapeHtml(name)}${seq.type_status ? ` (${escapeHtml(seq.type_status)})` : ''}">${escapeHtml(name)}</span>
                             ${organism ? `<span class="queue-species">${escapeHtml(organism)}</span>` : ''}
                             ${location ? `<span class="queue-location">${escapeHtml(location)}</span>` : ''}
                         </div>
                         <span class="queue-length">${length}<span>bp</span></span>
+                        <button type="button" onclick="findTypeSequencesFor(${idx})" class="queue-find-types"
+                            title="Find type sequences close to this one (NCBI BLAST, type material only)"
+                            aria-label="Find type sequences close to this one"><i class="fas fa-certificate" aria-hidden="true"></i></button>
                         <button onclick="removeSequence(${idx})" class="queue-remove" title="Remove">×</button>
                     </li>
                 `;
@@ -2625,6 +2668,11 @@
             document.getElementById('tree_method').value === 'raxml') {
             populateOutgroupDropdown();
         }
+
+        // Alan 12/10/26 - Guarded like populateOutgroupDropdown above: test harnesses lift this
+        // function out of the page on its own. After the dropdown, which can auto-select an
+        // "outgroup"-labelled record, so the label never says midpoint while one is set.
+        if (typeof refreshQuickTreeRooting === 'function') refreshQuickTreeRooting();
 
         // Alan 5/8/26 - Make the MycoMap filter discoverable by surfacing when it can be used.
         // Update the footer hint and button state so users can see how many metric-bearing hits are in the queue.
@@ -2728,7 +2776,6 @@
         const sequence = String(seq?.sequence || '').replace(/\s+/g, '').toUpperCase();
         const keys = [];
         const source = String(seq?.source || '').toLowerCase();
-        const preserveMycomapNcbiHit = source === 'mycomap' && seq?.hit_source === 'ncbi';
         const explicitLocation = seq?.location || seq?.mycomap_location || '';
         const location = explicitLocation
             ? normalizeDedupLocation(explicitLocation, true)
@@ -2741,10 +2788,12 @@
         //
         // The SAME sequence from a DIFFERENT place is a separate collection and stays a
         // separate tip, so this requires a matching normalized location and is not
-        // emitted at all when the location is unknown. It is an ADDITIONAL key rather
-        // than a relaxation of the NCBI-hit exemption below, which still governs how
-        // these records compare against non-MycoMap ones -- there is no accession to
-        // merge into there, so a match would silently drop the record instead.
+        // emitted at all when the location is unknown.
+        //
+        // Alan 12/13/26 - Two different GenBank accessions with the same sequence and
+        // place are still usually two collections, so a match on this key only counts
+        // when one side is a RefSeq NR_ record -- RefSeq's copy of a GenBank type
+        // record, i.e. the same specimen twice. See queueKeyMatchAllowed().
         if (source === 'mycomap' && sequence && location) {
             keys.push(`mycomap-identical-sequence-location\u0000${sequence}\u0000${location}`);
         }
@@ -2769,14 +2818,17 @@
                 keys.push(`mycomap-record\u0000${id.toLocaleUpperCase()}`);
             });
         }
-        if (location && !preserveMycomapNcbiHit) {
-            keys.push(`sequence-location\u0000${sequence}\u0000${location}`);
-        } else {
-            keys.push(`exact-record\u0000${String(seq?.name || '')}\u0000${sequence}`);
-        }
-        const firstToken = String(seq?.name || '').trim().split(/\s+/)[0] || '';
+        // Alan 12/13/26 - Outside the MycoMap record rules above, a record is a
+        // duplicate only when its whole label and sequence match one already queued
+        // (and, when both carry one, its location). This used to be "same sequence +
+        // same location", which dropped a second collection of the same species from
+        // the same state -- a different iNat observation, a holotype -- because its
+        // ITS happened to be identical. Identical DNA is not the same collection.
+        // Records of one observation under different labels are left to the
+        // server's observation dedup, which compares provenance.
+        keys.push(`exact-record\u0000${String(seq?.name || '')}\u0000${sequence}\u0000${explicitLocation ? location : ''}`);
         const occurrence = Number(seq?.occurrence);
-        const occurrenceIdentifier = String(seq?.internal_id || firstToken).trim();
+        const occurrenceIdentifier = String(mycomapRecordId(seq)).trim();
         if (
             source === 'mycomap'
             && Number.isInteger(occurrence)
@@ -2792,7 +2844,15 @@
     function mycomapRecordId(seq) {
         const explicit = String(seq?.internal_id || '').trim();
         if (explicit) return explicit;
-        return String(seq?.name || '').trim().split(/\s+/)[0] || '';
+        const name = String(seq?.name || '').trim();
+        // Alan 12/13/26 - MycoMap project hits label Mushroom Observer records
+        // "MO #123456 <taxon> <place>". The first word of that is "MO" for every one
+        // of them, so every MO hit after the first was folded into the first as "the
+        // same record" -- keeping the first one's label with the other's DNA. The
+        // whole "MO #123456" is the id, and it is still a literal prefix of the label.
+        const moObservation = name.match(/^MO\s*#\s*\d+/i);
+        if (moObservation) return moObservation[0];
+        return name.split(/\s+/)[0] || '';
     }
 
     // Alan 9/6/26 - Every accession a queued record answers to: the one it is named
@@ -2819,6 +2879,21 @@
     // record should be named after even when an ordinary accession arrived first.
     function isTypeSequenceId(id) {
         return /^NR_/i.test(String(id || '').trim());
+    }
+
+    // Whether a key match really makes `incoming` a duplicate of `existing`. Only the
+    // identical-sequence-and-place key needs a second look: it may fold a RefSeq NR_
+    // copy into the GenBank record it copies, never two ordinary accessions.
+    // A group already holding an NR_ record and one ordinary accession must not take a
+    // second ordinary accession through that NR_ record: that would merge two collections.
+    function queueKeyMatchAllowed(key, existing, incoming) {
+        if (!key.startsWith('mycomap-identical-sequence-location\u0000')) return true;
+        const ids = mycomapRecordIds(existing).concat([mycomapRecordId(incoming)]).filter(Boolean);
+        if (!ids.some(isTypeSequenceId)) return false;
+        const ordinary = new Set(ids
+            .filter(id => !isTypeSequenceId(id))
+            .map(id => String(id).trim().toLocaleUpperCase().replace(/\.\d+$/, '')));
+        return ordinary.size <= 1;
     }
 
     function stripLeadingRecordId(name, id) {
@@ -2857,10 +2932,21 @@
         // Alan 9/6/26 - When the two copies are the same record at different MycoMap trim
         // lengths, keep the longer read: it is the same sequence with more of the flanks
         // intact, and dropping it would hand the aligner fewer columns than we were given.
-        const longestSequence = [String(existing.sequence || ''), String(incoming.sequence || '')]
-            .reduce((longest, candidate) => (candidate.length > longest.length ? candidate : longest));
-        if (longestSequence.length > String(base.sequence || '').length) {
-            base.sequence = longestSequence;
+        const longestRecord = String(incoming.sequence || '').length > String(existing.sequence || '').length
+            ? incoming
+            : existing;
+        if (String(longestRecord.sequence || '').length > String(base.sequence || '').length) {
+            base.sequence = String(longestRecord.sequence || '');
+            // Alan 12/13/26 - BLAST identity and coverage describe one alignment of
+            // one sequence; keep them with the sequence they were measured on rather
+            // than leaving the shorter read's numbers on the longer read.
+            ['identity', 'query_cover', 'subject_cover', 'blast_metrics_available'].forEach(field => {
+                if (Object.prototype.hasOwnProperty.call(longestRecord, field)) {
+                    base[field] = longestRecord[field];
+                } else {
+                    delete base[field];
+                }
+            });
         }
 
         base.dedup_primary_id = primaryId;
@@ -2905,6 +2991,7 @@
                 || (existing?.merged_ids || []).some(
                     id => String(id).toLocaleUpperCase() === incomingId.toLocaleUpperCase()));
         if (sameRecord) return 'same_record_refetched';
+        if (String(existing?.name || '') === String(incoming?.name || '')) return 'already_queued';
         const a = String(existing?.sequence || '').toUpperCase();
         const b = String(incoming?.sequence || '').toUpperCase();
         if (a && b && a === b) return 'identical_sequence_same_location';
@@ -2933,7 +3020,8 @@
             seq.sequence = String(seq.sequence || '');
             const dedupKeys = sequenceDedupKeys(seq);
             const matchedKey = removeDuplicates
-                ? dedupKeys.find(key => keyToIndex.has(key))
+                ? dedupKeys.find(key => keyToIndex.has(key)
+                    && queueKeyMatchAllowed(key, sequenceQueue[keyToIndex.get(key)], seq))
                 : undefined;
 
             if (matchedKey !== undefined) {
@@ -2951,7 +3039,13 @@
                     const merged = collapseIdenticalMycomapRecord(existing, seq);
                     if (merged.name !== previousName) lastCollapsedDuplicateCount++;
                     sequenceQueue[index] = merged;
-                    // The merged label changes the record's exact-record key.
+                    // The merged label changes the record's exact-record key, and a
+                    // longer read changes its sequence keys. Drop every key the slot
+                    // held before re-indexing it, so a stale key cannot fold a later
+                    // record into a merge that no longer holds that sequence.
+                    for (const [key, keyIndex] of keyToIndex) {
+                        if (keyIndex === index) keyToIndex.delete(key);
+                    }
                     rememberKeys(merged, index);
                     // A type-sequence takeover renames the kept tip and a trim merge can
                     // lengthen it, so report what the tree actually ends up carrying.
@@ -2970,6 +3064,66 @@
         return added;
     }
 
+    // Alan 12/10/26 - Search NCBI's type material for the sequences closest to one queued
+    // sequence (pasted, uploaded or imported) and add them to the queue. Uses the NCBI
+    // panel's Min Identity and Max Results, and leaves the sequence of interest alone.
+    // Bumped by clearQueue(), so a type search that was running when the queue was
+    // cleared does not refill it.
+    let queueClearGeneration = 0;
+
+    async function findTypeSequencesFor(index) {
+        const entry = sequenceQueue[index];
+        const sequence = String(entry?.sequence || '').replace(/[\s-]+/g, '');
+        if (!sequence) return;
+        if (blastRunning) {
+            showStatus('A BLAST search is already running. Please wait for it to finish.', 'info');
+            return;
+        }
+        const minIdentity = document.getElementById('blast_min_identity').value;
+        const maxSequences = document.getElementById('blast_max_sequences').value;
+        const clearGeneration = queueClearGeneration;
+        blastRunning = true;
+        updateBlastButtonState();
+        updateAddSequencesButtonState();
+        showStatus(`Searching NCBI type material for sequences close to ${entry.name || 'this sequence'}... This may take a minute.`, 'info');
+        try {
+            const csrfToken = document.querySelector('meta[name="csrf-token"]').getAttribute('content');
+            const resp = await fetchInBackground('/api/blast', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json', 'X-CSRFToken': csrfToken},
+                body: JSON.stringify({
+                    query: sequence, min_identity: minIdentity, max_sequences: maxSequences,
+                    type_material_only: true
+                })
+            });
+            const data = await resp.json();
+            if (data?.status === 'pending') {
+                throw Object.assign(new Error('NCBI is still working on this search. Click the same button again in a minute to collect the results.'),
+                    {expected: true, blastPending: true});
+            }
+            if (!resp.ok) throw httpError(resp, data.error || 'Type-material BLAST failed');
+            if (clearGeneration !== queueClearGeneration) {
+                showStatus('The queue was cleared while the type-material search ran, so its results were not added.', 'info');
+                return;
+            }
+            const found = (data.sequences || []).length;
+            const added = addSequences(data.sequences || []);
+            if (!found) {
+                showStatus(`No type sequences at ${minIdentity}% identity or more. Lower Min Identity in the NCBI BLAST panel to widen the search.`, 'warning');
+            } else {
+                showStatus(`${data.message}. Added ${added} new sequence${added === 1 ? '' : 's'} to the queue`
+                    + (added < found ? ` (${found - added} already there)` : '') + '.', 'success');
+            }
+        } catch (e) {
+            reportWorkflowFailure('tree_builder.type_material_blast', e);
+            showStatus(e.blastPending ? e.message : `Type-material BLAST error: ${e.message}`, e.blastPending ? 'info' : 'error');
+        } finally {
+            blastRunning = false;
+            updateBlastButtonState();
+            updateAddSequencesButtonState();
+        }
+    }
+
     function removeSequence(index) {
         sequenceQueue.splice(index, 1);
         updateQueueDisplay();
@@ -2983,12 +3137,36 @@
         selectedQueueOutgroup = '';
         // A MycoMap BLAST's deferred NCBI hits must not refill the cleared queue.
         mycomapNcbiCollection++;
+        // Nor may a running type-material search.
+        queueClearGeneration++;
+        // Alan 12/12/26 - Nor may its MycoMap result URL describe whatever is queued next.
+        lastMycomapBlastUrl = '';
         updateQueueDisplay();
     }
 
     function getSelectedOutgroupName() {
         const select = document.getElementById('outgroup_select');
         return (select && select.value) || selectedQueueOutgroup || '';
+    }
+
+    // Alan 12/10/26 - The outgroup as the exact FASTA header the server will see. The
+    // queue name alone can differ from it (the organism is appended to some headers),
+    // and the server matches the whole header or its first word, never a guess.
+    function outgroupForPayload() {
+        const name = getSelectedOutgroupName();
+        if (!name) return null;
+        const item = sequenceQueue.find(seq => seq.name === name);
+        return item ? buildFastaHeaderFromQueueItem(item) : name;
+    }
+
+    // Alan 12/10/26 - Say on the Quick Tree pipeline line how the tree will be rooted.
+    function refreshQuickTreeRooting() {
+        const el = document.getElementById('quick_tree_rooting');
+        if (!el) return;
+        const name = getSelectedOutgroupName();
+        const shortName = name.length > 28 ? `${name.slice(0, 27).trim()}…` : name;
+        el.textContent = name ? `rooted on ${shortName}` : 'midpoint root';
+        el.title = name ? `Outgroup: ${name}` : 'No outgroup ticked in the queue: the tree is midpoint-rooted';
     }
 
     function setOutgroupFromQueue(index, checked) {
@@ -3388,7 +3566,14 @@
         return JSON.stringify([pasteBlastQuery(config.input.value, source),
             document.getElementById(`${source}_min_identity`).value,
             document.getElementById(`${source}_max_sequences`).value,
-            source === 'mycomap_blast' ? mycomapProjectEntries() : []]);
+            source === 'mycomap_blast' ? mycomapProjectEntries() : [],
+            // Alan 12/10/26 - A type-material search is a different search to resume.
+            isTypeOnlyBlast(source)]);
+    }
+
+    // Alan 12/10/26 - Whether the NCBI panel's "Type material only" box is ticked.
+    function isTypeOnlyBlast(source) {
+        return source === 'blast' && Boolean(document.getElementById('blast_type_only')?.checked);
     }
 
     async function refreshMycomapAvailability() {
@@ -3447,7 +3632,9 @@
             showStatus(`List at most ${MAX_MYCOMAP_PROJECTS} MycoMap projects.`, 'error');
             return;
         }
-        const label = projects.length ? 'MycoMap Project BLAST' : config.label;
+        const typeOnly = isTypeOnlyBlast(source);
+        const label = projects.length ? 'MycoMap Project BLAST'
+            : (typeOnly ? 'NCBI type-material BLAST' : config.label);
         if (source === 'mycomap_blast' && !projects.length && !mycomapSearchAvailable) {
             showStatus('MycoMap BLAST is temporarily unavailable. Use NCBI BLAST while access is restored.', 'warning');
             return;
@@ -3470,12 +3657,13 @@
         config.button.innerHTML = '<i class="fas fa-spinner fa-spin mr-2"></i> Searching...';
         showStatus(projects.length
             ? `Running ${label} search... A project's first search downloads its sequences and can take a minute or two.`
-            : `Running ${config.label} search... This may take a minute.`, 'info');
+            : `Running ${label} search... This may take a minute.`, 'info');
 
         try {
             const csrfToken = document.querySelector('meta[name="csrf-token"]').getAttribute('content');
             const body = { query, min_identity: minIdentity, max_sequences: maxSequences };
             if (projects.length) body.projects = projects;
+            if (typeOnly) body.type_material_only = true;
             const resp = await fetchInBackground(projects.length ? '/api/mycomap/project-blast' : config.endpoint, {
                 method: 'POST',
                 headers: {
@@ -3509,7 +3697,32 @@
             markBlastQueryInQueue(text, source, queryRecord);
             const warnings = Array.isArray(data.warnings)
                 ? data.warnings.filter(warning => typeof warning === 'string') : [];
-            showStatus((projects.length && data.message ? `${data.message} ` : `${label} complete! `) +
+            // Alan 12/12/26 - A searched accession that is neither among the hits nor
+            // fetchable from GenBank is not in the tree; say so and keep the input.
+            const queryAccession = blastQueryAccession(text, source);
+            const queryMissing = !queryRecord && !!queryAccession
+                && !sequenceQueue.some(seq => sameGenBankAccession(queryAccession, recordAccessionWord(seq)));
+            if (queryMissing) {
+                warnings.push(`The searched accession ${queryAccession} could not be fetched from GenBank, ` +
+                    'so it is not in the queue and no sequence of interest is set. Check it and search again.');
+            }
+            // Alan 12/12/26 - A newer MycoMap search takes over the queue: a previous
+            // search's NCBI half still being collected must not land under this one.
+            if (source === 'mycomap_blast' && mycomapNcbiPendingCollection
+                && !(!projects.length && data.ncbi_pending && data.ncbi_result_id)) {
+                mycomapNcbiCollection++;
+                mycomapNcbiPendingCollection = 0;
+                warnings.push('The previous MycoMap search\'s NCBI results will no longer be added; run it again to collect them.');
+            }
+            // Alan 12/10/26 - A type search that finds nothing says how to widen it.
+            // Alan 12/13/26 - Count with result_count: a search by accession always
+            // returns the searched record, which is not a type hit unless it is one.
+            const typeHits = typeof data.result_count === 'number'
+                ? data.result_count : (data.sequences || []).length;
+            if (typeOnly && !typeHits) {
+                warnings.push(`No type sequences at ${minIdentity}% identity or more; try a lower Min Identity.`);
+            }
+            showStatus(((projects.length || typeOnly) && data.message ? `${data.message}. ` : `${label} complete! `) +
                 `Added ${added} new sequences to queue.` +
                 (warnings.length ? ` ${warnings.join(' ')}` : ''), warnings.length ? 'warning' : 'success');
             lastBlastQuery = query;
@@ -3525,9 +3738,9 @@
             }
 
             // Preserve anything typed during the search, and keep both inputs
-            // available for a retry when the search fails.
-            if (config.input.value.trim() === text) config.input.value = '';
-            if (pasteText !== null && sequenceTextInput.value === pasteText) {
+            // available for a retry when the search fails or its query is missing.
+            if (!queryMissing && config.input.value.trim() === text) config.input.value = '';
+            if (!queryMissing && pasteText !== null && sequenceTextInput.value === pasteText) {
                 sequenceTextInput.value = '';
             }
         } catch (e) {
@@ -3546,14 +3759,29 @@
     // has one, "BLAST Query" for a bare sequence, and the GenBank record for an
     // accession (unless the search already returned that accession as a hit).
     // Returns null when there is nothing to add; a failed lookup never fails the search.
+    // Alan 12/12/26 - A version the user typed (OR807397.1) names that version only;
+    // an unversioned accession matches any version of it.
+    function sameGenBankAccession(requested, candidate) {
+        const wanted = String(requested || '').trim().toUpperCase();
+        const found = String(candidate || '').trim().toUpperCase();
+        if (!wanted || !found) return false;
+        return /\.\d+$/.test(wanted) ? found === wanted : found.replace(/\.\d+$/, '') === wanted;
+    }
+    function recordAccessionWord(record) {
+        return String(record?.name || '').trim().split(/\s+/)[0];
+    }
+    // The accession a BLAST query names, or null for a sequence query.
+    function blastQueryAccession(text, source) {
+        const pasted = pasteBlastQuery(text, source);
+        return pasted && !pasted.startsWith('>') && isGenBankAccession(pasted) ? pasted : null;
+    }
+
     async function blastQueryRecord(text, source, hits) {
         const pasted = pasteBlastQuery(text, source);
         if (!pasted) return null;
         if (!pasted.startsWith('>') && isGenBankAccession(pasted)) {
-            const bare = acc => String(acc || '').toUpperCase().replace(/\.\d+$/, '');
-            const accession = bare(pasted);
             const alreadyHit = (Array.isArray(hits) ? hits : []).some(hit =>
-                bare(String(hit?.name || '').trim().split(/\s+/)[0]) === accession);
+                sameGenBankAccession(pasted, recordAccessionWord(hit)));
             if (alreadyHit) return null;
             try {
                 const csrfToken = document.querySelector('meta[name="csrf-token"]').getAttribute('content');
@@ -3604,12 +3832,14 @@
                 || sequenceQueue.find(sameSequence)
                 || sequenceQueue.find(seq => seq.name === queryRecord.name);
         } else if (pasted && !pasted.startsWith('>') && isGenBankAccession(pasted)) {
-            const bare = acc => String(acc || '').toUpperCase().replace(/\.\d+$/, '');
-            const accession = bare(pasted);
-            target = sequenceQueue.find(seq =>
-                bare(String(seq.name || '').trim().split(/\s+/)[0]) === accession);
+            target = sequenceQueue.find(seq => sameGenBankAccession(pasted, recordAccessionWord(seq)));
         }
-        if (!target) return;
+        // Alan 12/12/26 - The query is not in the queue (its GenBank record could not be
+        // fetched): an older search's flag would make the wrong tip the sequence of interest.
+        if (!target) {
+            sequenceQueue.forEach(seq => { delete seq.blast_query; });
+            return;
+        }
         sequenceQueue.forEach(seq => { if (seq !== target) delete seq.blast_query; });
         target.blast_query = true;
     }
@@ -3677,6 +3907,8 @@
         config.input.addEventListener('input', updateBlastButtonState);
         config.button.addEventListener('click', () => runBlastSearch(source));
     });
+    // Alan 12/10/26 - Ticking "Type material only" makes it a different search (button label).
+    document.getElementById('blast_type_only')?.addEventListener('change', updateBlastButtonState);
     updateBlastButtonState();
 
     // =========================================================================
@@ -3709,6 +3941,14 @@
             if (!sequence) {
                 const words = trimmed.slice(1).trim().split(/\s+/);
                 const last = words.pop() || '';
+                // Alan 12/12/26 - Same one-reading rule as the server's automatic repair:
+                // a '>' left in the name is several records flattened onto one line, and
+                // DNA just before the last word is a sequence pasted in blocks (or a short
+                // name word); neither says what the query is, so offer no BLAST.
+                if (words.some(word => word.includes('>'))
+                    || (words.length && /^[ACGTURYSWKMBDHVN?-]+$/i.test(words[words.length - 1]))) {
+                    return null;
+                }
                 if (words.length && last.length >= 30 && /^[ACGTURYSWKMBDHVN]+$/i.test(last)) {
                     sequence = last;
                     const query = `>${words.join(' ')}\n${last}`;
@@ -3717,6 +3957,10 @@
                     return last.length >= minLength && last.length <= maxLength ? query : null;
                 }
             }
+        } else if (/\n\s*\n/.test(trimmed)) {
+            // Alan 12/12/26 - Header-less DNA blocks separated by blank lines could be
+            // several sequences; the server's lone-sequence repair refuses them too.
+            return null;
         }
         const collapsed = sequence.replace(/\s+/g, '');
         const minLength = source === 'mycomap_blast' ? 50 : 20;
@@ -4209,7 +4453,11 @@
     // Alan 6/26/26 - Preserve MycoMap import filter diagnostics so tree Generation Details can explain excluded records.
     let importFilterDetails = {};
     function getMycomapBlastUrlForPayload() {
-        return sequenceQueue.some(seq => seq && seq.source === 'mycomap') ? lastMycomapBlastUrl : '';
+        // Alan 12/12/26 - Project BLAST hits are source 'mycomap' too but come from no
+        // MycoMap.org result, so they alone never carry a result URL (the server would
+        // schedule an NCBI follow-up against it).
+        return sequenceQueue.some(seq => seq && seq.source === 'mycomap' && !seq.mycomap_project)
+            ? lastMycomapBlastUrl : '';
     }
     function getInaturalistSourceUrlForPayload() {
         const urls = [...new Set(sequenceQueue
@@ -4320,12 +4568,21 @@
     let mycomapHitCountsPromise = null;
     let mycomapHitCountsTimer = null;
     const mycomapHitCountsEdited = new Set();
+    // Alan 12/12/26 - The link the edits above were made for. Edits are forgotten only
+    // when the link changes, not when its lookup starts: a count typed during the
+    // 500 ms debounce, or before Fetch starts the lookup early, is the user's to keep.
+    let mycomapHitCountsEditedUrl = '';
+    function forgetMycomapHitCountEditsUnless(url) {
+        if (url === mycomapHitCountsEditedUrl) return;
+        mycomapHitCountsEditedUrl = url;
+        mycomapHitCountsEdited.clear();
+    }
     [mycomapRefreshLocalLimitInput, mycomapRefreshNcbiLimitInput].forEach(input =>
         input?.addEventListener('input', () => mycomapHitCountsEdited.add(input)));
     function prefillMycomapHitCounts(url) {
         if (!url || url === mycomapHitCountsUrl) return mycomapHitCountsPromise;
         mycomapHitCountsUrl = url;
-        mycomapHitCountsEdited.clear();
+        forgetMycomapHitCountEditsUnless(url);
         const csrfToken = document.querySelector('meta[name="csrf-token"]')?.getAttribute('content') || '';
         mycomapHitCountsPromise = fetch('/api/mycomap/hit-counts', {
             method: 'POST',
@@ -4358,6 +4615,7 @@
     function scheduleMycomapHitCounts() {
         clearTimeout(mycomapHitCountsTimer);
         const url = normalizeMycomapUrl(mycomapUrlInput.value.trim()).url;
+        forgetMycomapHitCountEditsUnless(url);
         if (url !== mycomapHitCountsUrl) {
             // A note about the previous link no longer describes the boxes; forget
             // its lookup so returning to it asks again.
@@ -4780,7 +5038,10 @@
                 }
                 return {
                     warnings: result.warnings || [],
-                    refreshedSources: Array.isArray(result.refreshed_sources) ? result.refreshed_sources : null
+                    refreshedSources: Array.isArray(result.refreshed_sources) ? result.refreshed_sources : null,
+                    // Alan 12/12/26 - The BLAST an older-style link resolved to, so the import
+                    // reads (and the job records) the search that was refreshed.
+                    resolvedUrl: typeof startData.resolved_url === 'string' ? startData.resolved_url.trim() : ''
                 };
             }
             if (statusData.status === 'failed' || statusData.status === 'error') {
@@ -4881,11 +5142,17 @@
 
         let refreshWarnings = [];
         let refreshSummary = '';
+        // Alan 12/12/26 - What is imported and stored: the refreshed BLAST when the refresh
+        // resolved an older-style link, so /api/mycomap cannot resolve it to another search.
+        let importUrl = url;
         if (mycomapRefreshBlastCheckbox?.checked || mycomapRebuildNcbiCheckbox?.checked) {
             try {
                 const refreshResult = await refreshMycomapBlastBeforeImport(url);
                 refreshWarnings = refreshResult.warnings;
                 refreshSummary = describeMycomapRefresh(refreshResult.refreshedSources);
+                if (refreshResult.resolvedUrl && isValidMycomapUrl(refreshResult.resolvedUrl)) {
+                    importUrl = refreshResult.resolvedUrl;
+                }
             } catch (e) {
                 if (e && e.mycomapStopped) {
                     showStatus(e.message, 'info', 10000);
@@ -4910,7 +5177,7 @@
                     'X-CSRFToken': csrfToken
                 },
                 body: JSON.stringify({
-                    url: url,
+                    url: importUrl,
                     include_ncbi: includeNcbi,
                     include_local: includeLocal,
                     // Alan 7/10/26 - Send the opt-in local FASTA filter policy with each MycoMap import.
@@ -4955,7 +5222,7 @@
             }
             showStatus(statusMsg, refreshWarnings.length ? 'warning' : 'success', refreshSummary || refreshWarnings.length ? 10000 : 5000);
 
-            lastMycomapBlastUrl = url;
+            lastMycomapBlastUrl = importUrl;
             mergeImportFilterDetails(data.import_filter_details);
             mycomapUrlInput.value = '';
             checkMycomapState();
@@ -5029,6 +5296,8 @@
             // an ordinary advanced choice; only the preset carries the 10 kb
             // per-sequence cap.
             submission_mode: 'quick_tree',
+            // Alan 12/10/26 - The queue's ticked outgroup; Quick Tree used to drop it.
+            outgroup: outgroupForPayload(),
             // No bootstrap: the preset reports SH-aLRT branch support instead,
             // 1000 replicates on a 0-100 scale,
             // which is what the viewer reports (support_type "alrt"). Sending a
@@ -6584,6 +6853,8 @@
             // an ordinary advanced choice; only the preset carries the 10 kb
             // per-sequence cap.
             submission_mode: 'quick_tree',
+            // Alan 12/10/26 - The queue's ticked outgroup; Quick Tree used to drop it.
+            outgroup: outgroupForPayload(),
             // No bootstrap: the preset reports SH-aLRT branch support instead,
             // 1000 replicates on a 0-100 scale,
             // which is what the viewer reports (support_type "alrt"). Sending a
@@ -6707,7 +6978,7 @@
         // FastTree does not bootstrap. It reports SH-like local support, so there
         // is no replicate count to show and claiming one here told users they had
         // 1000 bootstraps when none were ever run.
-        const bootstrap = parseInt(document.getElementById('bootstrap')?.value, 10) || 100;
+        const bootstrap = readBootstrapReplicates();
         const outgroup = document.getElementById('outgroup_select')?.value;
         const rooting = outgroup ? `outgroup: ${outgroup}` : 'midpoint-rooted';
         let terminalTrim = document.getElementById('trim_terminal_overhangs')?.checked
@@ -6773,6 +7044,18 @@
 
         const aligner = document.getElementById('alignment_method')?.value || 'mafft';
         row.classList.toggle('hidden', aligner === 'none');
+
+        // Alan 12/13/26 - ITS extraction strips alignment gaps, so it cannot be
+        // combined with Skip Alignment (the server refuses the pair); hide it
+        // and reset it to the whole sequence while 'None' is chosen.
+        const itsBlock = document.getElementById('its_region_block');
+        const itsSelect = document.getElementById('its_region');
+        if (itsBlock) itsBlock.classList.toggle('hidden', aligner === 'none');
+        if (aligner === 'none' && itsSelect && itsSelect.value !== 'none') {
+            itsSelect.value = 'none';
+            updateItsRegionOptions(true);
+            refreshAdvancedSummary();
+        }
 
         help.textContent = aligner === 'mafft'
             ? 'Reverse-complement any sequence that was submitted backwards, using MAFFT\u2019s '
@@ -7021,6 +7304,22 @@
         selectEl.value = model;
     }
 
+    // A typed 0 means "no bootstrap" (IQ-TREE UFBoot off); `|| 100` turned it
+    // into 100, which the server then refused. Blank falls back to the
+    // server's own default of 1000.
+    function readBootstrapReplicates() {
+        const n = parseInt(document.getElementById('bootstrap')?.value, 10);
+        return Number.isNaN(n) ? 1000 : n;
+    }
+
+    // The custom cap is sent only with the Custom preset: the validator reads
+    // bootstrap_cap before the preset, so a stale hidden value would win.
+    function readCustomBootstrapCap() {
+        if (document.getElementById('bootstrap_preset')?.value !== 'custom') return null;
+        const n = parseInt(document.getElementById('bootstrap_cap_custom')?.value, 10);
+        return Number.isNaN(n) ? null : n;
+    }
+
     // RAxML Bootstrap Cap Toggle
     const bsPreset = document.getElementById('bootstrap_preset');
     const bsCustomInput = document.getElementById('bootstrap_cap_custom');
@@ -7247,7 +7546,7 @@
             tree_model: isRaxml && model === 'AUTO' ? 'GTR+G' : model, // Fallback model if AUTO triggers moose
 
             // Standard ML params
-            bootstrap: parseInt(document.getElementById('bootstrap').value) || 100,
+            bootstrap: readBootstrapReplicates(),
 
             // IQ-TREE SH-aLRT replicates; 0 disables it and reports UFBoot only.
             alrt_replicates: treeMethodSelect.value === 'iqtree'
@@ -7264,14 +7563,14 @@
             // RAxML Params
             run_preset: document.getElementById('run_preset').value,
             bootstrap_preset: document.getElementById('bootstrap_preset').value,
-            bootstrap_cap: document.getElementById('bootstrap_cap_custom').value ? parseInt(document.getElementById('bootstrap_cap_custom').value) : null,
+            bootstrap_cap: readCustomBootstrapCap(),
             bootstrap_cutoff: isRaxml ? (parseFloat(document.getElementById('bootstrap_cutoff').value) || null) : null,
             enable_bootstrap: document.getElementById('enable_bootstrap').checked,
             start_tree_override: document.getElementById('start_tree_override').value,
             moose_enabled: isRaxml && model === 'AUTO',
             early_stopping: document.getElementById('early_stopping').checked,
             seed: document.getElementById('raxml_seed').value ? parseInt(document.getElementById('raxml_seed').value) : null,
-            outgroup: document.getElementById('outgroup_select').value || null,
+            outgroup: outgroupForPayload(),
             import_filter_details: getImportFilterDetailsForPayload(),
             mycomap_blast_url: getMycomapBlastUrlForPayload(),
             inat_source_url: getInaturalistSourceUrlForPayload()
@@ -7617,7 +7916,15 @@
         setFieldValue('enable_bootstrap', p.enable_bootstrap);
         setFieldValue('early_stopping', p.early_stopping);
         setFieldValue('start_tree_override', p.start_tree_override);
-        if (p.bootstrap_cap) setFieldValue('bootstrap_cap_custom', p.bootstrap_cap);
+        // The cap field belongs to the Custom preset only. create_job stores the
+        // resolved cap for every RAxML job, so filling it for a named preset
+        // left a hidden value that overrode the next preset chosen.
+        const capInput = document.getElementById('bootstrap_cap_custom');
+        if (capInput) {
+            const customCap = p.bootstrap_preset === 'custom';
+            capInput.value = customCap && p.bootstrap_cap ? p.bootstrap_cap : '';
+            capInput.classList.toggle('hidden', !customCap);
+        }
         // A RAxML job stored before the cutoff setting existed ran RAxML-NG's
         // own 0.03, so the panel shows that rather than this form's default.
         const storedCutoff = p.bootstrap_cutoff ?? (method === 'raxml' ? 0.03 : null);
@@ -7671,7 +7978,7 @@
             fix_orientation: document.getElementById('fix_orientation')?.checked ?? true,
             tree_method: method,
             tree_model: isRaxml && model === 'AUTO' ? 'GTR+G' : model,
-            bootstrap: parseInt(document.getElementById('bootstrap').value, 10) || 100,
+            bootstrap: readBootstrapReplicates(),
             alrt_replicates: method === 'iqtree'
                 ? (parseInt(document.getElementById('alrt_replicates')?.value, 10) || 0)
                 : 0,
@@ -7682,8 +7989,7 @@
             mcmc_stop_early: mbStopEarlyValue(),
             run_preset: document.getElementById('run_preset').value,
             bootstrap_preset: document.getElementById('bootstrap_preset').value,
-            bootstrap_cap: document.getElementById('bootstrap_cap_custom').value
-                ? parseInt(document.getElementById('bootstrap_cap_custom').value, 10) : null,
+            bootstrap_cap: readCustomBootstrapCap(),
             bootstrap_cutoff: isRaxml
                 ? (parseFloat(document.getElementById('bootstrap_cutoff').value) || null) : null,
             enable_bootstrap: document.getElementById('enable_bootstrap').checked,
@@ -7692,7 +7998,7 @@
             early_stopping: document.getElementById('early_stopping').checked,
             seed: document.getElementById('raxml_seed').value
                 ? parseInt(document.getElementById('raxml_seed').value, 10) : null,
-            outgroup: document.getElementById('outgroup_select').value || null,
+            outgroup: outgroupForPayload(),
         };
     }
 

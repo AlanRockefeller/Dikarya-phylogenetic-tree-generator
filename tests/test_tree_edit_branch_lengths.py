@@ -469,7 +469,26 @@ def test_nexus_download_follows_the_pruned_tree_like_the_newick_download(tmp_pat
     assert "Boletus" not in text
 
 
-def test_nexus_download_keeps_a_valid_stored_file(tmp_path):
+def test_nexus_download_keeps_a_valid_stored_original_file(tmp_path):
+    # Only tree_original.nexus keeps the stored shortcut (a MrBayes con.tre
+    # copy carries annotations the writer does not reproduce). The edited
+    # tree's NEXUS is always regenerated so its [&R]/[&U] flag follows
+    # tree_state.json rather than whichever edit last wrote the file.
+    from app.services.tree_io import build_nexus_download
+
+    job_dir = _job_with_trees(tmp_path)
+    tree = Phylo.read(job_dir / "tree" / "tree_original.newick", "newick")
+    stored = job_dir / "tree" / "tree_original.nexus"
+    write_nexus_tree(tree, stored)
+    os.utime(stored, (time.time() + 10, time.time() + 10))
+
+    content, source = build_nexus_download(job_dir)
+
+    assert source == "tree_original.nexus"
+    assert content == stored.read_bytes()
+
+
+def test_nexus_download_regenerates_a_valid_stored_pruned_file(tmp_path):
     from app.services.tree_io import build_nexus_download
 
     tree = Phylo.read(StringIO("('A b':0.1,'C d':0.2);"), "newick")
@@ -480,8 +499,8 @@ def test_nexus_download_keeps_a_valid_stored_file(tmp_path):
 
     content, source = build_nexus_download(job_dir)
 
-    assert source == "tree_pruned.nexus"
-    assert content == stored.read_bytes()
+    assert source == "tree_pruned.newick"
+    assert b"[&R]" in content  # bifurcating root, no state
 
 
 def test_nexus_download_reports_nothing_when_no_tree_exists(tmp_path):

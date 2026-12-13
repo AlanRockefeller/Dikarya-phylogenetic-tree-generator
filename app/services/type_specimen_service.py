@@ -397,7 +397,9 @@ def remember_genbank_records(records: Iterable[Dict[str, Any]], include_negative
     Called from ``_parse_genbank_xml()`` for every GenBank fetch the app makes,
     so it must never raise and must stay cheap: known answers are skipped, and
     only type-bearing records are written unless ``include_negatives`` (the
-    backfill, which needs to remember what it already asked NCBI about).
+    backfill, which needs to remember what it already asked NCBI about) --
+    or a record that has lost a type mark recorded earlier, which writes a
+    clearing line.
     """
     try:
         known = genbank_index()
@@ -411,7 +413,13 @@ def remember_genbank_records(records: Iterable[Dict[str, Any]], include_negative
             entry = genbank_type_entry(record)
             previous = known.get(acc)
             if entry is None:
-                if include_negatives and (previous is None or previous.get("missing")):
+                if previous and previous.get("status"):
+                    # GenBank withdrew the qualifier (every caller fetches the
+                    # full annotation, so "no qualifier" is an answer, not a
+                    # gap). Clear the old mark; later lines win. A MycoMap
+                    # list or curation mark still stands on its own.
+                    new_entries.append({"accession": acc, "status": None})
+                elif include_negatives and (previous is None or previous.get("missing")):
                     new_entries.append({"accession": acc, "status": None})
                 continue
             if previous and all(previous.get(k) == entry.get(k) for k in ("status", "type_material")):
@@ -608,14 +616,21 @@ def type_labeled_tree_text(job_dir: Path, newick_path: Path, fmt: str = "newick"
     Returns None when nothing would change (no type tips) or the tree cannot be
     rewritten, so the caller serves the ordinary file instead. Newick is edited
     as text -- only the type tips' labels change -- because the Original Newick
-    download promises the builder's own file, and a Biopython round trip rounds
-    every support value to two decimals. NEXUS is rebuilt through the same
+    download promises the builder's own file, and a Biopython round trip
+    re-formats every branch length and support value (no longer rounding
+    support since tree_io writes it with "%s", but still not byte-identical).
+    NEXUS is rebuilt through the same
     tree_io renderer as the plain NEXUS download. Nothing is written back to
     the job directory.
     """
     from Bio import Phylo
 
-    from app.services.tree_io import relabel_newick_text, tree_to_nexus_text
+    from app.services.tree_io import (
+        job_tree_is_rooted,
+        read_tree_state_readonly,
+        relabel_newick_text,
+        tree_to_nexus_text,
+    )
 
     job_types = type_specimens_for_job(job_dir, job_sequence_metadata(job_dir))
     if not job_types["records"]:
@@ -630,7 +645,11 @@ def type_labeled_tree_text(job_dir: Path, newick_path: Path, fmt: str = "newick"
         tree = Phylo.read(str(newick_path), "newick")
         if not label_tree_with_type_status(tree, job_types):
             return None
-        return tree_to_nexus_text(tree)
+        # Same [&R]/[&U] rule as the plain NEXUS download: the viewer's state
+        # describes the edited tree, not the builder's original.
+        state = (read_tree_state_readonly(job_dir)
+                 if Path(newick_path).name.startswith("tree_pruned") else None)
+        return tree_to_nexus_text(tree, rooted=job_tree_is_rooted(tree, state))
     except Exception as exc:
         logger.warning(
             "event=type_specimens.label_download_failed path=%s format=%s error=%s",

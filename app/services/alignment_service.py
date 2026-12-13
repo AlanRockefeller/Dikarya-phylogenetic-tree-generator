@@ -479,6 +479,34 @@ def _fasta_blocks(text: str) -> list:
     return [block if block.endswith("\n") else block + "\n" for block in blocks]
 
 
+_PLAIN_DNA = frozenset("ACGT")
+
+
+def _motif_within(seq: str, motif: str, max_mm: int) -> bool:
+    """Same answer as ``best_hit(seq, motif, max_mm) is not None``, cheaper.
+
+    Pigeonhole screen: a window within ``max_mm`` mismatches of the motif
+    matches at least one of ``max_mm + 1`` motif chunks exactly, so when no
+    chunk occurs anywhere there is no hit and the per-position scan is skipped.
+    Only used when both strings are plain ACGT (best_hit treats IUPAC codes as
+    compatible and N/- as mismatches, which a substring search does not), and
+    a chunk found still goes through best_hit for the real answer.
+    """
+    from app.services.orientation_service import best_hit
+
+    seq_upper = seq.upper()
+    motif_upper = motif.upper()
+    if set(motif_upper) <= _PLAIN_DNA and set(seq_upper) <= _PLAIN_DNA:
+        pieces = max_mm + 1
+        size = len(motif_upper) // pieces
+        if size > 0:
+            bounds = [i * size for i in range(pieces)] + [len(motif_upper)]
+            if not any(motif_upper[bounds[i]:bounds[i + 1]] in seq_upper
+                       for i in range(pieces)):
+                return False
+    return best_hit(seq, motif, max_mm) is not None
+
+
 def _direction_anchor_index(blocks: list) -> int:
     """Index of the first record ORIENT confidently calls forward, or 0.
 
@@ -501,17 +529,24 @@ def _direction_anchor_index(blocks: list) -> int:
     complement one base along at exactly 4 mismatches.
     """
     from app.services.orientation_service import (
-        CORE_IDX, CORE_MAX_MM, FWD_MOTIFS, best_hit, decide_orientation,
+        CORE_IDX, CORE_MAX_MM, FWD_MOTIFS, decide_orientation,
     )
 
     fallback = None
     for index, block in enumerate(blocks):
         seq = "".join(block.splitlines()[1:])
-        if best_hit(seq, FWD_MOTIFS[CORE_IDX], CORE_MAX_MM) is not None:
+        if _motif_within(seq, FWD_MOTIFS[CORE_IDX], CORE_MAX_MM):
             if decide_orientation(seq)[0] == "forward":
                 return index
             continue
-        if fallback is None:
+        # The fallback needs a forward hit within CORE_MAX_MM; the core motif
+        # was just ruled out at that ceiling, so only the other forward motifs
+        # can supply one. Screening them at the tight ceiling first spares the
+        # full six-motif scan on every record of a no-motif dataset.
+        if fallback is None and any(
+            _motif_within(seq, motif, CORE_MAX_MM)
+            for idx, motif in enumerate(FWD_MOTIFS) if idx != CORE_IDX
+        ):
             orientation, fwd, rev = decide_orientation(seq)
             if (orientation == "forward" and fwd.best is not None
                     and fwd.best.mism <= CORE_MAX_MM

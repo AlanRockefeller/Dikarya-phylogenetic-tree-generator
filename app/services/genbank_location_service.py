@@ -312,7 +312,12 @@ def fetch_annotation_records(accessions: List[str],
         if not xml_text:
             yield batch, None
             continue
-        yield batch, _parse_genbank_xml(xml_text).get("by_acc", {})
+        parsed = _parse_genbank_xml(xml_text)
+        if parsed.get("parse_error"):
+            # An unreadable answer is not evidence the records are missing.
+            yield batch, None
+            continue
+        yield batch, parsed.get("by_acc", {})
 
 
 def lookup_locations(accessions: List[str], deadline: Optional[float] = None

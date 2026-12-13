@@ -116,9 +116,16 @@ def _respond(kind, *, api_message, api_code, headers=None):
     headers = dict(headers or {})
     request_id = _request_id()
     if request.path.startswith("/api/v1/"):
-        body = {"error": {"code": api_code, "message": api_message}}
-        if request_id and status >= 500:
-            body["error"]["request_id"] = request_id
+        # Every v1 error carries request_id (required by the Error schema in
+        # app/api_v1/openapi.py) and X-Request-Id, as envelope.error_response()
+        # does; mint one the same way if the request never got one.
+        if not request_id:
+            import uuid
+            request_id = uuid.uuid4().hex[:12]
+            g.request_id = request_id
+        body = {"error": {"code": api_code, "message": api_message,
+                          "request_id": request_id}}
+        headers.setdefault("X-Request-Id", request_id)
         return jsonify(body), status, headers
     if request.path.startswith("/api/"):
         body = {"status": "error", "error": api_message}
@@ -167,6 +174,24 @@ def register_error_pages(app):
     @app.errorhandler(NotFound)
     def _not_found(_error):
         return _respond("not_found", api_message="Not found.", api_code="not_found")
+
+    from sqlalchemy.exc import DBAPIError
+
+    @app.errorhandler(DBAPIError)
+    def _database_error(error):
+        # Handled here, before Flask's handle_exception(), which would log an
+        # expected outage at ERROR with a traceback. Anything else (a statement
+        # timeout, a deadlock, bad SQL) is re-raised to the ordinary 500 path
+        # and still logged as the error it is.
+        if not is_database_unavailable(error):
+            raise error
+        from app.services.log_context import sanitize_log_text
+        logger.warning(
+            "event=http.database_unavailable where=unhandled exception=%s detail=%s",
+            type(error).__name__,
+            sanitize_log_text(str(getattr(error, "orig", None) or error), 200),
+        )
+        return _database_unavailable()
 
     @app.errorhandler(InternalServerError)
     def _server_error(error):

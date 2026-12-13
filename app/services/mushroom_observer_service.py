@@ -122,8 +122,11 @@ def _map_upstream_status(upstream_code: int) -> Tuple[int, str]:
 
 
 def _api_request(table: str, *, params: Optional[Dict[str, Any]] = None,
-                 method: str = "GET", body: Optional[Dict[str, Any]] = None
-                 ) -> Dict[str, Any]:
+                 method: str = "GET", body: Optional[Dict[str, Any]] = None,
+                 timeout: Optional[float] = None) -> Dict[str, Any]:
+    # ``timeout`` lets a caller with its own request budget (tip record cards)
+    # cap the socket timeout below the default.
+    timeout = REQUEST_TIMEOUT if timeout is None else max(1.0, min(float(timeout), REQUEST_TIMEOUT))
     query = urllib.parse.urlencode(params or {})
     url = f"{MO_API_BASE}/{table}"
     if query:
@@ -135,7 +138,7 @@ def _api_request(table: str, *, params: Optional[Dict[str, Any]] = None,
         headers["Content-Type"] = "application/x-www-form-urlencoded"
     request = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
-        with diagnostic_urlopen(request, timeout=REQUEST_TIMEOUT) as response:
+        with diagnostic_urlopen(request, timeout=timeout) as response:
             import json
 
             payload = json.loads(response.read().decode("utf-8", errors="replace") or "{}")
@@ -157,7 +160,7 @@ def _api_request(table: str, *, params: Optional[Dict[str, Any]] = None,
             "Mushroom Observer API timed out table=%s method=%s", table, method
         )
         raise MushroomObserverError(
-            f"Mushroom Observer did not respond within {REQUEST_TIMEOUT} seconds. "
+            f"Mushroom Observer did not respond within {timeout:g} seconds. "
             "Please try again.",
             status=504,
         )
@@ -758,6 +761,7 @@ def _ensure_source_sequence(sequences: List[Dict[str, Any]], preparation: Dict[s
     from app.services.mycomap_service import (
         MYCOMAP_NEAR_DUPLICATE_MAX_DIFFERENCES,
         extract_mycomap_observation_reference,
+        extract_mycomap_observation_references,
         mycomap_sequence_difference_count,
     )
 
@@ -768,15 +772,34 @@ def _ensure_source_sequence(sequences: List[Dict[str, Any]], preparation: Dict[s
         current = re.sub(r"[^ACGTNRYSWKMBDHV]", "", str(sequence.get("sequence") or "").upper())
         if current == wanted:
             exact.append(sequence)
+    selected = None
     if exact:
         source_pattern = re.compile(
             rf"(?:\bMO\s*#?\s*{observation_id}\b|mushroomobserver\.org/(?:obs/)?{observation_id}\b)",
             re.IGNORECASE,
         )
+        own_reference = f"mo:{observation_id}"
+
+        def names_other_observation(item: Dict[str, Any]) -> bool:
+            # Identical DNA is not shared provenance: a record of another
+            # observation must not be relabelled as this one.
+            refs = extract_mycomap_observation_references(
+                str(item.get("name") or ""), allow_compact_mo=False)
+            if any(ref != own_reference for ref in refs):
+                return True
+            field_id = str(item.get("observation_id") or "").strip()
+            return bool(field_id) and field_id != str(observation_id)
+
         selected = next(
             (item for item in exact if source_pattern.search(str(item.get("name") or ""))),
-            exact[0],
+            None,
         )
+        if selected is None:
+            selected = next(
+                (item for item in exact if not names_other_observation(item)),
+                None,
+            )
+    if selected is not None:
         selected["name"] = _source_name(selected.get("name") or "", observation_id)
         selected["observation_id"] = str(observation_id)
         selected["mushroom_observer_sequence_id"] = int(preparation["sequence_id"])

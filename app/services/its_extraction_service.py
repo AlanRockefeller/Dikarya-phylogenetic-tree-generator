@@ -24,6 +24,15 @@ from app.services.fasta_utils import read_fasta_records
 
 # Region keys accepted from the API/UI. "none" means "do not extract".
 REGION_NONE = "none"
+
+# Extraction cuts each record to its region and strips alignment gaps, so a
+# job that declares its input already aligned (alignment_method "none") would
+# have its alignment destroyed. Shared by the submit route and the worker.
+PREALIGNED_EXTRACTION_ERROR = (
+    "ITS region extraction cannot be combined with Skip Alignment: extraction "
+    "removes alignment gaps, so the sequences would no longer be aligned. "
+    "Choose an aligner, or set ITS region extraction to none."
+)
 REGION_ITS1 = "its1"
 REGION_58S = "s58"
 REGION_ITS2 = "its2"
@@ -180,7 +189,9 @@ _ALLOWED_BASES = set("ACGTRYSWKMBDHVN")
 
 
 def _clean_for_hmm(sequence: str) -> str:
-    upper = (sequence or "").upper()
+    # U and ? are accepted by input validation; convert them (as
+    # mycomap_service does) rather than deleting the position.
+    upper = (sequence or "").upper().replace("U", "T").replace("?", "N")
     return "".join(ch for ch in upper if ch in _ALLOWED_BASES)
 
 

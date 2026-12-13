@@ -212,6 +212,19 @@ Range-only rows are not dots, because the dataset stores no midpoints. The
 more values (`DISTRIBUTION_MIN_VALUES`). The chart compares against
 published measurements only, never against dose thresholds.
 
+**Strength scale (embed only).** Above the results, "How strong might this
+feel?" places the selection on a 1-10 scale with an 11 above it, in Novel's
+brand palette and with a Cormorant Garamond stand-in for its commercial
+fonts. `calculate()` returns `strength` (from `_strength()`) and
+`strength_scale` (`STRENGTH_SCALE`, milligrams of psilocybin equivalent per
+level). The typical value is the median of one figure per source: the
+source's single value, the median of its values, or the middle of its range.
+The likely band is the middle half of those figures when there are at least
+four sources (`STRENGTH_MIN_SOURCES_FOR_QUARTILES`), and otherwise the full
+range the sources reported. Calibration: 3.5 g of dried *P. cubensis* comes
+out at 7 and 5 g at 9. `/test` has no `#dosage-strength` element, so the
+script draws nothing there.
+
 **Framing.** Every other page sends `X-Frame-Options: DENY`. This one sends
 `Content-Security-Policy: frame-ancestors 'self' <origins>` instead, from
 `DOSAGE_EMBED_FRAME_ANCESTORS` (default `https://novel-health.com
@@ -251,6 +264,55 @@ Testing it from this host needs Chromium's
 `--disable-features=LocalNetworkAccessChecks`: `/etc/hosts` maps dikarya.us to
 127.0.0.1, so a public page framing it is blocked as a local-network request.
 Real visitors are unaffected.
+
+## Tip record cards and the collection map
+
+Added 2026-12-12 at a user's request: hover a tip that names an iNaturalist
+observation, a Mushroom Observer observation or a GenBank accession and a card
+shows the photo, species, observer or collector, date, place, coordinates and
+(GenBank) the paper; a Map button opens the tips' collection sites beside the
+tree.
+
+**Data flow.**
+
+1. Page render: `tip_record_service.tip_refs_for_job()` reads the job's input
+   headers and `sequence_metadata` and returns `{names: {header: [ref, ...]}}`
+   (`inat:N`, `mo:N`, `gb:ACC`; at most 4 per tip, 3,000 per job). No network.
+   Injected as `window.TIP_RECORD_REFS`, fail-open like `TYPE_SPECIMENS`.
+2. First hover, or opening the map: the viewer calls
+   `GET /api/job/<id>/tip-records` (view access, 40/min). The route recomputes
+   the references from the job (it never trusts ids from the request) and
+   `resolve_tip_records()` answers from the cache, fetching what is missing or
+   stale within an 8 s budget under a per-job Redis lock (30 s). The answer is
+   `{names, records, pending, unavailable, stats}`; the viewer polls every 3 s
+   while `pending` is non-empty (at most 45 polls).
+3. Sources, each batched and deadline-bounded:
+   - iNaturalist: v2 `/observations?id=...&fields=(...)`, 100 per request, on
+     the shared Redis pacer; first photo rewritten from `square` to `medium`.
+   - Mushroom Observer: API2 `observations?id=a,b,...&detail=high`, 50 per
+     request. GPS when present and not hidden, else the centre of the named
+     location's box (`approximate`, radius = half its diagonal).
+   - GenBank: annotation-only efetch (`fetch_annotation_records`, 100 per
+     batch), `lat_lon` parsed by `parse_lat_lon`, collector, voucher, type
+     material and references (published first, else the Direct Submission).
+     MycoMap.org's curated name replaces GenBank's organism when it answers.
+4. Cache: `cache/tip_records/<source>/<last two chars>/<id>.json`, written
+   atomically with `default_file_mode()`. Lifetimes 7 d (iNat, MO), 90 d
+   (GenBank), 1 d (not found). One line per call that fetched anything:
+   `event=tip_records.fetched job= refs= cached= inat= mo= genbank= pending=
+   unavailable= elapsed_ms=`.
+
+**Front end.** `tree_tip_records.js` owns the references, the record store,
+the poll loop and the card (one delegated hover listener on `#tree-container`;
+cards pinned from the node menu or a map click). `tree_map_view.js` lazy-loads
+MapLibre, builds a clustered GeoJSON source from the tips currently in the tree
+(location priority iNat > MO > GenBank), colours pins by the tip's colour group
+or by source, rings inexact points and draws their uncertainty circle on hover,
+and links both ways: hovering a tip highlights its pin, hovering a pin shows
+the card and underlines the tip, clicking a pin scrolls to and flashes the tip.
+"Show clade on map" filters the map to a clade until "Show all". The map panel
+also downloads the mapped tips as GeoJSON. Tree generation is untouched: none of
+this runs in the pipeline or the worker.
 
 ## Tree state concurrency (`tree_state.json`)
 

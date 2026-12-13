@@ -734,16 +734,30 @@ def test_unrooted_trifurcating_root_keeps_every_split(tmp_path):
     assert summary["support_nodes_scored"] == 3
 
 
-def test_root_child_that_is_a_tip_is_left_alone(tmp_path):
-    # Outgroup-rooted on a single tip: only one root child is internal, so
-    # there is nothing to merge and nothing to drop.
-    newick = _write(tmp_path / "t.newick", "(OUT:0.5,((A:0.1,B:0.1)90:0.1,C:0.1)80:0.2);")
+def test_root_child_that_is_a_tip_merges_its_stem_into_the_tip(tmp_path):
+    # Outgroup-rooted on a single tip: the sibling's branch is the other half
+    # of OUT's terminal edge, and {OUT} | rest is a trivial split -- not an
+    # internal node, and not the longest internal branch.
+    newick = _write(
+        tmp_path / "t.newick", "(((A:1,B:1)95:2,C:1)88:10,OUT:0);"
+    )
 
     summary, _ = service.summarize_tree(newick, "raxml")
 
-    assert summary["artificial_root_edge_merged"] is False
-    assert summary["internal_nodes"] == 2
-    assert summary["support_nodes_scored"] == 2
+    assert summary["artificial_root_edge_merged"] is True
+    assert summary["internal_nodes"] == 1
+    assert summary["support_nodes_scored"] == 1
+    assert summary["internal_nodes_without_support"] == 0
+    assert summary["internal_branch_length"]["max"] == 2
+    # Counted once, on the tip.
+    assert summary["total_branch_length"] == 15
+    assert summary["longest_terminal_branches"][0] == {
+        "name": "OUT", "branch_length": 10.0,
+    }
+    assert summary["zero_length_terminal_branches"] == 0
+    # The stem is never listed as a clade, whatever it is labelled.
+    groups = summary["clade_structure"]["groups"]
+    assert [sorted(group["tip_names"]) for group in groups] == [["A", "B"]]
 
 
 def test_internal_nodes_missing_a_branch_length_are_counted_separately(tmp_path):
@@ -1994,3 +2008,118 @@ def test_an_excerpt_is_dropped_when_no_neighbour_covers_the_window():
     rows = [service._sequence_row(name, seq) for name, seq in records]
 
     assert service.build_alignment_excerpt(records, rows) == []
+
+
+# --- audit 2026-12-13 (prompt 3) -------------------------------------------
+
+
+def test_pairwise_identity_compares_unambiguous_bases_only():
+    # N/N is not a match and N/A is not a mismatch.
+    records = [("a", "ACGTNNNNAC"), ("b", "ACGTNAAAAC")]
+    pairwise = service._pairwise_summary(records)
+    assert pairwise["mean_pairwise_identity_percent"] == 100.0
+    assert pairwise["pairwise_overlap"]["overlap_columns"]["max"] == 6
+
+
+def _rooting_state_file(tmp_path, state):
+    _write(tmp_path / "tree_state.json", json.dumps(state))
+    return service._rooting_state(tmp_path, {"outgroup": None})
+
+
+def test_auto_rooting_that_fell_back_to_midpoint_is_reported_as_the_fallback(tmp_path):
+    rooting = _rooting_state_file(tmp_path, {
+        "root_mode": "auto", "root_target": None, "is_midpoint_rooted": True,
+        "rooting_info": {"chosen_by": "midpoint_fallback"},
+    })
+    assert rooting["rooting_known"] is True
+    assert rooting["root_mode"] == "midpoint_fallback"
+    assert "automatically chosen" not in rooting["description"]
+
+
+def test_auto_rooting_awaiting_a_sequence_of_interest_is_not_called_auto(tmp_path):
+    rooting = _rooting_state_file(tmp_path, {
+        "root_mode": "auto", "root_target": None, "is_midpoint_rooted": True,
+        "rooting_info": {"chosen_by": "user_prompt_required"},
+    })
+    assert rooting["root_mode"] == "midpoint"
+
+    rooting = _rooting_state_file(tmp_path, {
+        "root_mode": "auto", "root_target": None, "is_midpoint_rooted": False,
+        "rooting_info": {"chosen_by": "user_prompt_required"},
+    })
+    assert rooting["rooting_known"] is False
+    assert rooting["root_mode"] == "unknown"
+
+
+def test_a_manual_reroot_is_not_overridden_by_stale_auto_rooting_info(tmp_path):
+    rooting = _rooting_state_file(tmp_path, {
+        "root_mode": "TIP", "root_target": "X", "is_midpoint_rooted": True,
+        "rooting_info": {"chosen_by": "user_prompt_required"},
+    })
+    assert rooting["root_mode"] == "tip"
+
+
+def test_iqtree_alrt_only_trusts_the_recorded_support_type_over_counts():
+    # A v1 recompute with bootstrap 0 still has 1000 in input_info.json.
+    metadata = {"method": "iqtree", "bootstrap": 0, "alrt_replicates": 1000,
+                "support_type": "alrt"}
+    assert service._iqtree_alrt_only(metadata, {"bootstrap": 1000}) is True
+    assert service._iqtree_alrt_only(
+        {**metadata, "support_type": "alrt_ufboot"}, {"bootstrap": 1000}
+    ) is False
+    # Without the field the count fallback still applies.
+    assert service._iqtree_alrt_only(
+        {"method": "iqtree", "alrt_replicates": 1000}, {"bootstrap": 0}
+    ) is True
+    assert service._iqtree_alrt_only(
+        {"method": "iqtree", "alrt_replicates": 1000}, {"bootstrap": 1000}
+    ) is False
+
+
+def test_generation_details_trust_the_recorded_alrt_support_type(tmp_path):
+    job_dir = tmp_path / "job"
+    input_info = {"tree_method": "iqtree", "bootstrap": 1000,
+                  "alrt_replicates": 1000, "trimming_method": "none"}
+    _write(job_dir / "input_info.json", json.dumps(input_info))
+    _write(job_dir / "tree" / "tree_metadata.json", json.dumps({
+        "method": "iqtree", "model": "GTR+G", "bootstrap": 0,
+        "alrt_replicates": 1000, "support_type": "alrt",
+    }))
+    details = service.resolve_tree_generation_context(job_dir, input_info)
+    assert "UFBoot" not in details["support_value"]
+    assert details["support_value"].startswith("SH-aLRT (1,000 replicates")
+
+
+def test_pipeline_reports_blast_and_orientation_from_what_ran(tmp_path):
+    job = _provenance_job(
+        tmp_path, files={"alignment_trimmed.fasta": _FOUR_ROWS},
+        input_info={"trimming_method": "none", "outgroup": None,
+                    "fix_orientation": True,
+                    "orientation_details": {"correction_enabled": False}},
+    )
+    pipeline = service.build_context(job)["pipeline"]
+    assert pipeline["blast_enabled"] is False
+    # The recorded outcome wins over the request (e.g. prealigned input).
+    assert pipeline["orientation_enabled"] is False
+
+    _write(job / "blast" / "blast_results.json", "{}")
+    _write(job / "input_info.json", json.dumps(
+        {"trimming_method": "none", "outgroup": None, "fix_orientation": "true"}
+    ))
+    pipeline = service.build_context(job)["pipeline"]
+    assert pipeline["blast_enabled"] is True
+    assert pipeline["orientation_enabled"] is True
+
+    _write(job / "input_info.json", json.dumps(
+        {"trimming_method": "none", "outgroup": None}
+    ))
+    assert service.build_context(job)["pipeline"]["orientation_enabled"] is None
+
+
+def test_raxml_spec_fallback_does_not_claim_convergence():
+    reported = service._effective_bootstrap(
+        "raxml", 1000, bootstrap_spec="autoMRE{1000}",
+        support_type="bootstrap", has_metadata=True,
+    )
+    assert "converge or the cap is reached" in reported
+    assert "not recorded" in reported

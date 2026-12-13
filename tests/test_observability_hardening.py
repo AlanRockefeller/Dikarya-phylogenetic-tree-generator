@@ -651,6 +651,74 @@ def test_failed_requests_log_message_and_query_but_not_credentials(tmp_path, cle
     assert body_text not in capture.text
 
 
+def test_failed_request_query_keeps_tokens_and_encoded_values_redacted(tmp_path, clean_logging):
+    """A Dikarya API token is redacted under any parameter name (api_token,
+    key, or a plain search box), and an encoded credential inside a value
+    (q=password%3Dfirst%26second) is not decoded into a half-redacted pair."""
+    from flask import jsonify
+
+    app = _make_app(tmp_path)
+    capture = _Capture()
+    logging.getLogger().addHandler(capture)
+    token = "dikarya_" + "Ab3_-x" * 7 + "Z"  # the 43-character token_urlsafe shape
+    assert len(token) == len("dikarya_") + 43
+
+    @app.route("/diagnostic-q")
+    def diagnostic_q():
+        return jsonify(error="nope"), 400
+
+    client = app.test_client()
+    for query in (f"api_token={token}", "key=plainkeyvalue1", f"q={token}",
+                  "q=password%3Dfirst%26second", "upload-token=abcdef123"):
+        assert client.get(f"/diagnostic-q?{query}").status_code == 400
+    lines = [r.getMessage() for r in capture.records
+             if "event=http.request_failed" in r.getMessage()]
+    assert len(lines) == 5
+    text = "\n".join(lines)
+    assert token[8:] not in capture.text
+    assert "plainkeyvalue1" not in text and "abcdef123" not in text
+    assert "second" not in text and "first" not in text
+    assert "q=<redacted>" in lines[3]
+
+
+def test_failed_request_query_redacts_quoted_and_form_encoded_credentials():
+    """Values are no longer decoded before logging, so a credential visible
+    only once decoded (%22-quoted JSON, a "+"-spaced auth scheme) must still
+    be redacted, without undoing the whole-value handling of %26."""
+    from app.services.log_context import sanitize_log_text
+    from app.services.request_diagnostics import _redacted_query
+
+    for query in ("q=%22password%22%3A%22hunter2%22", "q=Bearer+hunter2secret",
+                  "q=%27api_key%27%3A%27hunter2%27",
+                  "q=Bearer+hunter2secret%20password%3Dexample",
+                  "q=%22password%22%3A%22hunter2%22+%3Credacted%3E",
+                  "q=%22password%22%3A%22%3Credacted%3Ehunter2%22"):
+        logged = sanitize_log_text(_redacted_query(query))
+        assert "hunter2" not in logged, query
+    for query in ("q=%22password%22%3A%22abc%22", "q=Bearer+abcd",
+                  "q=Bearer+abcd.efgh.ijkl.mnop"):
+        assert _redacted_query(query) == "q=<redacted>", query
+    assert sanitize_log_text(_redacted_query("q=password%3Dfirst%26second")) == "q=<redacted>"
+    assert _redacted_query("q=Amanita+muscaria&sort=name") == "q=Amanita+muscaria&sort=name"
+    logged = sanitize_log_text(_redacted_query("%7B%22password%22%3A%22supersecret%22%7D=&a=1"))
+    assert "supersecret" not in logged and logged.endswith("&a=1")
+
+
+def test_sanitize_log_text_redacts_the_dikarya_token_shape():
+    from app.services.log_context import is_credential_name, sanitize_log_text
+
+    token = "dikarya_" + "k" * 43
+    assert sanitize_log_text(f"used {token} here") == "used dikarya_<redacted> here"
+    assert sanitize_log_text(f"api_token={token}") == "api_token=<redacted>"
+    # Ordinary text with the prefix is left alone.
+    assert sanitize_log_text("scripts/dikarya_whats_new.py") == "scripts/dikarya_whats_new.py"
+    assert sanitize_log_text("cache key=social/preview") == "cache key=social/preview"
+    for name in ("key", "api_token", "x-api-key", "mycomap_api_key", "token"):
+        assert is_credential_name(name), name
+    for name in ("q", "sort", "monkey", "keyword"):
+        assert not is_credential_name(name), name
+
+
 def test_failed_request_logging_skips_scanner_and_static_noise(tmp_path, clean_logging):
     app = _make_app(tmp_path)
     capture = _Capture()

@@ -88,7 +88,10 @@ _TIP_NAME_WHITESPACE_CONTROLS = frozenset("\t\n\r\v\f")
 from app.services.tree_io import (  # noqa: E402,F401
     NEWICK_BRANCH_LENGTH_FORMAT,
     quote_tree_label,
+    _numeric_label_parts,
+    merge_support_labels,
     reroot_preserving_support,
+    root_at_midpoint_preserving_lengths,
     write_nexus_tree,
     write_tree_file,
 )
@@ -239,7 +242,11 @@ def load_tree_state(job_dir: Path) -> Dict:
                     # Let's check typical locations
                     metrics = info.get("metrics", {})
                     outgroup = info.get("outgroup") or metrics.get("outgroup")
-                    
+                    # Alan 12/10/26 - Do not claim an outgroup root the builder could not apply
+                    # (run_tree_builder records outgroup_warning); take the midpoint default.
+                    if outgroup and _outgroup_root_failed(job_dir):
+                        outgroup = None
+
                     if outgroup:
                         should_midpoint = False
                         state["root"] = outgroup
@@ -284,6 +291,15 @@ def load_tree_state(job_dir: Path) -> Dict:
         return state
         
     return {}
+
+def _outgroup_root_failed(job_dir: Path) -> bool:
+    """True when the tree builder reported it could not root on the outgroup."""
+    try:
+        with open(Path(job_dir) / "tree" / "tree_metadata.json", "r") as f:
+            return bool((json.load(f) or {}).get("outgroup_warning"))
+    except (OSError, ValueError, AttributeError):
+        return False
+
 
 # Keys that edit operations attach to the returned state purely to inform the
 # caller. They are echoed in the API response but never written to disk.
@@ -686,6 +702,25 @@ def _remove_clades(tree, clades) -> None:
     # After pruning, internal nodes can end up with exactly one child,
     # creating visually odd "pass-through" nodes. We splice them out.
     _collapse_unifurcations(tree)
+
+    # Two internal children of a bifurcating root are ONE unrooted edge; give
+    # both the merged label so the value cannot depend on which survived.
+    root_children = tree.root.clades
+    if len(root_children) == 2 and all(c.clades for c in root_children):
+        first, second = root_children
+        labels = [(c.confidence, c.name) for c in root_children]
+
+        def _numeric_or_empty(label):
+            conf, name = label
+            if conf is not None:
+                return name is None
+            return name is None or _numeric_label_parts(name) is not None
+
+        merged = merge_support_labels(labels[0], labels[1])
+        # Non-numeric names (a user's clade label) keep today's behaviour.
+        if merged != (None, None) and all(_numeric_or_empty(l) for l in labels):
+            for child in root_children:
+                child.confidence, child.name = merged
 
 
 def _drop_pruned_tips(tree, tree_json: Dict) -> int:
@@ -1713,7 +1748,8 @@ def midpoint_root(job_dir: Path, tree_json: Dict) -> Dict:
         # This modifies the tree in-place usually, but sometimes returns new tree depending on version.
         # Phylo.NewickIO check: root_at_midpoint modifies in place.
         try:
-            reroot_preserving_support(tree, tree.root_at_midpoint)
+            reroot_preserving_support(
+                tree, lambda: root_at_midpoint_preserving_lengths(tree))
         except Exception as e:
             logger.warning(f"Midpoint rooting failed (Math domain or topology?): {e}")
             raise ValueError(f"Midpoint rooting failed: {e}") from e
@@ -1950,6 +1986,46 @@ def _count_fasta_records(path: Path) -> int:
             return sum(1 for line in f if line.startswith(">"))
     except Exception:
         return 0
+
+
+def _fasta_header_ids(path: Path) -> Set[str]:
+    """First word of every FASTA header in ``path`` (empty set if unreadable)."""
+    ids: Set[str] = set()
+    with open_artifact(path, "rt") as f:
+        for line in f:
+            if line.startswith(">"):
+                parts = line[1:].split(None, 1)
+                if parts:
+                    ids.add(parts[0])
+    return ids
+
+
+def _note_unextracted_records(job_dir: Path, recompute_input: Path, logger) -> None:
+    """DEGRADED when a recompute realigns records the ITS extraction never cut.
+
+    The first run replaced input_raw.fasta with input/its_extracted.fasta;
+    sequences added later were appended whole, and recompute deliberately does
+    not re-extract, so the tree mixes extracted regions with full-length reads.
+    Must never raise: it only reports.
+    """
+    try:
+        extracted = job_dir / "input" / "its_extracted.fasta"
+        if not artifact_exists(extracted):
+            return
+        kept = _fasta_header_ids(extracted)
+        recomputed = _fasta_header_ids(recompute_input)
+        missing = len(recomputed - kept)
+        if missing:
+            from app.services.log_context import log_degradation
+            log_degradation(
+                logger,
+                "its_extraction_not_applied",
+                f"{missing} of {len(recomputed)} recompute record(s) were added after "
+                "ITS extraction and are aligned as submitted, not cut to the job's region",
+                unextracted=missing, total=len(recomputed),
+            )
+    except Exception as exc:  # pragma: no cover - reporting only
+        logger.debug("its extraction residue check failed: %s", exc)
 
 
 def _count_fasta_columns(path: Path) -> int:
@@ -2427,11 +2503,61 @@ def _reapply_rooting_after_recompute(job_dir: Path, tree_json: Dict[str, Any],
     return tree_json
 
 
+def _rooting_intent(state: Optional[Dict[str, Any]]) -> Tuple[str, Any]:
+    """The user-authored rooting choice in a tree state: (mode, target)."""
+    state = state or {}
+    return (str(state.get("root_mode") or "").lower(), state.get("root_target"))
+
+
+def installed_generation_outgroup(job_dir: Path) -> Tuple[bool, Optional[str]]:
+    """(known, outgroup) the installed tree generation was actually rooted on.
+
+    Read from the builder metadata of the live generation (the recompute's
+    tree_pruned_metadata.json, else the original tree_metadata.json). ``known``
+    is False for a generation whose metadata predates recording it.
+    """
+    tree_dir = Path(job_dir) / "tree"
+    path = tree_dir / "tree_pruned_metadata.json"
+    if not artifact_exists(path):
+        path = tree_dir / "tree_metadata.json"
+    try:
+        with open_artifact(path, "rt") as handle:
+            metadata = json.load(handle)
+    except (OSError, ValueError):
+        return False, None
+    if not isinstance(metadata, dict):
+        return False, None
+    if "outgroup" in metadata:
+        return True, metadata.get("outgroup") or None
+    applied = metadata.get("parameters_applied")
+    if isinstance(applied, dict) and "outgroup" in applied:
+        return True, applied.get("outgroup") or None
+    return False, None
+
+
+def recompute_outgroup_changed(job_dir: Path, requested: Any, stored: Any) -> bool:
+    """Whether a recompute names an outgroup the live tree is not built on.
+
+    Compared with the outgroup the installed generation actually applied, not
+    with the stored request: a failed recompute has already persisted its
+    outgroup, so a retry of the same request must still count as a change.
+    Jobs whose metadata does not record it fall back to the stored setting.
+    """
+    requested = str(requested or "").strip()
+    if not requested:
+        return False
+    known, applied = installed_generation_outgroup(job_dir)
+    baseline = applied if known else stored
+    return requested != str(baseline or "").strip()
+
+
 def commit_recompute_tree_state(job_dir: Path,
                                 new_structure: Dict[str, Any],
                                 initial_state: Optional[Dict[str, Any]] = None,
                                 task_logger=None,
-                                builder_newick: Optional[str] = None) -> Dict[str, Any]:
+                                builder_newick: Optional[str] = None,
+                                requested_outgroup: Optional[str] = None,
+                                ) -> Dict[str, Any]:
     """Install a freshly recomputed topology into the LATEST tree state.
 
     Recompute runs for minutes without the tree-state lock, so the state it
@@ -2474,6 +2600,23 @@ def commit_recompute_tree_state(job_dir: Path,
             previous_target = (
                 initial_state.get("root_target") or initial_state.get("root")
             )
+        if (requested_outgroup and initial_state.get("root_mode")
+                and _rooting_intent(state) != _rooting_intent(initial_state)):
+            # The user picked a rooting WHILE this recompute ran: that choice
+            # is newer than the outgroup request, so it wins. (No recorded
+            # starting mode means nothing to compare against.)
+            if task_logger:
+                task_logger.info(
+                    "event=recompute.requested_outgroup_superseded outgroup=%s mode=%s",
+                    requested_outgroup, previous_mode,
+                )
+            requested_outgroup = None
+        if requested_outgroup:
+            # This recompute was asked for a different outgroup: that request is
+            # newer than the viewer rooting it started from. The outgroup branch
+            # of _reapply_rooting_after_recompute falls back to midpoint if the
+            # tip is gone.
+            previous_mode, previous_target = "outgroup", requested_outgroup
 
         # Capture the old clade's tips before the new structure replaces the old
         # one: the internal-node ID alone cannot be found again in a recomputed
@@ -2620,7 +2763,8 @@ def recompute_tree(
     logger,
     event_job_id: Optional[str] = None,
     rq_job=None,
-    use_current_input: bool = False
+    use_current_input: bool = False,
+    outgroup_changed: bool = False,
 ) -> Dict[str, Any]:
     """Recompute into an isolated workspace, then install validated outputs.
 
@@ -2650,6 +2794,7 @@ def recompute_tree(
             rq_job=rq_job,
             use_current_input=use_current_input,
             output_dir=output_dir,
+            outgroup_changed=outgroup_changed,
         )
 
 
@@ -2692,6 +2837,18 @@ def _install_recompute_outputs(job_dir: Path, output_dir: Path) -> None:
     elif staged_report_gz.is_file():
         os.replace(staged_report_gz, gz_path(live_report))
 
+    # RAxML-NG's transfer-bootstrap tree, which tree_pruned_metadata.json names
+    # as "tbe_tree". Optional: only a bootstrapped RAxML-NG run writes it. Drop
+    # a live copy from an earlier recompute when this run produced none, so the
+    # file never describes a different generation from the tree beside it.
+    tbe_relative = Path("tree/tree_pruned_tbe.newick")
+    staged_tbe = output_dir / tbe_relative
+    live_tbe = job_dir / tbe_relative
+    if staged_tbe.is_file():
+        os.replace(staged_tbe, live_tbe)
+    else:
+        discard_artifact(live_tbe)
+
     # MrBayes writes a family of convergence/result files next to its command
     # file. Install the family as one generation and remove members left by an
     # older run (for example run3/run4 files after recomputing with two runs).
@@ -2730,6 +2887,7 @@ def _recompute_tree_staged(
     rq_job=None,
     use_current_input: bool = False,
     output_dir: Optional[Path] = None,
+    outgroup_changed: bool = False,
 ) -> Dict[str, Any]:
     """
     Re-run the alignment, trimming, and tree inference pipeline 
@@ -2808,6 +2966,7 @@ def _recompute_tree_staged(
     skip_step("orient", "Orientation Check (skipped)")
     skip_step("blast", "BLAST Search (skipped)")
     skip_step("its", "ITS Region Extraction (skipped)")
+    _note_unextracted_records(job_dir, alignment_pruned_path, logger)
     
     # 3. Re-align
     # We need alignment params. Assuming they are in job_params or we use defaults.
@@ -2929,12 +3088,19 @@ def _recompute_tree_staged(
     builder_newick = Path(tree_pruned_newick).read_text().strip()
     _install_recompute_outputs(job_dir, output_dir)
 
+    # A recompute that asked for a NEW outgroup must root on it, not have the
+    # builder's outgroup root overwritten by the viewer's older rooting choice.
+    # Only when the builder actually applied it (no outgroup_warning).
+    requested_outgroup = None
+    if outgroup_changed and not metadata.get("outgroup_warning"):
+        requested_outgroup = metadata.get("outgroup") or None
     tree_json = commit_recompute_tree_state(
         job_dir,
         new_structure,
         initial_state=tree_json,
         task_logger=logger,
         builder_newick=builder_newick,
+        requested_outgroup=requested_outgroup,
     )
     # The commit above rewrites tree_state.json, which would otherwise read as
     # "the user edited the viewer since this run started" and make a duplicate
@@ -3254,7 +3420,11 @@ def apply_blast_query_sequence_of_interest(job_dir: Path,
             if isinstance(row, dict) and row.get("blast_query") is True]
     if len(rows) != 1:
         return None
-    wanted = [str(rows[0].get(key) or "").strip() for key in ("fasta_header", "name")]
+    # pipeline_fasta_header is the header after the worker's ID uniquification
+    # (record_blast_query_final_header()); it is the tip's real name, so it
+    # goes first and also drives the first-token fallback below.
+    wanted = [str(rows[0].get(key) or "").strip()
+              for key in ("pipeline_fasta_header", "fasta_header", "name")]
     wanted = [name for name in wanted if name]
     if not wanted:
         return None
@@ -3345,17 +3515,16 @@ def _carry_collapsed_annotation(removed, survivor) -> None:
     exclusive** here: Newick has no representation for an internal node holding
     both (Biopython concatenates them into an invented label such as
     ``CladeA95``, which is why `tree_to_newick_string` refuses to serialize
-    one). So the survivor's own annotation always wins, and the collapsed
-    node's is used only when the survivor carries neither.
+    one). Two numeric supports merge to the larger (`merge_support_labels`),
+    because which of the two nodes survives depends on where the root is;
+    otherwise the survivor's own annotation wins, and the collapsed node's is
+    used only when the survivor carries neither. (IQ-TREE dual SH-aLRT/UFBoot
+    support is parsed as an internal name, so names are carried too.)
     """
-    if survivor.confidence is not None or survivor.name is not None:
-        return
-    if removed.confidence is not None:
-        survivor.confidence = removed.confidence
-    elif removed.name is not None:
-        # IQ-TREE dual SH-aLRT/UFBoot support is parsed as an internal name
-        # rather than as ``confidence``, so the label is worth carrying too.
-        survivor.name = removed.name
+    survivor.confidence, survivor.name = merge_support_labels(
+        (survivor.confidence, survivor.name),
+        (removed.confidence, removed.name),
+    )
 
 
 def _collapse_unifurcations(tree) -> None:

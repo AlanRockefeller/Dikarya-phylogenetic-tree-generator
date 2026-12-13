@@ -28,14 +28,14 @@ from app.api_v1.job_defaults import (
     DEFAULT_TREE_METHOD,
 )
 from app.api_v1.jobs import (
-    DOWNLOADABLE_ARTIFACTS, LOG_NAMES, _guess_mime, artifact_path,
-    get_owned_job_or_404, list_available_artifacts, serialize_job,
+    DOWNLOADABLE_ARTIFACTS, LOG_NAMES, MRBAYES_NAME_MAP_ARTIFACT, _guess_mime,
+    artifact_path, get_owned_job_or_404, list_available_artifacts, serialize_job,
 )
 from app.api_v1.openapi import build_spec
 from app.config import Config
 from app.extensions import db, limiter
 from app.models import ApiToken, Job
-from app.services.artifact_storage import read_artifact_bytes
+from app.services.artifact_storage import artifact_exists, read_artifact_bytes
 from app.services.security_utils import validate_safe_file_path, coerce_bool
 from app.services.job_id_service import generate_job_id
 from app.services.raxml_validator import DEFAULT_BOOTSTRAP_CUTOFF
@@ -132,7 +132,9 @@ PUBLIC_INPUT_TYPE_ALIASES = {
     "accession_list":  "accession_list",
     "accessions":      "accession_list",
 }
-VALID_ALIGNERS    = {"mafft", "muscle", "clustalo", "iqtree_builtin", "default"}
+# No "iqtree_builtin": it runs `--align-only`, which no installed iqtree3
+# has, so such a job was accepted and then failed at ALIGN.
+VALID_ALIGNERS    = {"mafft", "muscle", "clustalo", "default"}
 VALID_TRIMMERS    = {"none", "trimal_gappy", "trimal", "bmge"}
 
 # Per-field limits used in both create and recompute paths. Kept in one place
@@ -644,6 +646,36 @@ def create_job():
         input_type = "pasted_sequence"
     else:
         input_type = "accession_list"
+
+    # Refuse combinations the worker would refuse or silently drop: a
+    # pasted_sequence job never reads `accessions`, and an accession_list job
+    # BLASTs exactly one accession for homologs and fails on any other count.
+    if input_type == "pasted_sequence" and accessions:
+        return error_response(
+            code="validation_failed",
+            message=(
+                "`accessions` cannot be combined with a pasted_sequence job: "
+                "the pipeline would ignore them. Put every sequence in "
+                "`sequence` as FASTA, or submit an accession_list job with "
+                "one accession."
+            ),
+            status=422,
+            details={"fields": ["sequence", "accessions"],
+                     "input_type": input_type},
+        )
+    if input_type == "accession_list" and len(accessions or []) != 1:
+        return error_response(
+            code="validation_failed",
+            message=(
+                "An accession_list job takes exactly one GenBank accession, "
+                "which is BLASTed for homologs to build the tree. To build a "
+                "tree from several known sequences, send them as FASTA in "
+                "`sequence`."
+            ),
+            status=422,
+            details={"field": "accessions",
+                     "count": len(accessions or []), "max_items": 1},
+        )
 
     job_params = {
         "input_type":        input_type[:64],
@@ -1159,7 +1191,18 @@ def recompute_job(job_id):
             if err: return err
             overrides["notes"] = v
 
+        # Same flag as the web recompute route: a different, non-empty outgroup
+        # must root the new tree instead of the viewer's older rooting choice.
+        # A per-request control flag, never written to input_info.json.
+        # Compared with what the live tree was built on, so retrying a failed
+        # recompute with the same outgroup still roots on it.
+        from app.services.tree_edit_service import recompute_outgroup_changed
+        outgroup_changed = "outgroup" in overrides and recompute_outgroup_changed(
+            job_dir, overrides.get("outgroup"), params.get("outgroup")
+        )
         params.update(overrides)
+        if outgroup_changed:
+            params["outgroup_changed"] = True
         # Same split as the web recompute route: strict for a value the caller
         # supplied (or for an IQ-TREE configuration newly requested through a
         # tree_method override), lenient for one inherited from a job that
@@ -1209,6 +1252,23 @@ def recompute_job(job_id):
         if created:
             from app.services.tree_undo_service import clear_undo_checkpoint
             clear_undo_checkpoint(job_dir)
+            # Only the request that created this run may update the stored
+            # settings, as in the browser route; otherwise GET /jobs/<id>
+            # reports the old parameters and an empty follow-up recompute
+            # silently reverts to them. Per-request control flags stay out.
+            if overrides and params_path.exists():
+                persisted = {
+                    k: v for k, v in params.items()
+                    if k not in ("use_current_input", "outgroup_changed")
+                }
+                try:
+                    from app.services.artifact_storage import write_json_atomic
+                    write_json_atomic(params_path, persisted)
+                except OSError as write_err:
+                    logger.warning(
+                        "Could not persist v1 recompute overrides for job %s: %s",
+                        job_id, write_err,
+                    )
             job.status = "queued"
             metrics = job.metrics or {}
             metrics["recompute_requested_at"] = datetime.utcnow().isoformat()
@@ -1282,6 +1342,29 @@ def download_job_file(job_id, name):
             as_attachment=True,
             download_name=name,
             mimetype=_guess_mime(name),
+        )
+
+    if name == MRBAYES_NAME_MAP_ARTIFACT:
+        # Same key the browser's MrBayes zip ships: the stored map when it
+        # agrees with the run's alignment, else one rebuilt from it.
+        from io import BytesIO
+
+        from app.api.routes import _mrbayes_name_map_text
+
+        if not artifact_exists(job_dir / "tree" / "mrbayes_input.nex"):
+            return error_response(
+                code="not_found", message="File not available yet.", status=404
+            )
+        text = _mrbayes_name_map_text(job_dir)
+        if text is None:
+            return error_response(
+                code="not_found", message="File not available yet.", status=404
+            )
+        return send_file(
+            BytesIO(text.encode("utf-8")),
+            as_attachment=True,
+            download_name=name,
+            mimetype="text/plain",
         )
 
     p = artifact_path(job_id, name)

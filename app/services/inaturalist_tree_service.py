@@ -2024,20 +2024,50 @@ DNA_BARCODE_ITS_FIELD_NAME = "DNA Barcode ITS"
 DNA_BARCODE_FIELD_NAME = "DNA Barcode"
 
 
-def observation_barcode_value(observation: Dict[str, Any]) -> Optional[str]:
-    """The observation's raw barcode text: its DNA Barcode ITS when that holds
-    usable DNA, else its generic DNA Barcode when that does, else whatever the
-    ITS field holds (so an unusable ITS value is still reported as such)."""
+def observation_barcode_field(observation: Dict[str, Any]) -> Tuple[Optional[str], str]:
+    """``(value, field_name)``: observation_barcode_value plus the field it came from."""
     from app.services.fasta_utils import clean_dna_sequence
     its = extract_observation_field_value(observation, DNA_BARCODE_ITS_FIELD_NAME)
     if its and clean_dna_sequence(its):
-        return its
+        return its, DNA_BARCODE_ITS_FIELD_NAME
     generic = extract_observation_field_value(observation, DNA_BARCODE_FIELD_NAME)
     if generic and clean_dna_sequence(generic):
         logger.info("event=inat.barcode_from_generic_field field=%s",
                     DNA_BARCODE_FIELD_NAME)
-        return generic
-    return its
+        return generic, DNA_BARCODE_FIELD_NAME
+    return its, DNA_BARCODE_ITS_FIELD_NAME
+
+
+def observation_barcode_value(observation: Dict[str, Any]) -> Optional[str]:
+    """The observation's raw barcode text: its DNA Barcode ITS when that holds
+    usable DNA, else its generic DNA Barcode when that does, else whatever the
+    ITS field holds (so an unusable ITS value is still reported as such)."""
+    return observation_barcode_field(observation)[0]
+
+
+def sequence_has_its_landmark(sequence: str) -> bool:
+    """True when ``sequence`` carries an ITS landmark on either strand.
+
+    The ORIENT motifs (ITS1-F site, 5.8S core, ITS4 site) within CORE_MAX_MM
+    mismatches. A generic "DNA Barcode" field can hold any marker (LSU, TEF1,
+    RPB2...), so it is treated as ITS only with this evidence.
+    """
+    from app.services.orientation_service import (
+        CORE_MAX_MM, FWD_MOTIFS, REV_MOTIFS, best_hit,
+    )
+    seq = str(sequence or "")
+    return any(best_hit(seq, motif, CORE_MAX_MM) is not None
+               for motif in list(FWD_MOTIFS) + list(REV_MOTIFS))
+
+
+def observation_barcode_is_its(observation: Dict[str, Any]) -> bool:
+    """Whether the observation's barcode may be treated as ITS: it came from
+    the DNA Barcode ITS field, or from the generic field with an ITS landmark."""
+    from app.services.fasta_utils import clean_dna_sequence
+    value, field = observation_barcode_field(observation)
+    if field == DNA_BARCODE_ITS_FIELD_NAME:
+        return True
+    return sequence_has_its_landmark(clean_dna_sequence(value or "") or "")
 
 
 GENBANK_ACCESSION_RE = re.compile(r"^[A-Z]{1,3}_?[0-9]{5,9}(?:\.[0-9]+)?$")
@@ -2064,15 +2094,41 @@ def _dna_matches_with_terminal_overhangs(first: str, second: str) -> bool:
     return first_norm in second_norm or second_norm in first_norm
 
 
-def _observation_id_pattern(observation_id: int) -> re.Pattern:
-    obs_id = str(int(observation_id))
-    return re.compile(rf"(?<!\d){re.escape(obs_id)}(?!\d)", re.IGNORECASE)
+def _other_observation_references(name: str, observation_id: int) -> List[str]:
+    """Observation references in ``name`` that are not this iNat observation.
+
+    The compact ``MO123456`` form is ignored: it is shape-identical to a
+    GenBank accession, and an accession is not a competing observation.
+    """
+    from app.services.mycomap_service import extract_mycomap_observation_references
+    own = f"inat:{int(observation_id)}"
+    return [
+        ref for ref in extract_mycomap_observation_references(
+            str(name or ""), allow_compact_mo=False)
+        if ref != own
+    ]
 
 
 def _name_has_observation_id(name: str, observation_id: int) -> bool:
+    """Whether a tip label names this iNaturalist observation.
+
+    An explicit iNaturalist reference ("iNat123456", "inat:123456", an
+    observations URL) always counts. A bare number counts only when it is not
+    glued to letters (so the digits inside the accession "AB123456" do not),
+    has at least six digits, and the label names no other observation --
+    MycoMap sample labels embed the number as "...-DIK-A55-238849364-...".
+    """
     if not name or not observation_id:
         return False
-    return bool(_observation_id_pattern(observation_id).search(str(name)))
+    from app.services.mycomap_service import extract_mycomap_observation_references
+    text = str(name)
+    refs = extract_mycomap_observation_references(text, allow_compact_mo=False)
+    if f"inat:{int(observation_id)}" in refs:
+        return True
+    obs_id = str(int(observation_id))
+    if len(obs_id) < 6 or _other_observation_references(text, observation_id):
+        return False
+    return bool(re.search(rf"(?<![A-Za-z0-9]){re.escape(obs_id)}(?!\d)", text))
 
 
 def _name_has_inat_token(name: str, observation_id: int) -> bool:
@@ -2143,7 +2199,8 @@ def _find_observation_source_tip_name(sequences: List[Dict[str, Any]],
 
 
 def _maybe_add_inat_its_sequence(observation: Dict[str, Any], observation_id: int,
-                                  sequences: List[Dict[str, Any]]
+                                  sequences: List[Dict[str, Any]],
+                                  barcode_is_query: bool = False,
                                   ) -> Tuple[Optional[str], Optional[str]]:
     """Ensure the observation's `DNA Barcode ITS` is represented in the tree.
 
@@ -2154,8 +2211,13 @@ def _maybe_add_inat_its_sequence(observation: Dict[str, Any], observation_id: in
         sequence matches the ITS field, allowing terminal overhangs, or None.
     When ``matched_name`` is set the existing record is left in place
     (no duplicate); the highlighter colors it blue using this metadata.
+
+    A barcode from the generic "DNA Barcode" field is labelled by that field,
+    and is appended only when it shows an ITS landmark or is itself the query
+    of the search being imported (``barcode_is_query``) -- never added to
+    someone else's ITS search on the assumption that it is ITS.
     """
-    raw_its = observation_barcode_value(observation)
+    raw_its, barcode_field = observation_barcode_field(observation)
     if not raw_its:
         return None, None
     from app.services.fasta_utils import clean_dna_sequence
@@ -2203,6 +2265,11 @@ def _maybe_add_inat_its_sequence(observation: Dict[str, Any], observation_id: in
         if _CONTAMINANT_LABEL_RE.search(str(s.get("name") or "")):
             continue
         if _normalize_dna_for_match(s.get("sequence") or "") == its_norm:
+            # Identical DNA is not shared provenance: a record that names a
+            # different observation is another collection, so it keeps its
+            # label and the source is added as its own record below.
+            if _other_observation_references(s.get("name") or "", observation_id):
+                continue
             # Rename the matching tip so the iNaturalist observation # is
             # visible directly in the tree label. The first token (usually
             # a GenBank accession) is preserved; iNat<id> is inserted
@@ -2214,8 +2281,15 @@ def _maybe_add_inat_its_sequence(observation: Dict[str, Any], observation_id: in
             new_name = _source_tip_label_with_inat(original, observation_id)
             s["name"] = new_name
             return None, new_name
+    if (barcode_field != DNA_BARCODE_ITS_FIELD_NAME and not barcode_is_query
+            and not sequence_has_its_landmark(cleaned)):
+        logger.info(
+            "event=inat_tree.generic_barcode_not_added observation_id=%s field=%s "
+            "reason=no_its_landmark", observation_id, barcode_field,
+        )
+        return None, None
     # Name with the iNat<id> token so the highlighter colors it blue.
-    name = f"iNat{int(observation_id)} (observation DNA Barcode ITS)"
+    name = f"iNat{int(observation_id)} (observation {barcode_field})"
     sequences.append({
         "name": name,
         "sequence": cleaned,
@@ -2226,6 +2300,66 @@ def _maybe_add_inat_its_sequence(observation: Dict[str, Any], observation_id: in
         "subject_cover": None,
         "blast_metrics_available": False,
     })
+    return name, None
+
+
+def _ensure_chosen_mycomap_org_sequence(observation_id: int, sequence_id: str,
+                                        sequences: List[Dict[str, Any]]
+                                        ) -> Tuple[Optional[str], Optional[str]]:
+    """Make sure the MycoMap.org sequence the tree was built for is a tip.
+
+    For an observation with no DNA field the tree runs on one MycoMap.org
+    sequence's BLAST, but nothing guarantees that BLAST lists the sequence
+    itself, so the tree could hold references alone -- or the highlighter could
+    pick a sibling sequence of the same observation. Returns ``(added_name,
+    matched_name)`` with the same meaning as _maybe_add_inat_its_sequence.
+    """
+    wanted = str(sequence_id or "").strip()
+    if not re.fullmatch(r"\d{1,12}", wanted):
+        return None, None
+    token = re.compile(rf"(?<![\w#])MycoMap#{wanted}(?!\d)")
+    for s in sequences:
+        if (str(s.get("mycomap_sequence_id") or "") == wanted
+                or token.search(str(s.get("name") or ""))):
+            return None, str(s.get("name") or "")
+
+    from app.services.mycomap_org_service import OrgResultError, fetch_sequence
+    try:
+        record = fetch_sequence(wanted)
+    except OrgResultError as exc:
+        # A refused key (401/403) is a 502 too, but not retryable: report it
+        # rather than have the worker wait out an outage that is not one.
+        if exc.status in (429, 502, 503) and getattr(exc, "retryable", True):
+            raise InatTreeError(str(exc), status=503,
+                                details={"mycomap_unavailable": True}) from exc
+        raise InatTreeError(
+            f"MycoMap.org sequence {wanted}, chosen for observation "
+            f"{observation_id}, could not be read: {exc}",
+            status=422, failure_code="inat_tree_mycomap_org_choice_invalid",
+        ) from exc
+
+    chosen_norm = _normalize_dna_for_match(record.get("sequence") or "")
+    for s in sequences:
+        name = str(s.get("name") or "")
+        if (chosen_norm and _name_has_observation_id(name, observation_id)
+                and not _CONTAMINANT_LABEL_RE.search(name)
+                and _dna_matches_with_terminal_overhangs(s.get("sequence") or "", chosen_norm)):
+            return None, name
+
+    record = dict(record)
+    name = str(record.get("name") or f"MycoMap#{wanted}")
+    if not _name_has_observation_id(name, observation_id):
+        name = f"{name} iNat{int(observation_id)}"
+    record["name"] = name
+    record.setdefault("identity", None)
+    record.setdefault("query_cover", None)
+    record.setdefault("subject_cover", None)
+    record.setdefault("blast_metrics_available", False)
+    sequences.append(record)
+    logger.info(
+        "event=inat_tree.mycomap_org_sequence_added observation_id=%s sequence_id=%s",
+        observation_id, wanted,
+    )
     return name, None
 
 
@@ -2617,7 +2751,10 @@ def _create_mycomap_blast_from_observation(observation: Dict[str, Any],
             "Mycomap BLAST Results URL.",
             status=422,
         )
-    job_title = f"iNat{int(observation_id)} DNA Barcode ITS"
+    # A generic "DNA Barcode" with no ITS landmark is not called ITS.
+    job_title = (f"iNat{int(observation_id)} DNA Barcode ITS"
+                 if observation_barcode_is_its(observation)
+                 else f"iNat{int(observation_id)} {DNA_BARCODE_FIELD_NAME}")
     # Alan 8/5/26 - Collect why a lookup failed so a discovery timeout can say
     # what actually went wrong instead of always blaming MycoMap's queue.
     discovery_warnings: List[str] = []
@@ -3578,6 +3715,8 @@ def prepare_inat_tree_job(observation_id: int, *, include_ncbi: bool = True,
     mycomap_url = _select_mycomap_its_result_url(
         raw_mycomap_url, title_fetcher=fetch_mycomap_result_title,
     )
+    # The search the observation already pointed at, before any fallback.
+    field_mycomap_url = mycomap_url
     saved_mycomap_urls = _extract_mycomap_result_urls(raw_mycomap_url)
     if len(saved_mycomap_urls) > 1:
         selected_index = (
@@ -3611,6 +3750,7 @@ def prepare_inat_tree_job(observation_id: int, *, include_ncbi: bool = True,
         # finish against the search that pass actually started.
         mycomap_url = org_fallback["org_url"]
     from app.services.fasta_utils import clean_dna_sequence as _clean_dna
+    chosen_org_sequence_id = None
     if (not mycomap_url
             and not _clean_dna(observation_barcode_value(observation) or "")):
         # No DNA field on iNaturalist: use MycoMap.org's sequence -- the one
@@ -3620,13 +3760,15 @@ def prepare_inat_tree_job(observation_id: int, *, include_ncbi: bool = True,
             # The choice was validated when the job was created; MycoMap.org
             # being briefly unreachable now must not lose it.
             chosen_org = {"url": (f"https://mycomap.org/blast-results/"
-                                  f"{int(observation_id)}/{int(mycomap_org_sequence_id)}")}
+                                  f"{int(observation_id)}/{int(mycomap_org_sequence_id)}"),
+                          "sequence_id": str(int(mycomap_org_sequence_id))}
         else:
             chosen_org = _choose_mycomap_org_sequence(
                 observation_id, org_sequences, mycomap_org_sequence_id,
             )
         if chosen_org:
             mycomap_url = chosen_org["url"]
+            chosen_org_sequence_id = chosen_org.get("sequence_id")
             _report_progress(
                 progress,
                 "The observation has no DNA field on iNaturalist; using "
@@ -3959,9 +4101,19 @@ def prepare_inat_tree_job(observation_id: int, *, include_ncbi: bool = True,
         )
 
     # Ensure an observation's own ITS barcode is represented in the tree.
+    # The barcode is this search's own query when the observation had no
+    # search saved, or the search in use is the one created from the barcode.
+    created_url = str((mycomap_rerun_details or {}).get("created_mycomap_url") or "").strip()
+    barcode_is_query = (not field_mycomap_url
+                        or bool(created_url and created_url == mycomap_url))
     added_inat_its, matched_inat_its_tip = _maybe_add_inat_its_sequence(
-        observation, observation_id, sequences
+        observation, observation_id, sequences, barcode_is_query=barcode_is_query,
     )
+    if chosen_org_sequence_id and not (added_inat_its or matched_inat_its_tip):
+        # No DNA field: the tree is for the chosen MycoMap.org sequence.
+        added_inat_its, matched_inat_its_tip = _ensure_chosen_mycomap_org_sequence(
+            observation_id, chosen_org_sequence_id, sequences,
+        )
     if not genus:
         genus = _resolve_inat_genus(
             observation,

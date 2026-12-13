@@ -69,15 +69,12 @@ class MaxSequencesPropagationTests(unittest.TestCase):
             [h["accession"] for h in result["hit_details"]],
         )
 
-    def test_text_fallback_parse_uses_the_same_limit(self):
+    def test_non_json_body_is_unreadable_not_scraped(self):
+        # The old text fallback scraped accession-shaped strings out of any
+        # non-JSON body; that produced hit lists nobody searched for.
         text = " ".join(f"MK{i:06d}" for i in range(300))
-        result = self._fetch(text, max_sequences=200)
-        self.assertEqual(len(result["accessions"]), 200)
-
-    def test_text_fallback_parse_defaults_to_fifty(self):
-        text = " ".join(f"MK{i:06d}" for i in range(300))
-        result = self._fetch(text)
-        self.assertEqual(len(result["accessions"]), 50)
+        with self.assertRaises(blast_service.BlastSearchUnavailable):
+            self._fetch(text, max_sequences=200)
 
     def test_nonsense_limits_fall_back_to_the_default(self):
         for bad in (None, 0, -5, "not a number"):
@@ -147,7 +144,7 @@ class NoFixedTempFileTests(unittest.TestCase):
         self.assertNotIn("/tmp/blast_debug_response.json", code)
         self.assertNotIn("write_text(json.dumps(data", code)
 
-    def test_missing_blastoutput2_returns_empty_and_writes_nothing(self):
+    def test_missing_blastoutput2_is_unreadable_and_writes_nothing(self):
         import pathlib
         written = []
         original = pathlib.Path.write_text
@@ -162,8 +159,8 @@ class NoFixedTempFileTests(unittest.TestCase):
                          return_value=_response(payload)),
             patch.object(pathlib.Path, "write_text", _spy),
         ):
-            result = blast_service._fetch_blast_results("RID123")
-        self.assertEqual(result, {"accessions": [], "hit_details": []})
+            with self.assertRaises(blast_service.BlastSearchUnavailable):
+                blast_service._fetch_blast_results("RID123")
         self.assertEqual(written, [])
 
 

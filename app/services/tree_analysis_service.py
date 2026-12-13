@@ -45,7 +45,7 @@ logger = logging.getLogger(__name__)
 
 # Bump when the prompt or the metric set changes in a way that would make a
 # stored review misleading. Cached reviews with a different version are ignored.
-REVIEW_SCHEMA_VERSION = 12
+REVIEW_SCHEMA_VERSION = 13
 
 CACHE_RELATIVE_PATH = Path("analysis") / "claude_review.json"
 
@@ -812,6 +812,10 @@ def _pairwise_pairs(count: int) -> Tuple[List[Tuple[int, int]], bool]:
 def _pairwise_summary(records: List[Tuple[str, str]]) -> Dict[str, Any]:
     """Mean identity and overlap over columns where both members have a base.
 
+    "A base" means an unambiguous A/C/G/T, as in the closest-type callout and
+    the alignment viewer: counting N against N as a match and N against A as a
+    mismatch moved a 12%-N job's identity by about 11 points.
+
     Identity alone hides the case this is really about: two ITS reads covering
     different halves of the locus can be 100% identical over the twenty columns
     they share. The overlap distribution is what tells the reviewer whether an
@@ -838,7 +842,7 @@ def _pairwise_summary(records: List[Tuple[str, str]]) -> Dict[str, Any]:
         compared = 0
         matches = 0
         for a, b in zip(left, right):
-            if a in GAP_CHARS or b in GAP_CHARS:
+            if a not in UNAMBIGUOUS or b not in UNAMBIGUOUS:
                 continue
             compared += 1
             if a == b:
@@ -853,8 +857,9 @@ def _pairwise_summary(records: List[Tuple[str, str]]) -> Dict[str, Any]:
         ),
         "pairwise_overlap": {
             "definition": (
-                "Columns where both members of a pair carry a residue; the "
-                "pairwise identity is measured only over those."
+                "Columns where both members of a pair carry an unambiguous base "
+                "(A, C, G or T); gaps, N and other ambiguity codes are skipped. "
+                "The pairwise identity is measured only over those columns."
             ),
             "pairs_compared": len(pairs),
             "pairs_sampled": sampled,
@@ -1184,7 +1189,10 @@ def _maximal_strong_clades(
 
 
 def _topology_digest(
-    tree, tip_counts_by_id: Dict[int, int], strong_threshold: Optional[float]
+    tree,
+    tip_counts_by_id: Dict[int, int],
+    strong_threshold: Optional[float],
+    search_roots: Optional[Sequence[Any]] = None,
 ) -> Dict[str, Any]:
     """Which tips group with which, as a bounded list of groups.
 
@@ -1216,7 +1224,9 @@ def _topology_digest(
         return tip_counts_by_id.get(id(clade), 0)
 
     basis = "strong_support"
-    groups = _maximal_strong_clades(root.clades, strong_threshold)
+    groups = _maximal_strong_clades(
+        root.clades if search_roots is None else search_roots, strong_threshold
+    )
     supported_total = len(groups)
     # Which groups came OUT of a reopening. Reopening replaces one oversized
     # clade and leaves every other outermost supported clade of the tree
@@ -1363,6 +1373,21 @@ def summarize_tree(
     terminal_lengths: List[float] = []
     tip_rows: List[Dict[str, Any]] = []
 
+    # A binary root with exactly one tip child (the usual shape after rooting
+    # on a single outgroup) also splits one edge in two: the tip's terminal
+    # edge and its sibling's "stem" are the same unrooted edge, and the stem
+    # is the trivial split {tip} | rest. Counting the stem as an internal node
+    # reported a phantom, usually unsupported, split, made the outgroup edge
+    # look like the longest internal branch, and left the tip itself at the 0
+    # that root_with_outgroup writes.
+    root_children = list(root.clades)
+    root_tip = root_stem = None
+    if len(root_children) == 2:
+        tip_children = [child for child in root_children if not child.clades]
+        if len(tip_children) == 1:
+            root_tip = tip_children[0]
+            root_stem = next(child for child in root_children if child.clades)
+
     tips_missing_branch_length = 0
     for clade in terminals:
         if clade.branch_length is None:
@@ -1374,6 +1399,8 @@ def summarize_tree(
             tips_missing_branch_length += 1
             continue
         length = float(clade.branch_length)
+        if clade is root_tip and root_stem.branch_length is not None:
+            length += float(root_stem.branch_length)
         terminal_lengths.append(length)
         row: Dict[str, Any] = {
             "name": str(clade.name or ""),
@@ -1397,7 +1424,6 @@ def summarize_tree(
     # Counting them separately invented an extra internal node, usually an
     # unsupported one (only one of the pair carries the label), and halved that
     # edge in the branch-length quantiles.
-    root_children = list(root.clades)
     merged_root_children = (
         root_children
         if len(root_children) == 2 and all(child.clades for child in root_children)
@@ -1414,9 +1440,10 @@ def summarize_tree(
         # does not have.
         if clade is not root and len(clade.clades) > 2:
             polytomies += 1
-        if clade is root or id(clade) in merged_ids:
-            # The root carries no support of its own, and the merged pair is
-            # added once below as a single split.
+        if clade is root or clade is root_stem or id(clade) in merged_ids:
+            # The root carries no support of its own, the merged pair is added
+            # once below as a single split, and a root tip's stem is part of
+            # that tip's terminal edge, not a split at all.
             continue
         value, dual = _clade_support(clade)
         splits.append({
@@ -1459,10 +1486,11 @@ def summarize_tree(
 
     scored = len(support_values)
     tip_rows.sort(key=lambda row: row["_raw_branch_length"], reverse=True)
+    # The stem's length is already inside the root tip's terminal length.
     total_length = sum(terminal_lengths) + sum(
         float(clade.branch_length)
         for clade in internals
-        if clade.branch_length is not None
+        if clade.branch_length is not None and clade is not root_stem
     )
 
     # A tip is called an outlier when it is far outside the bulk of terminal
@@ -1549,9 +1577,12 @@ def summarize_tree(
         "internal_node_definition": (
             "Internal nodes are informative splits, not Newick nodes: the root is "
             "not one, and an artificial binary root's two children are one split "
-            "with one edge, of length equal to both halves."
+            "with one edge, of length equal to both halves. When one of those "
+            "two children is a tip, the edge is that tip's terminal branch: its "
+            "length includes its sibling's, and the sibling is not counted as "
+            "an internal node."
         ),
-        "artificial_root_edge_merged": bool(merged_root_children),
+        "artificial_root_edge_merged": bool(merged_root_children or root_tip is not None),
         "total_branch_length": _round_metric(total_length),
         "non_root_polytomies": polytomies,
         # Named for what it is: the degree of the root as serialized in this
@@ -1635,7 +1666,12 @@ def summarize_tree(
         # aggregate; without this the review can say a tree is well supported
         # but never what it supports.
         "clade_structure": _topology_digest(
-            tree, _tip_counts_by_clade(tree), strong_threshold
+            tree, _tip_counts_by_clade(tree), strong_threshold,
+            # Search below the stem: it is the trivial split {root tip} | rest,
+            # so it is never a grouping worth listing however it is labelled.
+            search_roots=(
+                list(root_stem.clades) + [root_tip] if root_stem is not None else None
+            ),
         ),
         "longest_terminal_branches": longest_listed,
         "longest_terminal_branches_share_of_total_percent": longest_share,
@@ -1890,6 +1926,29 @@ def _rooting_state(job_dir: Path, job_details: Dict[str, Any]) -> Dict[str, Any]
         # record themselves.
         mode = "midpoint" if midpoint is True else ""
 
+    # Auto rooting records root_mode "auto" even when it chose no target: on a
+    # midpoint fallback, and when it is waiting for the user to name a sequence
+    # of interest. Only the automatic modes are checked -- a later manual
+    # reroot can leave a stale rooting_info behind on a TIP state.
+    rooting_info = state.get("rooting_info")
+    chosen_by = rooting_info.get("chosen_by") if isinstance(rooting_info, dict) else None
+    if mode in ("auto", "most_divergent_hit") and chosen_by in (
+        "midpoint_fallback", "user_prompt_required"
+    ):
+        if midpoint is True:
+            mode = "midpoint_fallback" if chosen_by == "midpoint_fallback" else "midpoint"
+        else:
+            base["recorded_root_mode"] = recorded_mode
+            base["description"] = (
+                "Automatic rooting chose no target"
+                + (" and its midpoint fallback was not recorded as applied"
+                   if chosen_by == "midpoint_fallback"
+                   else " and is waiting for the user to pick a sequence of interest")
+                + ", so how this tree is rooted is unspecified. Do not say it is "
+                "unrooted, midpoint-rooted or outgroup-rooted. " + _UNKNOWN_ROOTING_NOTE
+            )
+            return base
+
     if not mode:
         base["description"] = (
             "The viewer's saved state carries no rooting information"
@@ -2001,6 +2060,12 @@ def _iqtree_alrt_only(tree_metadata: Dict[str, Any], job_details: Dict[str, Any]
         return True
     if method != "iqtree":
         return False
+    # What the builder recorded it computed wins over counts: an explicit
+    # bootstrap of 0 is skipped by _first_positive_int, which then fell back to
+    # the 1000 still sitting in input_info.json and read SH-aLRT as UFBoot.
+    recorded = str(tree_metadata.get("support_type") or "").lower()
+    if recorded in ("alrt", "ufboot", "alrt_ufboot"):
+        return recorded == "alrt"
     alrt = _first_positive_int(
         tree_metadata.get("alrt_replicates"), job_details.get("alrt_replicates")
     )
@@ -2132,11 +2197,20 @@ def resolve_tree_generation_context(
         alrt = _first_positive_int(metadata.get("alrt_replicates"), job_details.get("alrt_replicates"))
         ufboot = _first_positive_int(metadata.get("bootstrap"), job_details.get("bootstrap"))
         support_label = "Node support"
-        if support_type == "alrt_ufboot" or (alrt and ufboot):
+        # The recorded support type wins over counts, as in _iqtree_alrt_only:
+        # a recompute with bootstrap 0 still has 1000 in input_info.json.
+        if support_type not in ("alrt", "ufboot", "alrt_ufboot"):
+            if alrt and ufboot:
+                support_type = "alrt_ufboot"
+            elif alrt:
+                support_type = "alrt"
+            elif ufboot:
+                support_type = "ufboot"
+        if support_type == "alrt_ufboot":
             support_value = f"SH-aLRT ({alrt:,}) / UFBoot ({ufboot:,}); shown as aLRT/UFBoot"
-        elif support_type == "alrt" or (alrt and not ufboot):
+        elif support_type == "alrt":
             support_value = f"SH-aLRT ({alrt:,} replicates; 0–100 scale)"
-        elif support_type == "ufboot" or ufboot:
+        elif support_type == "ufboot":
             support_value = f"UFBoot ({ufboot:,} replicates; 0–100 scale)"
     elif method == "raxml" and support_type == "bootstrap":
         applied = metadata.get("parameters_applied") or {}
@@ -2864,8 +2938,13 @@ def build_context(
         ),
         "tree_rebuilt_after_pruning": recomputed,
         "outgroup": job_details.get("outgroup"),
-        "blast_enabled": bool(job_details.get("run_blast")),
-        "orientation_enabled": bool(job_details.get("run_orient")),
+        # Neither `run_blast` nor `run_orient` was ever written to
+        # input_info.json, so reading them reported every job as having run
+        # with BLAST and orientation correction off. BLAST is evidenced by its
+        # own output; orientation by what ORIENT recorded, else the flag that
+        # was submitted, else unknown.
+        "blast_enabled": artifact_exists(job_dir / "blast" / "blast_results.json"),
+        "orientation_enabled": _orientation_correction_enabled(job_details),
     }
 
     return {
@@ -2874,6 +2953,18 @@ def build_context(
         "alignment": alignment,
         "tree": tree,
     }
+
+
+def _orientation_correction_enabled(job_details: Dict[str, Any]) -> Optional[bool]:
+    """Whether ORIENT corrected direction: recorded outcome, else the request."""
+    from app.services.security_utils import coerce_bool
+
+    details = job_details.get("orientation_details")
+    if isinstance(details, dict) and "correction_enabled" in details:
+        return bool(details.get("correction_enabled"))
+    if "fix_orientation" in job_details:
+        return coerce_bool(job_details.get("fix_orientation"), True)[0]
+    return None
 
 
 def _alignment_scope_note(
@@ -3002,8 +3093,9 @@ def _effective_bootstrap(
             return outcome
         if bootstrap_spec:
             return (
-                f"adaptive --bs-trees {bootstrap_spec}: RAxML-NG stopped once "
-                "the replicates converged and may have used fewer than that cap."
+                f"adaptive --bs-trees {bootstrap_spec}: RAxML-NG stops when the "
+                "replicates converge or the cap is reached; how many ran and "
+                "whether they converged were not recorded for this run."
             )
         if has_metadata and not support_type:
             # The builder recorded no support type, so no bootstrap ran.
@@ -3171,7 +3263,9 @@ from every length statistic. tree.outlier_rule states exactly how the long-branc
 cut was derived; quote it rather than describing the cut as a plain IQR rule.
 
 Internal nodes are informative splits: the root is not one, and an artificial \
-binary root's two children are counted once as a single edge. \
+binary root's two children are counted once as a single edge; when one of those \
+children is a tip, that edge is the tip's terminal branch and the sibling is \
+not counted as an internal node. \
 tree.support_by_subtending_branch_length separates support on effectively \
 zero-length branches - often arbitrary resolution inside a cluster of \
 near-identical sequences, though a very shallow divergence or a near-polytomy \
@@ -3604,6 +3698,16 @@ def _acquire_fingerprint_lock(key: str) -> Optional[_FingerprintLock]:
     except Exception as exc:
         logger.warning("Claude review duplicate guard unavailable: %s", exc)
         return None
+
+
+def _fingerprint_lock_held(key: str) -> bool:
+    """Is a review with this fingerprint running right now? False when unknown."""
+    try:
+        from app.workers.queue import get_redis_connection
+
+        return bool(get_redis_connection().exists(FINGERPRINT_LOCK_PREFIX + key))
+    except Exception:
+        return False
 
 
 def _build_user_message(context: Dict[str, Any]) -> str:
@@ -4385,6 +4489,10 @@ def review_job(job_dir: Path, *, force_refresh: bool = False) -> Dict[str, Any]:
     if not force_refresh:
         cached = load_cached_review(job_dir, key)
         if cached is not None:
+            # A re-run of this same review is still out: the viewer is polling
+            # this cache until generated_at changes, so the route must not
+            # charge these reads against the per-minute review allowance.
+            cached["refresh_in_flight"] = _fingerprint_lock_held(key)
             return cached
 
     # Claimed before the slot and before the daily reservation: a duplicate of a

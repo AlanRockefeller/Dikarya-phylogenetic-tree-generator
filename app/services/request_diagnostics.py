@@ -133,18 +133,56 @@ def _quoted(value, max_length):
 
 def _redacted_query(query_string):
     """The query string with every credential-named parameter's value
-    redacted. Names are percent-decoded first, so ``pass%77ord=`` is caught."""
-    from urllib.parse import parse_qsl
+    redacted. Names are percent-decoded first, so ``pass%77ord=`` is caught.
+
+    Only the NAME is decoded, and only to classify it; names and values are
+    logged exactly as sent. Decoding a value and re-joining it unescaped turned
+    ``q=password%3Dfirst%26second`` into ``q=password=first&second``, whose
+    "&second" no longer belongs to any credential rule. Left encoded, the
+    sanitizer's own rules consume the value whole.
+    """
+    from urllib.parse import unquote_plus
 
     from app.services.log_context import is_credential_name
 
     if not query_string:
         return ""
-    pairs = parse_qsl(query_string, keep_blank_values=True)
-    return "&".join(
-        f"{name}=<redacted>" if is_credential_name(name) else f"{name}={value}"
-        for name, value in pairs
-    )
+    parts = []
+    for field in query_string.split("&"):
+        if not field:
+            continue
+        raw_name, sep, raw_value = field.partition("=")
+        if _hides_encoded_credential(raw_name):
+            # The name itself carries a credential once decoded: withhold both.
+            parts.append("<redacted>=<redacted>")
+        elif is_credential_name(unquote_plus(raw_name)) or _hides_encoded_credential(raw_value):
+            parts.append(f"{raw_name}=<redacted>")
+        else:
+            parts.append(f"{raw_name}{sep}{raw_value}")
+    return "&".join(parts)
+
+
+def _hides_encoded_credential(raw_value):
+    """True when a query value's decoded form carries anything the sanitizer
+    would redact.
+
+    The sanitizer decodes just a few safe escapes, so a quoted field
+    (``%22password%22%3A%22x%22``) or a form-encoded scheme (``Bearer+x``)
+    would get past it if the value were logged as sent. Any redaction in the
+    decoded form therefore withholds the WHOLE value: partial comparisons
+    (which part the raw pass already caught) proved easy to bypass with short
+    secrets or a submitted ``<redacted>`` marker, so the check looks for
+    credential matches themselves (``contains_credential()``). Redacting the whole value
+    also covers ``password%3Da%26b``, whose decoded "&" would otherwise split
+    the credential.
+    """
+    from urllib.parse import unquote_plus
+
+    from app.services.log_context import contains_credential
+
+    if not raw_value:
+        return False
+    return contains_credential(unquote_plus(raw_value))
 
 
 def _response_error_message(response):

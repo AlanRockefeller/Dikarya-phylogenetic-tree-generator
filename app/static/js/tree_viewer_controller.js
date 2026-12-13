@@ -3157,9 +3157,20 @@ document.addEventListener('DOMContentLoaded', async () => {
     function autoRootNoticeLabel(info, target) {
         if (info.chosen_by === 'most_divergent_hit') return `Auto root used the most divergent hit: ${target}`;
         const cladeTips = Number((info.root_clade || {}).tip_count) || 1;
-        return cladeTips > 1
+        const label = cladeTips > 1
             ? `Auto root chose an outgroup clade of ${cladeTips} sequences, including ${target}`
             : `Auto root chose outgroup: ${target}`;
+        // Alan 12/12/26 - Carry the server's fallback warning (labelled outgroups that do not
+        // form one clade, so only the first was used) in the persistent rooting chip too.
+        const warning = labeledOutgroupWarning(info);
+        return warning ? `${label}. ${warning}` : label;
+    }
+
+    // Alan 12/12/26 - root_on_labeled_outgroup() records a warning when several tips labelled
+    // OUTGROUP are not one clade and it rooted on the first; it was persisted but never shown.
+    function labeledOutgroupWarning(info) {
+        if (!info || info.reason !== 'labeled_outgroup' || !Array.isArray(info.warnings)) return '';
+        return info.warnings.filter(Boolean).map(String).join(' ');
     }
 
     function rootingFinalStatus(mode, result) {
@@ -3182,10 +3193,13 @@ document.addEventListener('DOMContentLoaded', async () => {
             // Alan 5/31/26 - Keep the chosen-outgroup message up (sticky) so it can actually be read.
             // Alan 8/4/26 - The persistent banner now carries this, so suppress the duplicate
             // toast whenever the banner accepted it; a short confirmation is enough.
+            // Alan 12/12/26 - A labelled-outgroup fallback is a warning, not a plain success.
+            const outgroupWarning = labeledOutgroupWarning(info);
             if (setRootingNotice(label)) {
+                if (outgroupWarning) return { msg: outgroupWarning, type: "warning", timeout: 10000 };
                 return { msg: "Rooting updated.", type: "success", timeout: 2500 };
             }
-            return { msg: label, type: "success", timeout: 0 };
+            return { msg: label, type: outgroupWarning ? "warning" : "success", timeout: 0 };
         }
         if (mode === 'midpoint') return { msg: "Midpoint root applied.", type: "success", timeout: 2500 };
         if (mode === 'unrooted') return { msg: "Unrooted layout is not yet rendered; tree shown as rooted.", type: "warning", timeout: 4000 };
@@ -3345,6 +3359,16 @@ document.addEventListener('DOMContentLoaded', async () => {
         };
 
         viewer = new DikaryaTreeViewer('tree-container', callbacks, initialOptions);
+        // Alan 12/12/26 - Tip record cards and the map (tree_tip_records.js, tree_map_view.js).
+        // Initialised before the first render: a map left open restores the split layout now,
+        // so the tree is fitted to its final width once instead of jumping when the map opens.
+        window.dikaryaViewer = viewer;
+        try {
+            if (window.DikaryaTipRecords) window.DikaryaTipRecords.init(viewer);
+            if (window.DikaryaTreeMap) window.DikaryaTreeMap.init(viewer);
+        } catch (mapErr) {
+            console.warn('Tip records/map unavailable:', mapErr);
+        }
 
         // One-time UI wiring
         wireUI();
@@ -3452,6 +3476,8 @@ document.addEventListener('DOMContentLoaded', async () => {
                     // toast when the banner is missing, otherwise the same rooting sentence
                     // renders twice on screen.
                     if (!setRootingNotice(label)) showStatus(label, "info", 0);
+                    // Alan 12/12/26 - Also flag the labelled-outgroup fallback as a warning on load.
+                    else if (labeledOutgroupWarning(loadedInfo)) showStatus(labeledOutgroupWarning(loadedInfo), "warning", 10000);
                 // Alan 11/4/26 - A recompute after pruning the root tip falls back to midpoint
                 // rooting on the server; say so instead of silently changing the root.
                 } else if (!opts.fromAction && loadedMode === 'midpoint' && loadedInfo.chosen_by === 'recompute_root_tip_pruned') {
@@ -3533,6 +3559,13 @@ document.addEventListener('DOMContentLoaded', async () => {
             syncSequenceFilterUI(viewer.getSequenceFilterStats());
             // Alan 5/14/26 - Refresh toolbar buttons after render so Alignment Viewer sees the loaded tip order.
             updateButtons();
+            // Alan 12/12/26 - Re-pin the map to this tree's tips (after prune, add, recompute), after the
+            // layout has settled; opening a map left open from a previous visit starts here too.
+            try {
+                if (window.DikaryaTreeMap) window.DikaryaTreeMap.treeRendered();
+            } catch (mapErr) {
+                console.warn('Map refresh failed:', mapErr);
+            }
 
         } catch (err) {
             console.error("Tree Load Error:", err);
@@ -3732,7 +3765,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         });
     }
 
-    // Current Newick export (client-side with selection annotations)
+    // Alan 12/13/26 - Current Newick export (client-side; selection is no longer tagged in the file)
     const newickCurrentLink = getEl('newick-link-pruned');
     if (newickCurrentLink) {
         newickCurrentLink.removeAttribute('href');
@@ -5020,7 +5053,11 @@ document.addEventListener('DOMContentLoaded', async () => {
         // Alan 8/28/26 - Use the same D3 camera behavior as pinch instead of synthesizing a
         // wheel event; reciprocal factors make one + followed by one - restore the scale.
         const factor = delta < 0 ? 1.25 : 1 / 1.25;
-        viewer?.zoomCamera(factor);
+        const result = viewer?.zoomCamera(factor);
+        // Alan 12/10/26 - Say why - stopped working: zooming out ends once the whole tree is in view.
+        if (result === 'limit' && factor < 1) {
+            showStatus('The whole tree is already in view.', 'info', 1800);
+        }
     }
 
     function wireBackendActions() {
@@ -5385,6 +5422,10 @@ document.addEventListener('DOMContentLoaded', async () => {
             } else if (key === 's' && viewer) {
                 getEl('btn-ladderize')?.click();
                 handled = true;
+            // Alan 12/12/26 - M shows or hides the collection-site map, when this tree has one.
+            } else if (key === 'm' && !e.shiftKey && getEl('btn-map-view') && !getEl('btn-map-view').hidden) {
+                getEl('btn-map-view').click();
+                handled = true;
             // Alan 9/23/26 - F fills the window with the tree and its toolbar; F again or Esc leaves.
             } else if (key === 'f') {
                 setExpandedTree(!document.body.classList.contains('tree-expanded'));
@@ -5592,10 +5633,12 @@ document.addEventListener('DOMContentLoaded', async () => {
     // Alan 5/9/26 - Keep sequence metric sliders and labels synced to the loaded tree.
     function syncSequenceFilterUI(stats) {
         const sliderConfig = [
-            ['slider-query-cover', 'query-cover-value', 'queryCoverThreshold'],
-            ['slider-subject-cover', 'subject-cover-value', 'subjectCoverThreshold'],
-            // Alan 7/20/26 - Identity displays its direct maximum while coverage sliders retain their inverted minimum scale.
-            ['slider-identity', 'identity-value', 'identityMaximum', false]
+            // Alan 12/10/26 - Coverage sliders now show their minimum directly (0 = no filter,
+            // drag right to require more coverage), as BLAST users read coverage; the old inverted
+            // scale labelled "no filter" as ">= 100%" (Josh Walker's report on /todo).
+            ['slider-query-cover', 'query-cover-value', 'queryCoverThreshold', 0],
+            ['slider-subject-cover', 'subject-cover-value', 'subjectCoverThreshold', 0],
+            ['slider-identity', 'identity-value', 'identityMaximum', 100]
         ];
         const metricsAvailable = Boolean(stats?.metricsAvailable);
         const countBadge = getEl('sequence-filter-count');
@@ -5609,14 +5652,15 @@ document.addEventListener('DOMContentLoaded', async () => {
                 : 'Metrics: none';
         }
 
-        // Alan 7/20/26 - Let each metric declare whether its renderer threshold is inverted for display.
-        sliderConfig.forEach(([sliderId, valueId, statKey, invert = true]) => {
+        // Alan 12/10/26 - Each metric declares its no-filter value; none is inverted for display any more.
+        sliderConfig.forEach(([sliderId, valueId, statKey, noFilterValue]) => {
             const slider = getEl(sliderId);
             const valueEl = getEl(valueId);
             const rawValue = Number(stats?.[statKey]);
-            const value = Number.isFinite(rawValue) ? Math.max(0, Math.min(100, Math.round(rawValue))) : 0;
-            // Alan 7/20/26 - Display identity directly so 99% immediately removes hits above 99% identity.
-            const displayValue = invert ? 100 - value : value;
+            // Alan 12/10/26 - Show every threshold directly; a missing value means that metric's no-filter setting.
+            const displayValue = Number.isFinite(rawValue)
+                ? Math.max(0, Math.min(100, Math.round(rawValue)))
+                : noFilterValue;
             if (slider) {
                 // Alan 7/20/26 - Put the thumb at the computed direct or inverted display percentage.
                 slider.value = String(displayValue);
@@ -5633,19 +5677,17 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     // Alan 5/9/26 - Read current metric slider values into renderer filter options.
     function getSequenceFilterSliderOptions() {
-        // Alan 7/20/26 - Read either an inverted minimum threshold or a direct maximum cutoff from a slider.
-        const readSlider = (id, invert = true) => {
+        // Alan 12/10/26 - Every slider holds its threshold directly; a disabled one applies no filter.
+        const readSlider = (id, noFilterValue) => {
             const slider = getEl(id);
-            const fallback = invert ? 0 : 100;
-            return slider && !slider.disabled
-                ? (invert ? 100 - parseInt(slider.value, 10) : parseInt(slider.value, 10))
-                : fallback;
+            return slider && !slider.disabled ? parseInt(slider.value, 10) : noFilterValue;
         };
         return {
-            queryCoverThreshold: readSlider('slider-query-cover'),
-            subjectCoverThreshold: readSlider('slider-subject-cover'),
+            // Alan 12/10/26 - Coverage sliders are minimums: 0 keeps every tip.
+            queryCoverThreshold: readSlider('slider-query-cover', 0),
+            subjectCoverThreshold: readSlider('slider-subject-cover', 0),
             // Alan 7/20/26 - Send identity as the maximum percentage that remains visible.
-            identityMaximum: readSlider('slider-identity', false)
+            identityMaximum: readSlider('slider-identity', 100)
         };
     }
 

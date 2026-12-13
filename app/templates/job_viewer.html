@@ -140,10 +140,10 @@
 <meta name="twitter:image" content="{{ social.image_url }}">
 <meta name="twitter:image:alt" content="{{ social.image_alt }}">
 {% endif %}
-<link rel="stylesheet" href="{{ url_for('static', filename='css/tree_viewer.css') }}?v=29">
+<link rel="stylesheet" href="{{ url_for('static', filename='css/tree_viewer.css') }}?v=32">
 <link rel="stylesheet" href="{{ url_for('static', filename='css/phylotree.css') }}?v=4">
 <link rel="stylesheet" href="{{ url_for('static', filename='css/phylotree-menus.css') }}?v=3">
-<link rel="stylesheet" href="{{ url_for('static', filename='css/alignment_viewer.css') }}?v=20">
+<link rel="stylesheet" href="{{ url_for('static', filename='css/alignment_viewer.css') }}?v=23">
 {% endblock %}
 
 {% block content %}
@@ -382,6 +382,8 @@
                     <dd>Open the Alignment Viewer (<kbd class="rounded border border-gray-300 bg-gray-100 px-2 py-0.5 font-mono dark:border-gray-600 dark:bg-journal-dark">V</kbd> also works)</dd>
                     <dt><kbd class="rounded border border-gray-300 bg-gray-100 px-2 py-0.5 font-mono dark:border-gray-600 dark:bg-journal-dark">S</kbd></dt>
                     <dd>Cycle node sorting</dd>
+                    <dt><kbd class="rounded border border-gray-300 bg-gray-100 px-2 py-0.5 font-mono dark:border-gray-600 dark:bg-journal-dark">M</kbd></dt>
+                    <dd>Show or hide the map of collection sites beside the tree (only on trees whose tips link to iNaturalist, Mushroom Observer or GenBank records)</dd>
                     <dt><kbd class="rounded border border-gray-300 bg-gray-100 px-2 py-0.5 font-mono dark:border-gray-600 dark:bg-journal-dark">F</kbd></dt>
                     <dd>Fill the window with the tree and its toolbar; press <kbd class="rounded border border-gray-300 bg-gray-100 px-2 py-0.5 font-mono dark:border-gray-600 dark:bg-journal-dark">F</kbd> again or <kbd class="rounded border border-gray-300 bg-gray-100 px-2 py-0.5 font-mono dark:border-gray-600 dark:bg-journal-dark">Esc</kbd> to leave</dd>
                     <dt><kbd class="rounded border border-gray-300 bg-gray-100 px-2 py-0.5 font-mono dark:border-gray-600 dark:bg-journal-dark">Left-drag</kbd></dt>
@@ -881,6 +883,15 @@
                 </button>
             </div>
             <div class="tree-toolbar-end">
+                {# Alan 12/12/26 - Map of the tips whose records carry coordinates (tree_map_view.js).
+                   Rendered only when some tip names an iNaturalist / Mushroom Observer / GenBank record. #}
+                {% if (tip_record_refs or {}).get('names') %}
+                <button type="button" class="tree-tool" id="btn-map-view"
+                    title="Show where the sequences were collected, on a map beside the tree (M)"
+                    aria-pressed="false" aria-controls="tree-map-pane">
+                    <i class="fas fa-map-location-dot"></i> Map
+                </button>
+                {% endif %}
                 <button type="button" class="tree-tool" id="btn-display-settings"
                     title="Show or hide display settings: support, sequence filters and colors"
                     aria-expanded="false" aria-controls="tree-settings-panel">
@@ -1063,11 +1074,43 @@
             <div id="status-message" class="hidden px-4 py-2 rounded-lg text-sm" role="alert"
                 title="Click to dismiss"></div>
         </div>
+        {# Alan 12/12/26 - #tree-split holds the tree and, when the Map is open, the map pane
+           beside it (below it on narrow screens). Without .map-open it is a plain block, so
+           the tree's layout is unchanged. #}
+        <div id="tree-split" class="tree-split">
         <div id="tree-container" class="bg-white dark:bg-black text-gray-900 dark:text-gray-100 rounded-lg p-4" style="min-height: 600px;">
             <div class="text-center text-gray-400 dark:text-gray-500 mt-20">
                 <i class="fas fa-spinner fa-spin text-3xl mb-3"></i>
                 <p>Loading tree...</p>
             </div>
+        </div>
+        {% if (tip_record_refs or {}).get('names') %}
+        <div id="tree-map-divider" class="tree-map-divider" role="separator" aria-orientation="vertical"
+            aria-label="Resize the map" tabindex="0" title="Drag to resize the map"></div>
+        <section id="tree-map-pane" class="tree-map-pane" aria-label="Collection map" hidden>
+            <div class="tree-map-header">
+                <span class="tree-map-title"><i class="fas fa-map-location-dot"></i> Collection sites</span>
+                <span id="tree-map-clade" class="tree-map-clade" hidden>
+                    <span id="tree-map-clade-label"></span>
+                    <button type="button" id="btn-tree-map-clade-clear" class="tree-map-link">Show all</button>
+                </span>
+                <span class="tree-map-actions">
+                    <button type="button" id="btn-tree-map-fit" class="tree-map-icon" title="Zoom to all pins" aria-label="Zoom to all pins"><i class="fas fa-compress-arrows-alt"></i></button>
+                    <button type="button" id="btn-tree-map-download" class="tree-map-icon" title="Download the mapped tips as GeoJSON" aria-label="Download GeoJSON"><i class="fas fa-download"></i></button>
+                    <button type="button" id="btn-tree-map-close" class="tree-map-icon" title="Close the map (M)" aria-label="Close the map"><i class="fas fa-times"></i></button>
+                </span>
+            </div>
+            <div class="tree-map-body">
+                <div id="tree-map" class="tree-map"></div>
+                <div id="tree-map-empty" class="tree-map-empty" hidden></div>
+            </div>
+            <div class="tree-map-footer">
+                <span id="tree-map-status" role="status"></span>
+                {# Filled by tree_map_view.js with only the colours and outlines on the map. #}
+                <span id="tree-map-legend" class="tree-map-legend" aria-label="Map key"></span>
+            </div>
+        </section>
+        {% endif %}
         </div>
         </div>
 
@@ -1164,7 +1207,7 @@
                             <span>Query coverage</span>
                             <span class="settings-value">&ge; <span id="query-cover-value">--</span></span>
                         </div>
-                        <input type="range" id="slider-query-cover" min="0" max="100" value="100" step="1"
+                        <input type="range" id="slider-query-cover" min="0" max="100" value="0" step="1"
                             class="w-full cursor-pointer accent-blue-500" disabled>
                     </div>
                     <div class="settings-slider" title="Minimum subject coverage">
@@ -1172,8 +1215,10 @@
                             <span>Subject coverage</span>
                             <span class="settings-value">&ge; <span id="subject-cover-value">--</span></span>
                         </div>
-                        <input type="range" id="slider-subject-cover" min="0" max="100" value="100" step="1"
+                        <input type="range" id="slider-subject-cover" min="0" max="100" value="0" step="1"
                             class="w-full cursor-pointer accent-green-500" disabled>
+                        <p class="settings-help">Hides BLAST hits that cover less than this share of the
+                            query or of their own sequence. Drag right to be stricter.</p>
                     </div>
                     <div class="settings-slider"
                         title="Maximum identity; lower this value to hide more similar sequences first">
@@ -1345,6 +1390,9 @@
                     <button type="button" data-mobile-trigger="btn-layout-radial">Radial</button>
                     <button type="button" data-mobile-trigger="btn-align-tips">Align tips</button>
                     <button type="button" data-mobile-trigger="btn-ladderize">Sort</button>
+                    {% if (tip_record_refs or {}).get('names') %}
+                    <button type="button" data-mobile-trigger="btn-map-view"><i class="fas fa-map-location-dot"></i> Map</button>
+                    {% endif %}
                 </div>
                 {# Mirrors #rooting-mode-select, whose options the controller copies in. #}
                 <div class="tree-mobile-setting-row mt-3">
@@ -1745,6 +1793,9 @@
     // Alan 10/5/26 - Suspected dirty read ends (dirty_read_service.dirty_read_ends_for_job):
     // {names: {alignment header: {start, end}}}, column ranges in the Alignment Viewer's alignment.
     window.DIRTY_READS = {{ dirty_reads|default({}, true)|tojson }};
+    // Alan 12/12/26 - Records each tip names (tip_record_service.tip_refs_for_job):
+    // {names: {input header: ["inat:N" | "mo:N" | "gb:ACC", ...]}}. Cards are fetched on demand.
+    window.TIP_RECORD_REFS = {{ tip_record_refs|default({}, true)|tojson }};
 </script>
 
 <script data-viewer-critical="true" src="{{ url_for('static', filename='vendor/d3.v7.min.js') }}"></script>
@@ -1761,17 +1812,21 @@
 
 <script data-viewer-critical="true" src="{{ url_for('static', filename='vendor/underscore-1.13.6-min.js') }}"></script>
 
-<script data-viewer-critical="true" src="{{ url_for('static', filename='js/phylotree.js') }}?v=25"></script>
+<script data-viewer-critical="true" src="{{ url_for('static', filename='js/phylotree.js') }}?v=26"></script>
 
-<script data-viewer-critical="true" src="{{ url_for('static', filename='js/tree_viewer_phylotree_v2.js') }}?v=129"></script>
+<script data-viewer-critical="true" src="{{ url_for('static', filename='js/tree_viewer_phylotree_v2.js') }}?v=135"></script>
 
 <script data-viewer-critical="true" src="{{ url_for('static', filename='js/tree_viewer_api.js') }}?v=10"></script>
 
-<script data-viewer-critical="true" src="{{ url_for('static', filename='js/tree_viewer_controller.js') }}?v=127"></script>
+<script src="{{ url_for('static', filename='js/tree_tip_records.js') }}?v=5"></script>
+
+<script src="{{ url_for('static', filename='js/tree_map_view.js') }}?v=9"></script>
+
+<script data-viewer-critical="true" src="{{ url_for('static', filename='js/tree_viewer_controller.js') }}?v=132"></script>
 
 {% include 'partials/alignment_viewer_modal.html' %}
 
-<script src="{{ url_for('static', filename='js/alignment_viewer.js') }}?v=22"></script>
+<script src="{{ url_for('static', filename='js/alignment_viewer.js') }}?v=29"></script>
 
 
 

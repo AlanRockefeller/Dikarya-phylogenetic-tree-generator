@@ -52,6 +52,10 @@ WORKBENCH_NAV = (
     {'label': 'iNat Finder', 'endpoint': 'main.inat_finder', 'icon': 'fa-magnifying-glass',
      'description': 'Find an iNaturalist observation when its observation number '
                     'contains a typo.'},
+    {'label': 'Seasonal Visualizer', 'url': 'https://visualizer.dikarya.us/',
+     'icon': 'fa-calendar-days',
+     'description': 'See when and where organisms are observed on iNaturalist: '
+                    'seasonal graphs within a radius and worldwide abundance maps.'},
     {'label': 'Label Tools', 'key': 'label-tools', 'children': (
         {'label': 'Herbarium Labels', 'url': '/labels', 'icon': 'fa-leaf',
          'description': 'Print herbarium labels, as PDF or RTF, for your iNaturalist '
@@ -89,6 +93,7 @@ FOOTER_COLUMNS = (
     {'heading': 'Workbench', 'links': (
         {'label': 'Tree Builder', 'endpoint': 'main.sequence_entry'},
         {'label': 'iNat Finder', 'endpoint': 'main.inat_finder'},
+        {'label': 'Seasonal Visualizer', 'url': 'https://visualizer.dikarya.us/'},
         {'label': 'Voucher Sync', 'endpoint': 'main.voucher_sync'},
         {'label': 'Herbarium Labels', 'url': '/labels'},
         {'label': 'Voucher Labels', 'endpoint': 'main.voucher_labels'},

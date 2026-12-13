@@ -60,6 +60,8 @@ def render(view_only=False, claude_review_enabled=True, **job_details):
         job_details=details,
         generation_details={},
         tree_support_context={"tree_method": details["tree_method"]},
+        # Alan 12/12/26 - A tip naming a record renders the Map button and pane.
+        tip_record_refs={"names": {"iNat123456 Amanita": ["inat:123456"]}},
     )
 
 

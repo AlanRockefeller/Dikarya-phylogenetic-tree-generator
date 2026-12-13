@@ -715,17 +715,21 @@ test('the annotator still runs for every written node', () => {
     newickTips(out);
 });
 
-test('the viewer\'s own {Selected} export stays valid with filtered tips', () => {
-    // This is exactly getNewickString() in tree_viewer_phylotree_v2.js after
-    // _applySequenceFilters() has hidden tips the metric sliders exclude.
-    const tree = new Phylotree('((A:0.1,B:0.2)I:0.05,(C:0.3,D:0.4)J:0.6,E:0.7);');
-    ['B', 'E'].forEach(n => { tree.getNodeByName(n).notshown = true; });
-    const selected = new Set(['A', 'C']);
+test('the viewer\'s Newick export writes no {Selected} tag after selected tips', () => {
+    // A tag after a quoted label made Biopython read the tip as "{Selected}".
+    const { ctx } = loadViewer();
+    const viewer = new ctx.DikaryaTreeViewer('tree-container', {}, {});
+    viewer.tree = new Phylotree("(('A B':0.1,B:0.2)I:0.05,(C:0.3,D:0.4)J:0.6,E:0.7);");
+    viewer._cacheNodes();
+    viewer.tree.getNodeByName('B').notshown = true;
+    viewer.tree.getNodeByName('E').notshown = true;
+    ['A B', 'C'].forEach(name => viewer.currentSelectionIds.add(viewer._getNodeId(viewer.tree.getNodeByName(name))));
 
-    const out = tree.getNewick(n => (selected.has(n.data.name) ? '{Selected}' : ''));
+    const out = viewer.getNewickString();
 
-    assertSameList(newickTips(out), ['A', 'C', 'D']);
-    assert.ok(out.includes('{Selected}'), 'the selection tag was dropped: ' + out);
+    assert.ok(!out.includes('{Selected}'), 'the selection tag is still written: ' + out);
+    assert.ok(out.includes("'A B'"), 'the quoted selected label was lost: ' + out);
+    assertSameList(newickTips(out), ['A B', 'C', 'D']);
 });
 
 test('the viewer refuses export when its metric filters hide every tip', () => {

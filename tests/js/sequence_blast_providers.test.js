@@ -12,6 +12,8 @@ const handlers = template.slice(template.indexOf('    // NCBI and MycoMap BLAST 
     template.indexOf("    document.getElementById('add_sequences_btn').addEventListener('click'"));
 const mergeFilters = template.slice(template.indexOf('    function mergeImportFilterDetails('),
     template.indexOf('    // Alan 9/6/26 - Duplicates the queue collapsed'));
+const payloadUrl = template.slice(template.indexOf('    function getMycomapBlastUrlForPayload('),
+    template.indexOf('    function getInaturalistSourceUrlForPayload('));
 const DNA = 'ACGT'.repeat(20);
 
 function harness(fetchResult) {
@@ -71,7 +73,7 @@ function harness(fetchResult) {
         },
     });
     vm.runInContext('let lastBlastQuery = null; let lastMycomapBlastUrl = ""; let importFilterDetails = {};\n' +
-        parsing + mergeFilters + handlers, context);
+        parsing + mergeFilters + handlers + payloadUrl, context);
     return {
         nodes, calls, statuses, queue, opened, failures,
         input(id, value) { nodes[id].value = value; return nodes[id].dispatchEvent({ type: 'input' }); },
@@ -111,7 +113,7 @@ test('MycoMap enforces 50–20,000 bp while NCBI keeps its 20 bp minimum', () =>
 });
 
 test('NCBI sends a normalized accession to its own endpoint with settings and CSRF', async () => {
-    const h = harness(() => response({ sequences: [{ name: 'NCBI hit', sequence: DNA }] }));
+    const h = harness(() => response({ sequences: [{ name: 'OR807397.1 NCBI hit', sequence: DNA }] }));
     h.nodes.blast_min_identity.value = '95';
     h.nodes.blast_max_sequences.value = '10';
     await h.input('blast_query', 'https://www.ncbi.nlm.nih.gov/nuccore/OR807397.1');
@@ -119,7 +121,8 @@ test('NCBI sends a normalized accession to its own endpoint with settings and CS
     assert.equal(h.calls[0].url, '/api/blast');
     assert.deepEqual(h.calls[0].body, { query: 'OR807397.1', min_identity: '95', max_sequences: '10' });
     assert.equal(h.calls[0].options.headers['X-CSRFToken'], 'csrf-test');
-    assert.equal(h.queue[0].name, 'NCBI hit');
+    assert.equal(h.queue[0].name, 'OR807397.1 NCBI hit');
+    assert.equal(h.queue[0].blast_query, true);
     assert.equal(h.nodes.blast_query.value, '');
 });
 
@@ -269,4 +272,91 @@ test('MycoMap search still running NCBI queues local hits now and NCBI hits when
     assert.match(h.statuses.at(-1).message, /NCBI results arrived: added 1 new sequence/);
     // Collecting the NCBI half never holds the one-search-at-a-time guard.
     assert.equal(h.run('blastRunning'), false);
+});
+
+test('a flattened or block-split single-line FASTA is not one BLAST query', () => {
+    const h = harness();
+    const query = value => h.run(`pasteBlastQuery(${JSON.stringify(value)}, 'blast')`);
+    const OTHER = 'TTGA'.repeat(20);
+    assert.equal(query(`>sample ${DNA}`), `>sample\n${DNA}`);
+    // Two records flattened onto one line: the second sequence is not "the" query.
+    assert.equal(query(`>one ${OTHER} >two ${DNA}`), null);
+    assert.equal(query(`>one sample >two ${DNA}`), null);
+    // A sequence pasted in blocks, or a DNA-like name word, leaves where the name ends open.
+    assert.equal(query(`>sample ${OTHER} ${DNA}`), null);
+    assert.equal(query(`>sample CAT ${DNA}`), null);
+    // Header-less blocks separated by a blank line may be two sequences.
+    assert.equal(query(`${OTHER}\n\n${DNA}`), null);
+    assert.equal(query(`${OTHER}\n${DNA}`), `${OTHER}\n${DNA}`);
+    for (const source of ['blast', 'mycomap_blast']) {
+        h.input(`${source}_query`, `>one ${OTHER} >two ${DNA}`);
+        assert.equal(h.nodes[`${source}_btn`].disabled, true, source);
+    }
+    h.input('sequence_text', `>one ${OTHER} >two ${DNA}`);
+    assert.equal(h.nodes.paste_blast_btn.classList.contains('hidden'), true);
+    assert.equal(h.nodes.paste_mycomap_blast_btn.classList.contains('hidden'), true);
+});
+
+test('a requested accession version is fetched and marked even when another version is a hit', async () => {
+    const OTHER = 'TTGA'.repeat(20);
+    const h = harness(() => response({ sequences: [{ name: 'OR807397.2 later version', sequence: DNA }] }));
+    const lookups = [];
+    h.run('this').fetch = async (url, options) => {
+        lookups.push(JSON.parse(options.body));
+        return response({ sequences: [{ name: 'OR807397.1 first version', sequence: OTHER }] });
+    };
+    await h.input('blast_query', 'OR807397.1');
+    await h.nodes.blast_btn.click();
+    assert.deepEqual(lookups, [{ accessions: ['OR807397.1'] }]);
+    assert.deepEqual(h.queue.map(seq => [seq.name, !!seq.blast_query]),
+        [['OR807397.1 first version', true], ['OR807397.2 later version', false]]);
+
+    // Unversioned: any version among the hits is the query, and nothing is fetched.
+    const g = harness(() => response({ sequences: [{ name: 'OR807397.2 later version', sequence: DNA }] }));
+    // blastQueryRecord() swallows a rejected lookup, so count attempts instead.
+    let unexpectedLookups = 0;
+    g.run('this').fetch = async () => { unexpectedLookups += 1; throw new Error('no lookup expected'); };
+    await g.input('blast_query', 'OR807397');
+    await g.nodes.blast_btn.click();
+    assert.equal(unexpectedLookups, 0);
+    assert.deepEqual(g.queue.map(seq => [seq.name, !!seq.blast_query]), [['OR807397.2 later version', true]]);
+});
+
+test('a searched accession that cannot be fetched is reported, kept and clears the old designation', async () => {
+    const h = harness(() => response({ sequences: [{ name: 'MZ000001.1 hit', sequence: DNA }] }));
+    h.queue.push({ name: 'old query', sequence: 'TTGA'.repeat(20), blast_query: true });
+    h.run('this').fetch = async () => response({ error: 'not found' }, 404);
+    await h.input('blast_query', 'OR807397.1');
+    await h.nodes.blast_btn.click();
+    assert.equal(h.statuses.at(-1).level, 'warning');
+    assert.match(h.statuses.at(-1).message, /OR807397\.1 could not be fetched from GenBank/);
+    assert.equal(h.nodes.blast_query.value, 'OR807397.1');
+    assert.equal(h.queue.some(seq => seq.blast_query), false);
+});
+
+test('a newer MycoMap search cancels the previous search\'s pending NCBI collection', async () => {
+    const h = harness(attempt => [
+        response({ sequences: [{ name: 'A local', sequence: DNA }], ncbi_pending: true, ncbi_result_id: '1' }),
+        response({ sequences: [{ name: 'B local', sequence: 'TTGA'.repeat(20) }] }),
+        response({ status: 'success', sequences: [{ name: 'A ncbi', sequence: 'GGCC'.repeat(20) }] }),
+    ][attempt - 1]);
+    h.run('var timers = []; setTimeout = fn => { timers.push(fn); };');
+    await h.input('mycomap_blast_query', DNA);
+    await h.nodes.mycomap_blast_btn.click();
+    await h.input('mycomap_blast_query', 'TTGA'.repeat(20));
+    await h.nodes.mycomap_blast_btn.click();
+    assert.match(h.statuses.at(-1).message, /previous MycoMap search's NCBI results will no longer be added/);
+    h.run('timers.splice(0).forEach(fn => fn());');
+    for (let i = 0; i < 10; i += 1) await new Promise(resolve => setImmediate(resolve));
+    assert.equal(h.calls.length, 2);
+    assert.equal(h.queue.some(seq => seq.name === 'A ncbi'), false);
+});
+
+test('MycoMap project hits alone never carry an ordinary MycoMap result URL', () => {
+    const h = harness();
+    h.run('lastMycomapBlastUrl = "https://mycomap.org/mycoblast/123";');
+    h.queue.push({ name: 'project hit', sequence: DNA, source: 'mycomap', mycomap_project: 'Proj' });
+    assert.equal(h.run('getMycomapBlastUrlForPayload()'), '');
+    h.queue.push({ name: 'result hit', sequence: DNA, source: 'mycomap' });
+    assert.equal(h.run('getMycomapBlastUrlForPayload()'), 'https://mycomap.org/mycoblast/123');
 });

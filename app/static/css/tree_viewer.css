@@ -1645,3 +1645,551 @@ body.tree-expanded #btn-fullscreen i::before {
 .dark {
     --dirty-read-badge: #fbbf24;
 }
+
+/* ---- Alan 12/12/26 - Tip record cards and the collection-site map ----
+   tree_tip_records.js (the hover card) and tree_map_view.js (the map pane).
+   #tree-split is a plain block until the map opens, so the tree's layout is
+   untouched for everyone who never opens it. */
+.tree-split.map-open {
+    display: flex;
+    align-items: flex-start;
+    gap: 0;
+}
+
+.tree-split.map-open > #tree-container {
+    flex: 1 1 auto;
+    min-width: 0;
+}
+
+.tree-map-divider {
+    display: none;
+}
+
+.tree-split.map-open > .tree-map-divider {
+    display: block;
+    flex: 0 0 10px;
+    align-self: stretch;
+    cursor: col-resize;
+    position: relative;
+    touch-action: none;
+}
+
+.tree-split.map-open > .tree-map-divider::after {
+    content: "";
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 4px;
+    width: 2px;
+    border-radius: 1px;
+    background: #e5e7eb;
+    transition: background-color 0.15s ease;
+}
+
+.tree-map-divider:hover::after,
+.tree-map-divider:focus-visible::after {
+    background: #c9a962;
+}
+
+.dark .tree-split.map-open > .tree-map-divider::after {
+    background: #374151;
+}
+
+.tree-map-pane[hidden] {
+    display: none !important;
+}
+
+.tree-split.map-open > .tree-map-pane {
+    flex: 0 0 var(--tree-map-width, 42%);
+    width: var(--tree-map-width, 42%);
+    min-width: 260px;
+    /* The tree grows with its tip count and the page scrolls; the map stays in view. */
+    position: sticky;
+    top: 4.5rem;
+    height: min(calc(100vh - 6rem), 760px);
+    display: flex;
+    flex-direction: column;
+    border: 1px solid #e5e7eb;
+    border-radius: 0.5rem;
+    background: #fff;
+    overflow: hidden;
+}
+
+.dark .tree-split.map-open > .tree-map-pane {
+    border-color: #374151;
+    background: #0b0b0b;
+}
+
+.tree-map-header,
+.tree-map-footer {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    padding: 0.35rem 0.6rem;
+    font-size: 0.78rem;
+    color: #4b5563;
+    flex-wrap: wrap;
+}
+
+.tree-map-header {
+    border-bottom: 1px solid #e5e7eb;
+}
+
+.tree-map-footer {
+    border-top: 1px solid #e5e7eb;
+    justify-content: space-between;
+}
+
+.dark .tree-map-header,
+.dark .tree-map-footer {
+    color: #d1d5db;
+    border-color: #374151;
+}
+
+.tree-map-title {
+    font-weight: 600;
+    color: #111827;
+}
+
+.dark .tree-map-title {
+    color: #f3f4f6;
+}
+
+.tree-map-title i {
+    color: #b08d3c;
+    margin-right: 0.25rem;
+}
+
+.tree-map-clade {
+    display: inline-flex;
+    gap: 0.4rem;
+    align-items: center;
+    padding: 0.05rem 0.5rem;
+    border-radius: 999px;
+    background: rgba(201, 169, 98, 0.18);
+}
+
+.tree-map-clade[hidden] {
+    display: none;
+}
+
+.tree-map-link {
+    text-decoration: underline;
+    font-weight: 600;
+}
+
+.tree-map-actions {
+    margin-left: auto;
+    display: inline-flex;
+    gap: 0.15rem;
+}
+
+.tree-map-icon {
+    width: 1.8rem;
+    height: 1.8rem;
+    border-radius: 0.35rem;
+    color: inherit;
+}
+
+.tree-map-icon:hover,
+.tree-map-icon:focus-visible {
+    background: rgba(201, 169, 98, 0.2);
+}
+
+.tree-map-body {
+    position: relative;
+    flex: 1 1 auto;
+    min-height: 0;
+}
+
+/* An id selector: MapLibre's own stylesheet sets .maplibregl-map { position: relative },
+   which would otherwise collapse the map to its 300 px default height. */
+#tree-map.tree-map {
+    position: absolute;
+    inset: 0;
+}
+
+.tree-map-empty {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    transform: translate(-50%, -50%);
+    max-width: 80%;
+    padding: 0.6rem 0.85rem;
+    border-radius: 0.5rem;
+    background: rgba(255, 255, 255, 0.92);
+    color: #374151;
+    font-size: 0.85rem;
+    text-align: center;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.12);
+    pointer-events: none;
+}
+
+.tree-map-empty[hidden] {
+    display: none;
+}
+
+.dark .tree-map-empty {
+    background: rgba(17, 24, 39, 0.92);
+    color: #e5e7eb;
+}
+
+.tree-map-legend {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.2rem 0.75rem;
+}
+
+.tree-map-legend-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3rem;
+    white-space: nowrap;
+}
+
+/* --key-color is set per swatch by tree_map_view.js. */
+.tree-map-key {
+    --key-color: #6b7280;
+    display: inline-block;
+    width: 0.7rem;
+    height: 0.7rem;
+    border-radius: 50%;
+    background: var(--key-color);
+    border: 1.5px solid #fff;
+    box-shadow: 0 0 0 1px #9ca3af;
+}
+
+.dark .tree-map-key {
+    border-color: #0b0b0b;
+    box-shadow: 0 0 0 1px #6b7280;
+}
+
+.tree-map-key.tree-map-key-inexact {
+    background: color-mix(in srgb, var(--key-color) 12%, transparent);
+    border: 2px solid var(--key-color);
+    box-shadow: none;
+}
+
+.tree-map-key.tree-map-key-type {
+    border: 2.5px solid #c9a962;
+    box-shadow: none;
+}
+
+.tree-map-cluster-list {
+    font-size: 0.8rem;
+    color: #111827;
+}
+
+.tree-map-cluster-title {
+    font-weight: 600;
+    margin-bottom: 0.25rem;
+}
+
+.tree-map-cluster-list ul {
+    max-height: 14rem;
+    overflow-y: auto;
+}
+
+.tree-map-cluster-list button {
+    text-align: left;
+    padding: 0.1rem 0;
+    text-decoration: underline;
+    text-decoration-color: rgba(0, 0, 0, 0.25);
+}
+
+/* Full screen: the split fills the height below the toolbar. */
+body.tree-expanded #tree-split {
+    flex: 1 1 auto;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+}
+
+body.tree-expanded #tree-split.map-open {
+    flex-direction: row;
+    align-items: stretch;
+}
+
+body.tree-expanded #tree-split.map-open > .tree-map-pane {
+    position: static;
+    height: auto;
+}
+
+/* Touch screens: the map goes below the tree. Keyed to the pointer, like the rest of
+   the mobile viewer; a narrow desktop window keeps the split and its divider. */
+@media (pointer: coarse) {
+    .tree-split.map-open,
+    body.tree-expanded #tree-split.map-open {
+        flex-direction: column;
+        align-items: stretch;
+    }
+
+    .tree-split.map-open > .tree-map-divider {
+        display: none;
+    }
+
+    .tree-split.map-open > .tree-map-pane,
+    body.tree-expanded #tree-split.map-open > .tree-map-pane {
+        position: relative;
+        top: auto;
+        width: auto;
+        min-width: 0;
+        flex: 0 0 auto;
+        height: 60vh;
+        margin-top: 0.75rem;
+    }
+
+    body.tree-expanded #tree-split.map-open > #tree-container {
+        flex: 1 1 50%;
+    }
+
+    body.tree-expanded #tree-split.map-open > .tree-map-pane {
+        flex: 1 1 50%;
+        height: auto;
+        margin-top: 0.4rem;
+    }
+}
+
+/* Tree tips linked to the map. Transient classes; never exported. */
+#tree-container g.node.tip-map-hover text.phylotree-node-text {
+    font-weight: 700;
+    text-decoration: underline;
+    text-decoration-color: #c9a962;
+}
+
+@keyframes tip-flash {
+    0%, 100% { opacity: 1; }
+    25%, 75% { opacity: 0.25; }
+}
+
+#tree-container g.node.tip-flash text.phylotree-node-text {
+    animation: tip-flash 0.6s ease-in-out 3;
+    font-weight: 700;
+}
+
+/* The hover card. Fixed, outside the SVG, above the full-screen tree panel (990) and
+   below the dialogs opened from it (1000). */
+.tip-card {
+    position: fixed;
+    z-index: 995;
+    width: 20rem;
+    max-width: calc(100vw - 20px);
+    max-height: calc(100vh - 20px);
+    overflow-y: auto;
+    border: 1px solid #e5e7eb;
+    border-radius: 0.6rem;
+    background: #fff;
+    color: #1f2937;
+    font-size: 0.8rem;
+    line-height: 1.35;
+    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.18);
+}
+
+.tip-card[hidden] {
+    display: none;
+}
+
+.tip-card.tip-card-pinned {
+    border-color: #c9a962;
+}
+
+.dark .tip-card {
+    border-color: #374151;
+    background: #111827;
+    color: #e5e7eb;
+}
+
+.tip-card-header {
+    display: flex;
+    align-items: flex-start;
+    gap: 0.5rem;
+    padding: 0.5rem 0.65rem 0.4rem;
+    border-bottom: 1px solid #f3f4f6;
+}
+
+.dark .tip-card-header {
+    border-color: #1f2937;
+}
+
+.tip-card-tip {
+    flex: 1 1 auto;
+    min-width: 0;
+    font-size: 0.72rem;
+    color: #6b7280;
+    overflow-wrap: anywhere;
+}
+
+.dark .tip-card-tip {
+    color: #9ca3af;
+}
+
+.tip-card-close {
+    flex: none;
+    width: 1.4rem;
+    height: 1.4rem;
+    border-radius: 0.3rem;
+}
+
+.tip-card-close:hover {
+    background: rgba(201, 169, 98, 0.2);
+}
+
+.tip-card-section {
+    padding: 0.5rem 0.65rem 0.6rem;
+}
+
+.tip-card-section + .tip-card-section {
+    border-top: 1px solid #f3f4f6;
+}
+
+.dark .tip-card-section + .tip-card-section {
+    border-color: #1f2937;
+}
+
+.tip-card-source {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    margin-bottom: 0.35rem;
+}
+
+.tip-card-badge {
+    display: inline-block;
+    padding: 0.05rem 0.4rem;
+    border-radius: 999px;
+    font-size: 0.68rem;
+    font-weight: 600;
+    color: #fff;
+    background: #4b5563;
+}
+
+.tip-card-badge-inat { background: #2f7d32; }
+.tip-card-badge-mo { background: #7c3aed; }
+.tip-card-badge-gb { background: #1f6feb; }
+
+.tip-card-photo {
+    margin: 0 0 0.45rem;
+}
+
+.tip-card-photo img {
+    display: block;
+    width: 100%;
+    max-height: 13rem;
+    object-fit: cover;
+    border-radius: 0.4rem;
+    background: #f3f4f6;
+}
+
+.dark .tip-card-photo img {
+    background: #1f2937;
+}
+
+.tip-card-photo figcaption {
+    margin-top: 0.2rem;
+    font-size: 0.65rem;
+    color: #6b7280;
+}
+
+.tip-card-name {
+    font-size: 0.95rem;
+    font-weight: 600;
+    color: #111827;
+}
+
+.dark .tip-card-name {
+    color: #f9fafb;
+}
+
+.tip-card-definition {
+    margin-top: 0.15rem;
+    font-size: 0.72rem;
+    color: #6b7280;
+}
+
+.tip-card-row {
+    display: flex;
+    gap: 0.45rem;
+    margin-top: 0.3rem;
+}
+
+.tip-card-icon {
+    flex: none;
+    width: 0.9rem;
+    margin-top: 0.15rem;
+    text-align: center;
+    color: #b08d3c;
+    font-size: 0.72rem;
+}
+
+.tip-card-row-body {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
+.tip-card-muted {
+    color: #6b7280;
+}
+
+.dark .tip-card-muted,
+.dark .tip-card-definition,
+.dark .tip-card-photo figcaption {
+    color: #9ca3af;
+}
+
+.tip-card-warn {
+    margin-top: 0.15rem;
+    color: #92400e;
+    font-size: 0.72rem;
+}
+
+.dark .tip-card-warn {
+    color: #fbbf24;
+}
+
+.tip-card-mono {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 0.75rem;
+}
+
+.tip-card-copy {
+    margin-left: 0.3rem;
+    padding: 0 0.2rem;
+    border-radius: 0.25rem;
+    color: #6b7280;
+}
+
+.tip-card-copy:hover {
+    background: rgba(201, 169, 98, 0.2);
+}
+
+.tip-card-copy.copied .tip-card-icon {
+    color: #2f7d32;
+}
+
+.tip-card-authors {
+    font-weight: 600;
+}
+
+.tip-card-title {
+    font-style: italic;
+}
+
+.tip-card-links {
+    margin-top: 0.45rem;
+}
+
+.tip-card-link {
+    color: #1d4ed8;
+    text-decoration: underline;
+    text-decoration-color: rgba(29, 78, 216, 0.35);
+}
+
+.dark .tip-card-link {
+    color: #93c5fd;
+}
+
+.tip-card-loading .tip-card-icon {
+    margin: 0;
+}

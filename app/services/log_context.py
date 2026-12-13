@@ -614,15 +614,29 @@ _JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}(?:\.[A-Za-z0-9_
 _OPAQUE_TOKEN_RE = re.compile(r"(?<![\w./-])[A-Za-z0-9_-]{32,}(?![\w./-])")
 _CREDENTIAL_KEYS = (
     r"code|state|token|access[_-]?token|refresh[_-]?token|id[_-]?token|"
-    r"auth|authorization|api[_-]?key|apikey|client[_-]?secret|secret|"
+    r"api[_-]?token|auth[_-]?token|bearer[_-]?token|"
+    r"auth|authorization|api[_-]?key|apikey|x[_-]api[_-]key|access[_-]?key|"
+    r"private[_-]?key|client[_-]?secret|secret|"
     r"password|passwd|pwd|session|sessionid|sid|signature|sig"
 )
 _CREDENTIAL_KEY_RE = re.compile(rf"(?i)(?:{_CREDENTIAL_KEYS})")
+# Names only ever judged as a whole parameter name, never searched for in free
+# text: a bare "key" there would redact "cache key=..." in ordinary messages,
+# but as a query parameter (?key=...) it is an API key. Same for any name that
+# ends in _token/_key/_secret/_password ("mycomap_api_key", "upload-token").
+_CREDENTIAL_NAME_ONLY_RE = re.compile(
+    r"(?i)key|[a-z0-9]+(?:[_-][a-z0-9]+)*[_-](?:token|key|secret|password|passwd)"
+)
+# Dikarya's own API token shape (app/api_v1/auth.py: "dikarya_" +
+# secrets.token_urlsafe(32), always 43 characters), redacted wherever it
+# appears, whatever parameter or field carries it.
+_DIKARYA_TOKEN_RE = re.compile(r"dikarya_[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])")
 
 
 def is_credential_name(name) -> bool:
     """True when a parameter/field name is one whose value is a secret."""
-    return bool(_CREDENTIAL_KEY_RE.fullmatch(str(name or "").strip()))
+    name = str(name or "").strip()
+    return bool(_CREDENTIAL_KEY_RE.fullmatch(name) or _CREDENTIAL_NAME_ONLY_RE.fullmatch(name))
 
 
 # Percent-escapes of letters, digits and the key/value separators are decoded
@@ -677,6 +691,9 @@ _CREDENTIAL_RES = (
         rf"(?i){_KEY_START}({_CREDENTIAL_KEYS})"
         r"\s*[=:]\s*[^\s&;,'\"<>]+"
     ), r"\1=<redacted>"),
+    # A Dikarya API token, under any name or none at all. Last, so a named
+    # parameter ("token=dikarya_...") is redacted whole by the rules above.
+    (_DIKARYA_TOKEN_RE, "dikarya_<redacted>"),
 )
 TELEMETRY_MAX_LENGTH = 2000
 
@@ -707,6 +724,22 @@ def sanitize_log_text(value, max_length: int = 1000) -> str:
     if len(text) > max_length:
         text = text[:max_length] + f"...<+{len(text) - max_length} chars>"
     return text
+
+
+def contains_credential(value) -> bool:
+    """True when sanitize_log_text() would redact a credential in ``value``.
+
+    Detects pattern matches directly rather than by looking for a
+    ``<redacted`` marker in the output, which submitted text can supply itself.
+    """
+    text = "" if value is None else str(value)
+    text = _WHITESPACE_RE.sub(" ", _CONTROL_RE.sub("", text))
+    for candidate in (text, _decode_safe_percent_escapes(text)):
+        if _JWT_RE.search(candidate):
+            return True
+        if any(pattern.search(candidate) for pattern, _replacement in _CREDENTIAL_RES):
+            return True
+    return False
 
 
 def sanitize_telemetry_text(value, max_length: int = TELEMETRY_MAX_LENGTH) -> str:

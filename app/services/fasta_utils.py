@@ -70,6 +70,12 @@ def clean_dna_sequence(raw_sequence: str, min_length: int = 100) -> str:
 
     for line in lines:
         if line.startswith(">"):
+            if processed_lines:
+                # A second record begins. Its bases must never be glued onto
+                # the first record's, so mark the boundary with a character
+                # that is not a base; the longest-run rule below then returns
+                # the longest single record instead of the join.
+                processed_lines.append("|")
             # Only recover same-line sequence data when this is the entire input,
             # a whitespace boundary separates it from the identifier, and the
             # whole suffix is long enough to be sequence-like. A directly glued

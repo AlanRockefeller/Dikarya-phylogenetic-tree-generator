@@ -36,6 +36,7 @@ process.stdout.write(JSON.stringify({
         sequence: String(seq.sequence || ''),
         merged_ids: seq.merged_ids || null,
         dedup_primary_id: seq.dedup_primary_id || null,
+        identity: seq.identity === undefined ? null : seq.identity,
     })),
     duplicate_rows: duplicateRows,
 }));

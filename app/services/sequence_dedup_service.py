@@ -5,7 +5,7 @@ The same physical collection often reaches a job twice: once from an
 iNaturalist/Mushroom Observer import and once from a MycoMap local-BLAST hit.
 Those two records carry different headers and different location strings, so
 neither the worker's exact-record cleanup (identical header AND sequence) nor
-`_dedupe_sequence_payload` (sequence + normalized location) collapses them, and
+`_dedupe_sequence_payload` (exact label + sequence + location) collapses them, and
 the tree ends up with two tips for one observation.
 
 This module collapses records that share an observation number *and* whose
@@ -136,15 +136,30 @@ def observation_reference(header: str, metadata: Optional[Dict[str, Any]] = None
     record whose ``/isolate`` says "Mushroom Observer 123456" is still linked
     to that observation -- which is the point of the GenBank annotation lookup.
     """
-    from app.services.mycomap_service import extract_mycomap_observation_reference
+    from app.services.log_context import sanitize_log_text
+    from app.services.mycomap_service import extract_mycomap_observation_references
 
     provenance = record_provenance(header, metadata)
     allow_compact_mo = provenance == "observation"
 
-    reference = extract_mycomap_observation_reference(
-        header or "", allow_compact_mo=allow_compact_mo
-    )
-    if reference:
+    def single_reference(text: str) -> Optional[str]:
+        # A label naming two different observations ("iNat123456 compare
+        # iNat999999") says nothing about which one this record is, and this
+        # answer is used to delete records: refuse rather than take the first.
+        found = extract_mycomap_observation_references(
+            text, allow_compact_mo=allow_compact_mo
+        )
+        if len(found) > 1:
+            logger.info(
+                "event=dedup.observation_reference_ambiguous references=%s "
+                "label=%s Not grouping a record that names several observations.",
+                ",".join(found[:4]), sanitize_log_text(text),
+            )
+            return ""
+        return found[0] if found else None
+
+    reference = single_reference(header or "")
+    if reference is not None:
         return reference
 
     metadata = metadata or {}
@@ -152,13 +167,19 @@ def observation_reference(header: str, metadata: Optional[Dict[str, Any]] = None
         value = str(metadata.get(key) or "").strip()
         if not value:
             continue
-        # A bare numeric observation_id carries no source prefix; iNaturalist is
-        # the only source that stores one, so qualify it before extraction.
-        candidate = f"iNat{value}" if value.isdigit() else value
-        reference = extract_mycomap_observation_reference(
-            candidate, allow_compact_mo=allow_compact_mo
-        )
-        if reference:
+        # A bare numeric observation_id carries no source prefix. The Mushroom
+        # Observer import stores one too, beside mushroom_observer_sequence_id
+        # (on an exact NCBI hit it keeps hit_source="ncbi"); otherwise it is
+        # iNaturalist's.
+        if value.isdigit():
+            if key == "observation_id" and metadata.get("mushroom_observer_sequence_id"):
+                candidate = f"mo:{value}"
+            else:
+                candidate = f"iNat{value}"
+        else:
+            candidate = value
+        reference = single_reference(candidate)
+        if reference is not None:
             return reference
     return ""
 
@@ -204,12 +225,33 @@ def _metadata_lookup(
     records: List[Dict[str, str]],
     sequence_metadata: List[Dict[str, Any]],
 ) -> Tuple[bool, Dict[str, Dict[str, Any]]]:
-    """Mirror _dedupe_sequence_payload: prefer positional metadata when it lines up."""
+    """Mirror _dedupe_sequence_payload: prefer positional metadata when it lines up.
+
+    The header-key fallback drops punctuation, so "Sample-1" and "Sample 1"
+    share a key. A key that two different metadata rows or two FASTA records
+    claim is left out of ``by_header`` altogether: handing one row to both
+    records applied the wrong observation id and let dedup delete a distinct
+    record (audit F11). Such a record simply has no metadata here.
+    """
     by_header: Dict[str, Dict[str, Any]] = {}
+    ambiguous = set()
     for item in sequence_metadata or []:
         for key in (item.get("fasta_header"), item.get("name")):
-            if key:
-                by_header.setdefault(_header_key(key), item)
+            if not key:
+                continue
+            header_key = _header_key(key)
+            existing = by_header.get(header_key)
+            if existing is None:
+                by_header[header_key] = item
+            elif existing is not item:
+                ambiguous.add(header_key)
+    record_key_counts: Dict[str, int] = {}
+    for record in records:
+        header_key = _header_key(record.get("name"))
+        record_key_counts[header_key] = record_key_counts.get(header_key, 0) + 1
+    ambiguous.update(key for key, count in record_key_counts.items() if count > 1)
+    for header_key in ambiguous:
+        by_header.pop(header_key, None)
 
     positional = (
         len(sequence_metadata or []) == len(records)
@@ -260,11 +302,84 @@ def record_accession(header: str, metadata: Optional[Dict[str, Any]] = None) -> 
         if usable(text):
             return text.upper()
 
+    # Alan 12/12/26 - Set by dedupe_by_observation() when this record survived
+    # an accession group and the GenBank record it replaced was removed: the
+    # accession was verified on that record, so the provenance rule for a bare
+    # MO token does not apply to it.
+    inherited = str(metadata.get("genbank_accession") or "").strip()
+    if inherited and is_genbank_accession(inherited):
+        return inherited.upper()
+
     # A MAFFT-reversed record ("_R_MO123456.1") is still that accession.
     first = re.sub(r"^_R_", "", str(header or "").lstrip(">").strip()).split(None, 1)
     if first and usable(first[0]):
         return first[0].upper()
     return ""
+
+
+_LABEL_TOKEN_SPLIT_RE = re.compile(r"[\s|/,;()\[\]]+")
+
+
+def _label_accession(header: str, metadata: Optional[Dict[str, Any]] = None) -> str:
+    """The one GenBank accession a MycoMap local hit's label names, or ''.
+
+    Alan 12/12/26 - MycoMap's local database holds its own copies of GenBank
+    records, labelled with their internal id first and the accession later
+    ("MycoMap#df-47-72-15120 OQ382895.1 Phlegmacium americanocyanities
+    HOLOTYPE WA"). record_accession() reads only the first token, so such a
+    copy -- here a 296 bp ITS2-only trimming of the 721 bp GenBank record that
+    also came in as an NCBI hit -- was never grouped with that record, and job
+    s65m drew both as separate tips in different parts of the tree.
+
+    Used only to *group* records for the dedup pass below, where the
+    near-identical check still has to pass before anything is removed; it is
+    deliberately not part of record_accession(), which also drives type-specimen
+    marking. Limited to MycoMap local hits, whose labels are database copies:
+    a pasted header naming an accession ("my collection, closest OQ382895")
+    must never pull the user's own sequence into a GenBank record's group. A
+    label naming two different accessions (two loci, "compare ...") is
+    ambiguous and yields nothing. The bare ``MO123456`` token is a Mushroom
+    Observer number on these records, so only a versioned one counts -- and it
+    counts wherever it stands, the leading token included: record_accession()
+    refuses a leading ``MO123456.1`` on a local hit, so skipping the first token
+    here would let a later "compare KM248898" look unambiguous.
+
+    Alan 12/12/26 - The same two exclusions as
+    mycomap_service._header_accession_identifier(): a parenthetical or
+    bracketed note is about another record ("Entoloma undulatosporum (match to
+    dirty holotype PX412020) EU UDB0799647" names the holotype it resembles,
+    not itself -- grouping on it removed the curator's record), and a token of
+    the record's own voucher is a herbarium number, never its accession.
+    """
+    from app.services.fasta_utils import is_genbank_accession
+    from app.services.mycomap_service import _strip_header_notes
+
+    metadata = metadata or {}
+    if str(metadata.get("hit_source") or "").strip().lower() != "local":
+        return ""
+    def label_tokens(value: str) -> List[str]:
+        # Vouchers are split on the same boundaries as the label, so a voucher
+        # "F19990/OC98" excludes the label token "F19990".
+        return [
+            part.strip().rstrip(".:")
+            for part in _LABEL_TOKEN_SPLIT_RE.split(str(value or ""))
+            if part.strip().rstrip(".:")
+        ]
+
+    voucher_tokens = {
+        part.casefold() for part in label_tokens(metadata.get("voucher") or "")
+    }
+    text = _strip_header_notes(str(header or "").lstrip(">").strip()).strip()
+    found = set()
+    for token in label_tokens(text):
+        if not is_genbank_accession(token):
+            continue
+        if token.casefold() in voucher_tokens:
+            continue
+        if _COMPACT_MO_RE.match(token) and not _VERSIONED_COMPACT_MO_RE.match(token):
+            continue
+        found.add(token.upper().split(".", 1)[0])
+    return found.pop() if len(found) == 1 else ""
 
 
 def _resolve_genbank_references(
@@ -298,7 +413,9 @@ def _resolve_genbank_references(
     for index, accession in enumerate(accessions):
         if references[index] or not accession:
             continue
-        reference = resolved.get(accession) or resolved.get(accession.split(".")[0])
+        # A versioned request is answered only by that version: the bare key
+        # belongs to whichever version NCBI returned, which may be another one.
+        reference = resolved.get(accession)
         if reference:
             references[index] = reference
             filled += 1
@@ -330,9 +447,13 @@ def _normalized_with_positions(value: str):
     chars = []
     positions = []
     for index, char in enumerate(text):
-        if char.isalnum():
-            chars.append(char.lower())
-            positions.append(index)
+        # One character can lowercase to several ("İ" -> "i̇"); emit a position
+        # for each kept character so the two lists stay in step, and keep only
+        # what _header_key keeps.
+        for lowered in char.lower():
+            if lowered.isascii() and lowered.isalnum():
+                chars.append(lowered)
+                positions.append(index)
     return "".join(chars), positions
 
 
@@ -402,6 +523,12 @@ def _merge_identifier_into_name(kept_name: str, identifier: str) -> str:
     return f"{kept_name} {identifier}"
 
 
+def _concrete_base_count(sequence: str) -> int:
+    """Count unambiguous A/C/G/T bases (case-insensitive)."""
+    upper = sequence.upper()
+    return sum(upper.count(base) for base in "ACGT")
+
+
 def dedupe_by_observation(
     sequence_text: str,
     sequence_metadata: Optional[List[Dict[str, Any]]] = None,
@@ -425,26 +552,40 @@ def dedupe_by_observation(
     a Gunicorn request. The lookup is opted into by the orchestration layer --
     today only the worker, which has the time budget for it.
     """
-    sequence_metadata = list(sequence_metadata or [])
+    # Copy each row: the pass edits rows in place (query flag, merged labels,
+    # accession carry-over), and a failure part way through must leave the
+    # caller's metadata exactly as it was.
+    sequence_metadata = [
+        dict(item) if isinstance(item, dict) else item
+        for item in (sequence_metadata or [])
+    ]
     try:
         records = _parse_fasta(sequence_text)
         if len(records) < 2:
             return sequence_text, sequence_metadata, []
 
         positional, by_header = _metadata_lookup(records, sequence_metadata)
+        # Rows created below for a survivor that had none, keyed by record
+        # index: registering them by header would hand one row to every record
+        # whose header shares the key _metadata_lookup() refused as ambiguous.
+        generated: Dict[int, Dict[str, Any]] = {}
 
         def metadata_for(index: int, record: Dict[str, str]) -> Dict[str, Any]:
             if positional:
                 return sequence_metadata[index]
+            if index in generated:
+                return generated[index]
             return by_header.get(_header_key(record.get("name")), {})
 
         references: List[str] = []
         accessions: List[str] = []
+        label_accessions: List[str] = []
         for index, record in enumerate(records):
             metadata = metadata_for(index, record)
             name = str(record.get("name") or "")
             references.append(observation_reference(name, metadata))
             accessions.append(record_accession(name, metadata))
+            label_accessions.append(_label_accession(name, metadata))
 
         if resolve_genbank_references:
             try:
@@ -459,13 +600,16 @@ def dedupe_by_observation(
         for index, reference in enumerate(references):
             if reference:
                 groups.setdefault(reference, []).append(index)
-            elif accessions[index]:
+            elif accessions[index] or label_accessions[index]:
                 # No observation number, but the same GenBank record can still
                 # arrive twice -- e.g. a MycoMap BLAST hit sourced from NCBI
-                # ("NR_173927") beside MycoMap's local copy ("NR_173927.1").
-                # Group on the unversioned accession; the near-identical check
-                # below still guards against collapsing different sequences.
-                base = accessions[index].split(".", 1)[0]
+                # ("NR_173927") beside MycoMap's local copy ("NR_173927.1"),
+                # including a local copy that names the accession only further
+                # along its label (_label_accession). Group on the unversioned
+                # accession; the near-identical check below still guards
+                # against collapsing different sequences, and the longest read
+                # is the one kept.
+                base = (accessions[index] or label_accessions[index]).split(".", 1)[0]
                 groups.setdefault(f"{ACCESSION_GROUP_PREFIX}{base}", []).append(index)
 
         # index of a removed record -> {kept_index, difference, reference}
@@ -490,12 +634,18 @@ def dedupe_by_observation(
                     reference, len(indexes), MAX_GROUP_SIZE,
                 )
                 continue
-            # Longest first, so the representative left in the tree is the most
-            # complete read of the observation and the shorter trimmings are the
-            # ones removed -- never the other way round.
+            # Most informative first, so the representative left in the tree is
+            # the most complete read of the observation and the shorter
+            # trimmings are the ones removed -- never the other way round.
+            # Concrete bases (A/C/G/T) rank before raw length: N matches
+            # anything, so a run of Ns would otherwise beat the real read.
             ordered = sorted(
                 indexes,
-                key=lambda i: (-len(records[i].get("sequence") or ""), i),
+                key=lambda i: (
+                    -_concrete_base_count(records[i].get("sequence") or ""),
+                    -len(records[i].get("sequence") or ""),
+                    i,
+                ),
             )
             kept: List[int] = []
             for index in ordered:
@@ -534,6 +684,60 @@ def dedupe_by_observation(
 
         if not dropped:
             return sequence_text, sequence_metadata, []
+
+        # Alan 12/12/26 - A MycoMap local copy that outlives the GenBank record
+        # of the same accession (it is longer, or first at equal length) has
+        # no accession record_accession() can read -- its label leads with
+        # "MycoMap#...". Without this the worker could not resolve its GenBank
+        # observation and the tip lost its type-specimen marker. Only the
+        # removed record's own verified accession is carried, never a label
+        # token, and only onto a survivor that has none. Only for accession
+        # groups: there every record names the same accession, whereas an
+        # observation group can hold several GenBank records with different
+        # accessions, and picking one would be a guess the type-specimen
+        # marking then trusts. The NCBI DEFINITION line goes with it when it
+        # carries RefSeq's "from TYPE material" marker, which
+        # type_specimens_for_job() falls back on when the accession is in none
+        # of its indexes.
+        from app.services.type_specimen_service import FROM_TYPE_MATERIAL_RE
+
+        for index in sorted(dropped):
+            kept_index = dropped[index]["kept_index"]
+            removed_metadata = metadata_for(index, records[index])
+            kept_metadata = metadata_for(kept_index, records[kept_index])
+            # The BLAST query designation follows the record that represents
+            # it, as the outgroup does: apply_blast_query_sequence_of_interest()
+            # looks for exactly one flagged row among the survivors. The flag
+            # is moved, not copied, so the copy stored with the removal does
+            # not make a "rebuild including duplicates" hold two flagged rows.
+            # A survivor with no metadata row of its own gets a minimal one
+            # (a pasted record beside BLAST hits has none), or the flag would
+            # be dropped with the removed record.
+            if removed_metadata is kept_metadata:
+                # Never move a flag from a row onto itself (and then pop it).
+                continue
+            if removed_metadata and removed_metadata.get("blast_query") is True:
+                if not positional and not any(
+                    kept_metadata is item for item in sequence_metadata
+                ):
+                    kept_name = str(records[kept_index].get("name") or "")
+                    kept_metadata = {"name": kept_name, "fasta_header": kept_name}
+                    sequence_metadata.append(kept_metadata)
+                    generated[kept_index] = kept_metadata
+                kept_metadata["blast_query"] = True
+                removed_metadata.pop("blast_query", None)
+            if not removed_metadata or not kept_metadata:
+                continue
+            if not dropped[index]["reference"].startswith(ACCESSION_GROUP_PREFIX):
+                continue
+            if accessions[kept_index] or not accessions[index]:
+                continue
+            if not kept_metadata.get("genbank_accession"):
+                kept_metadata["genbank_accession"] = accessions[index]
+            description = str(removed_metadata.get("raw_ncbi_description") or "")
+            if (FROM_TYPE_MATERIAL_RE.search(description)
+                    and not str(kept_metadata.get("raw_ncbi_description") or "").strip()):
+                kept_metadata["raw_ncbi_description"] = description
 
         # Apply the merged labels before describing the removals, so every
         # "same observation as ..." message names the tip as it now reads.

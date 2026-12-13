@@ -42,6 +42,8 @@ from app.services.artifact_storage import (
     resolve_artifact,
 )
 from app.services.its_extraction_service import (
+    PREALIGNED_EXTRACTION_ERROR,
+    REGION_NONE as ITS_REGION_NONE,
     normalize_region as normalize_its_region,
     resolve_min_length as resolve_its_min_length,
 )
@@ -119,7 +121,7 @@ def check_fasta_input():
 _FASTA_SIZE_ISSUE_CODES = frozenset({"too_many_records", "sequence_too_long", "too_many_bases"})
 
 
-def _server_error(exc, *, where=""):
+def _server_error(exc, *, where="", write_may_have_committed=False):
     """Return a generic 500 JSON response without leaking internals.
 
     The full exception (including traceback) is logged server-side under a
@@ -136,6 +138,25 @@ def _server_error(exc, *, where=""):
     # Alan 12/8/26 - PostgreSQL restarting (a package upgrade) is not a bug and
     # the same request succeeds a minute later: say so, with Retry-After, and
     # log it as the expected outage it is. Job 40ck got "Internal server error".
+    if is_database_unavailable(exc) and write_may_have_committed:
+        # The connection died during/after a COMMIT: the row may exist, so
+        # never answer with the code the Tree Builder retries on (a retry
+        # mints a new job id and duplicates the job).
+        from app.services.error_responses import (
+            SUBMISSION_UNCERTAIN_CODE, SUBMISSION_UNCERTAIN_MESSAGE,
+        )
+        note_request_failure(SUBMISSION_UNCERTAIN_CODE)
+        logger.warning(
+            "event=http.database_unavailable_after_write where=%s exception=%s detail=%s",
+            where or "unknown", type(exc).__name__,
+            sanitize_log_text(str(getattr(exc, "orig", None) or exc), 200),
+        )
+        return jsonify({
+            "status": "error",
+            "code": SUBMISSION_UNCERTAIN_CODE,
+            "error": SUBMISSION_UNCERTAIN_MESSAGE,
+            "request_id": request_id,
+        }), 503
     if is_database_unavailable(exc):
         note_request_failure(DATABASE_UNAVAILABLE_CODE)
         logger.warning(
@@ -434,10 +455,12 @@ def _normalize_dedup_location(value, preserve_locality=False):
                 if state:
                     locality = ""
                     if preserve_locality:
-                        locality = re.sub(r'[^a-z0-9]+', ' ', " ".join(location_tokens[:-size])).strip()
+                        # Alan 12/13/26 - \W, not [^a-z0-9]: the ASCII class erased
+                        # non-Latin place names, so 東京 JP and 京都 JP were both "jp".
+                        locality = re.sub(r'[\W_]+', ' ', " ".join(location_tokens[:-size])).strip()
                     return "|".join(part for part in ("us", state, locality, zip_code) if part)
 
-    normalized = re.sub(r'[^a-z0-9]+', ' ', text.lower()).strip()
+    normalized = re.sub(r'[\W_]+', ' ', text.casefold()).strip()
     return normalized
 
 
@@ -460,22 +483,34 @@ def _location_from_sequence_label(label):
 
 
 def _sequence_location_dedup_key(seq, metadata=None):
-    """Return a dedup key for same sequence + same known location, else exact record key."""
+    """Return the exact-record key: same header, same sequence, same known location.
+
+    Alan 12/13/26 - This used to be (sequence, normalized location) whenever a
+    location was known, so two different collections with identical ITS from the
+    same state -- two iNat observations, a holotype and an ordinary collection --
+    were reduced to whichever came first, with nothing recorded for "Rebuild
+    including duplicates" to restore. An identical sequence is not the same
+    collection, and the same species turning up in several places is the result.
+    The header carries the record's identity (observation number, accession), so
+    keying on it keeps different records apart; the location keeps apart
+    identically-labelled records the metadata places in different locations.
+    Records of the same observation under different headers are left to the
+    observation dedup, which compares provenance rather than geography.
+    """
     sequence = ''.join(str(seq.get('sequence') or '').split()).upper()
     if not sequence:
         return None
 
     header = str(seq.get('name') or '').strip()
     metadata = metadata or {}
-    location = metadata.get("location") or _location_from_sequence_label(header)
-    normalized_location = _normalize_dedup_location(location, preserve_locality=bool(metadata.get("location")))
-    if normalized_location:
-        return ("sequence_location", sequence, normalized_location)
-    return ("exact_record", header, sequence)
+    normalized_location = _normalize_dedup_location(
+        metadata.get("location") or "", preserve_locality=True
+    )
+    return ("exact_record", header, sequence, normalized_location)
 
 
 def _dedupe_sequence_payload(sequence_text, sequence_metadata):
-    """Remove duplicate FASTA records when both cleaned sequence and known location match."""
+    """Remove exact duplicate FASTA records (same header, sequence and known location)."""
     sequences = _parse_fasta_sequences(sequence_text)
     if not sequences:
         return sequence_text, sequence_metadata
@@ -513,8 +548,8 @@ def _dedupe_sequence_payload(sequence_text, sequence_metadata):
             and str(metadata.get("hit_source") or "").casefold() == "ncbi"
         )
         if preserve_mycomap_ncbi_hit:
-            if key:
-                seen.add(key)
+            # Kept unconditionally, so it must not claim the key either: it used to,
+            # which made an ordinary record's survival depend on input order.
             deduped.append(seq)
             if positional_metadata:
                 deduped_metadata.append(metadata)
@@ -1436,6 +1471,29 @@ def _record_identity(seq):
     return seq_id[:MAX_SEQ_ID_LEN].upper(), sequence.upper()
 
 
+def _its_extraction_add_notice(job_dir):
+    """Sentence telling the user added records are not cut to the job's ITS region.
+
+    The first run overwrote input/input_raw.fasta with extracted regions;
+    recompute deliberately skips extraction, so sequences added later are
+    aligned whole beside them. Empty when the job did not extract a region,
+    or when input_info.json cannot be read.
+    """
+    import json  # module-level import is deliberately avoided in this file
+
+    try:
+        info = json.loads(read_artifact_bytes(job_dir / "input_info.json").decode("utf-8"))
+        region = normalize_its_region((info or {}).get("its_region"))
+    except Exception:
+        return ""
+    if region == ITS_REGION_NONE:
+        return ""
+    return (
+        " The added sequences are aligned as submitted and are not cut to "
+        "this job's ITS region, unlike the sequences it started with."
+    )
+
+
 def _find_duplicate_record(seq_id, sequence, records_by_id):
     """The already-present record this one duplicates, or None.
 
@@ -1454,8 +1512,14 @@ def _find_duplicate_record(seq_id, sequence, records_by_id):
     Same identifier plus a nested sequence is the same record. Two genuinely
     different sequences under one identifier still get the _added suffix, which
     is what that suffix is for.
+
+    An identifier with no digit is not a record id at all -- it is the first
+    word of a free-text header ("Amanita muscaria voucher RET-101" and
+    "... RET-202" both read "AMANITA") -- so it never matches.
     """
     if not seq_id or not sequence:
+        return None
+    if not any(ch.isdigit() for ch in seq_id):
         return None
     for existing in records_by_id.get(seq_id, ()):
         stored = existing.get("sequence") or ""
@@ -1776,9 +1840,9 @@ def run_mycomap_project_blast():
 
 
 def _run_mycomap_project_blast_request(data):
-    from app.services.fasta_utils import clean_dna_sequence
     from app.services.mycomap_project_blast_service import (
-        MAX_PROJECTS_PER_SEARCH, ProjectSearchError, resolve_projects, search_projects,
+        MAX_PROJECTS_PER_SEARCH, RESOLVE_BUDGET_SECONDS, ProjectSearchError,
+        resolve_projects, search_projects,
     )
 
     query = data.get('query')
@@ -1808,18 +1872,24 @@ def _run_mycomap_project_blast_request(data):
                                 "error": f"GenBank accession {query} could not be fetched."}), 400
             sequence = fetched[0]["sequence"]
         else:
-            # As MycoMap BLAST does: two records would be cleaned into one
-            # chimeric query rather than refused.
-            if sum(line.lstrip().startswith(">") for line in query.splitlines()) > 1:
-                return jsonify({"status": "error", "error": (
-                    "MycoMap project BLAST searches one sequence at a time; "
-                    "paste a single FASTA record.")}), 400
-            sequence = clean_dna_sequence(query, min_length=50)
+            # The same strict normalization as MycoMap BLAST: the whole query
+            # must be one sequence. clean_dna_sequence() extracted the longest
+            # valid run (and split on U), so the search described a different
+            # sequence from the one the page queued.
+            from app.services.mycomap_org_service import normalize_search_sequence
+            try:
+                sequence = normalize_search_sequence(query, label="MycoMap project BLAST")
+            except ValueError as exc:
+                return jsonify({"status": "error", "error": str(exc)}), 400
         if not sequence or not 50 <= len(sequence) <= 20000:
             return jsonify({"status": "error", "error": (
                 "Use one GenBank accession or a DNA sequence of 50–20,000 bp.")}), 400
 
-        resolved, problems = resolve_projects(entries)
+        # One absolute deadline for name resolution and the search together,
+        # so the whole request stays inside nginx's 300 s proxy timeout.
+        search_deadline = time.monotonic() + 240
+        resolved, problems = resolve_projects(entries, deadline=min(
+            search_deadline, time.monotonic() + RESOLVE_BUDGET_SECONDS))
         if problems:
             note_request_failure("mycomap_project_not_found")
             return jsonify({"status": "error", "error": _project_problem_message(problems),
@@ -1827,6 +1897,7 @@ def _run_mycomap_project_blast_request(data):
         result = search_projects(
             sequence, [p["id"] for p in resolved],
             min_identity=min_identity, max_sequences=max_sequences, time_budget=240,
+            deadline=search_deadline,
         )
     except ProjectSearchError as exc:
         logger.warning("event=mycomap_project.search_failed status=%s", exc.status)
@@ -1990,6 +2061,58 @@ def background_request_status(task_id):
     return response
 
 
+def _annotate_blast_type_hits(sequences, dedupe=False):
+    """Add ``type_status`` to every BLAST hit that is type material.
+
+    With ``dedupe``, a hit whose organism and sequence exactly match a
+    higher-ranked hit is dropped when one of the two is a RefSeq NR_ record:
+    NR_ records are copies of GenBank type records, so a type-only search often
+    returns the same specimen twice. Two INSDC records are never collapsed this
+    way -- a holotype and a paratype can share an ITS sequence -- and neither is
+    a pair whose organism is unknown. When two or more INSDC records share the
+    key, which of them an NR_ record copies is unknown, so the NR_ record is
+    the one dropped whatever the ranking.
+    Returns (sequences, number_dropped).
+    """
+    from app.services import type_specimen_service as types
+
+    def _dedupe_key(seq):
+        return ((seq.get('organism') or '').strip().lower(),
+                (seq.get('sequence') or '').upper().replace('-', ''))
+
+    genbank_types = types.genbank_index()
+    mycomap_types = types.mycomap_index()
+    curation_types = types.curation_index()
+    kept, seen, dropped = [], {}, 0
+    insdc_counts = {}
+    if dedupe:
+        for seq in sequences:
+            accession = (seq.get('name') or '').split()[0] if seq.get('name') else ''
+            if not accession.upper().startswith('NR_'):
+                key = _dedupe_key(seq)
+                insdc_counts[key] = insdc_counts.get(key, 0) + 1
+    for seq in sequences:
+        accession = (seq.get('name') or '').split()[0] if seq.get('name') else ''
+        info = types.lookup(accession, genbank_types, mycomap_types, curation_types) if accession else None
+        if info:
+            seq['type_status'] = info.get('status') or 'type'
+            if info.get('organism') and not seq.get('organism'):
+                seq['organism'] = info['organism']
+        if dedupe:
+            key = _dedupe_key(seq)
+            is_refseq = accession.upper().startswith('NR_')
+            kinds = seen.setdefault(key, set()) if key[0] and key[1] else set()
+            if (not is_refseq) in kinds or (
+                is_refseq and key[0] and key[1] and insdc_counts.get(key, 0) > 1
+            ):
+                # The other half of a RefSeq/GenBank pair is already kept.
+                dropped += 1
+                continue
+            kinds.add(is_refseq)
+        kept.append(seq)
+    return kept, dropped
+
+
 def _run_blast_request(data):
     query = data.get('query', '').strip()
     
@@ -2015,17 +2138,22 @@ def _run_blast_request(data):
         except (TypeError, ValueError):
             max_sequences = 50
         max_sequences = max(1, min(500, max_sequences))
-        
+        # Alan 12/10/26 - Search only sequences GenBank marks as type material. Only a
+        # real true counts, so a stray string cannot switch the search mode.
+        type_material_only = data.get('type_material_only') is True
+
         # Determine if query is an accession or a sequence
         if _is_genbank_accession(query):
-            logger.info(f"BLAST API: Detected accession: {query}")
+            logger.info(f"BLAST API: Detected accession: {query} type_material_only={type_material_only}")
             result = blast_from_accessions([query], Config, min_identity=min_identity, max_sequences=max_sequences,
-                                           max_wait=BLAST_REQUEST_MAX_WAIT_SECONDS)
+                                           max_wait=BLAST_REQUEST_MAX_WAIT_SECONDS,
+                                           type_material_only=type_material_only)
         else:
             # Assume it's a raw sequence
-            logger.info(f"BLAST API: Using sequence query ({len(query)} chars)")
+            logger.info(f"BLAST API: Using sequence query ({len(query)} chars) type_material_only={type_material_only}")
             result = blast_from_sequence(query, Config, min_identity=min_identity, max_sequences=max_sequences,
-                                         max_wait=BLAST_REQUEST_MAX_WAIT_SECONDS)
+                                         max_wait=BLAST_REQUEST_MAX_WAIT_SECONDS,
+                                         type_material_only=type_material_only)
         
         # Read FASTA content from the file path returned by blast service
         fasta_path = result.get('fasta_path', '')
@@ -2047,12 +2175,41 @@ def _run_blast_request(data):
             first_word = seq['name'].split()[0] if seq['name'] else ''
             acc_no_version = first_word.split('.')[0]
             seq['organism'] = organism_map.get(acc_no_version, organism_map.get(first_word, ''))
-        
+
+        # Alan 12/10/26 - Say which hits are type material (any search, not only a
+        # type-only one), and drop RefSeq's copy of a type GenBank already returned.
+        sequences, duplicates = _annotate_blast_type_hits(sequences, dedupe=type_material_only)
+        type_count = sum(1 for seq in sequences if seq.get('type_status'))
+
+        # A search by accession always returns the searched record itself; it
+        # is not a type hit unless it is type material in its own right, so a
+        # type-only search that found nothing must not say "Found 1".
+        result_count = len(sequences)
+        if _is_genbank_accession(query):
+            query_root = query.strip().upper().split('.', 1)[0]
+            result_count -= sum(
+                1 for seq in sequences
+                if not seq.get('type_status')
+                and ((seq.get('name') or '').split() or [''])[0].upper().split('.', 1)[0] == query_root
+            )
+
+        if type_material_only:
+            message = f"Found {result_count} type sequences"
+            if duplicates:
+                message += f" ({duplicates} RefSeq {'copy' if duplicates == 1 else 'copies'} of the same specimen left out)"
+        else:
+            message = f"Found {len(sequences)} related sequences"
         return jsonify({
             "status": "success",
             "sequences": sequences,
             "accessions": result.get('hit_accessions', []),
-            "message": f"Found {len(sequences)} related sequences"
+            "type_material_only": type_material_only,
+            "type_count": type_count,
+            # Hits other than the searched record (which counts only when it
+            # is type material itself); the client's "no type sequences"
+            # check reads this.
+            "result_count": result_count,
+            "message": message
         })
         
     except ValueError as e:
@@ -2584,20 +2741,31 @@ def gather_mycomap_sequences_for_queue(url, include_ncbi=True, include_local=Tru
             and seq.get('mycomap_header_format') == 'legacy_flat'
             and _is_genbank_accession(parts[0].split('.')[0])
         ):
-            accessions_to_enrich.append(parts[0].split('.')[0])
+            # Alan 12/13/26 - Keep the version: looking up the bare accession
+            # fetched the current version, whose DNA then replaced the .1 record's
+            # while seq['accession'] and the BLAST metrics still described .1.
+            accessions_to_enrich.append(parts[0])
 
     if accessions_to_enrich:
         enriched_fasta = fetch_fasta_for_accessions(accessions_to_enrich)
         if enriched_fasta:
             enriched_seqs = _parse_fasta_sequences(enriched_fasta)
-            enriched_map = {s['name'].split()[0].split('.')[0]: s for s in enriched_seqs if s['name'].strip()}
+            enriched_map = {}
+            for enriched in enriched_seqs:
+                if not enriched['name'].strip():
+                    continue
+                versioned = enriched['name'].split()[0].upper()
+                enriched_map.setdefault(versioned, enriched)
+                enriched_map.setdefault(versioned.split('.')[0], enriched)
             for seq in sequences:
                 parts = seq['name'].split()
                 if len(parts) == 1:
-                    base_acc = parts[0].split('.')[0]
-                    if base_acc in enriched_map:
-                        seq['name'] = enriched_map[base_acc]['name']
-                        seq['sequence'] = enriched_map[base_acc]['sequence']
+                    # A versioned request matches only that version; a bare one
+                    # takes whatever version NCBI returned.
+                    match = enriched_map.get(parts[0].upper())
+                    if match is not None:
+                        seq['name'] = match['name']
+                        seq['sequence'] = match['sequence']
 
     filtered_records = []
     original_count = len(sequences)
@@ -2800,9 +2968,15 @@ def gather_mycomap_sequences_for_queue(url, include_ncbi=True, include_local=Tru
     except Exception:
         logger.warning("GenBank location fill failed for MycoMap hits", exc_info=True)
     sequences = uniquify_mycomap_sequence_names(sequences)
+    # Fragments are counted after filtering and dedup: a hit that was also a
+    # contaminant, or collapsed into another record, was not imported.
+    local_fragment_count = sum(
+        1 for seq in sequences if seq.get('_mycomap_local_fragment')
+    )
     for seq in sequences:
         seq.pop('_mycomap_original_name', None)
         seq.pop('_org_metric', None)
+        seq.pop('_mycomap_local_fragment', None)
     metrics_attached_count = sum(
         1 for seq in sequences if seq.get('blast_metrics_available')
     )
@@ -2847,9 +3021,17 @@ def gather_mycomap_sequences_for_queue(url, include_ncbi=True, include_local=Tru
         )
     if result['errors']:
         msg += f" (warnings: {'; '.join(result['errors'])})"
+    if local_fragment_count:
+        msg += (
+            f" -- {local_fragment_count} local hit{'s were' if local_fragment_count != 1 else ' was'} "
+            "imported as the matched region only, because MycoMap.org had no usable "
+            "full sequence for "
+            f"{'them' if local_fragment_count != 1 else 'it'}."
+        )
 
     return {
         "status": "success",
+        "local_fragment_count": local_fragment_count,
         "sequences": sequences,
         "ncbi_count": result['ncbi_count'],
         "local_count": result['local_count'],
@@ -2912,7 +3094,7 @@ def fetch_mycomap_sequence_record():
         try:
             entry = org.fetch_sequence(org_sequence_id)
         except org.OrgResultError as exc:
-            status = exc.status if exc.status in (404, 429) else 502
+            status = exc.status if exc.status in (404, 422, 429) else 502
             return jsonify({"status": "error", "error": str(exc)}), status
         except Exception as e:
             return _server_error(e, where="mycomap_org_sequence")
@@ -3127,8 +3309,13 @@ def mycomap_saved_hit_counts():
     The Tree Builder uses this to default its refresh hit limits to what
     MycoBLAST already returned. mycomap.com results answer empty counts.
     """
-    data = request.get_json(silent=True) or {}
-    url = str(data.get('url') or '').strip()
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"status": "error", "error": "Provide a JSON object."}), 400
+    url = data.get('url')
+    if not isinstance(url, str) or not url.strip():
+        return jsonify({"status": "error", "error": "Provide a MycoMap result URL."}), 400
+    url = url.strip()
     from app.services.mycomap_service import (
         normalize_mycomap_url, resolve_mycomap_result_reference,
     )
@@ -3753,6 +3940,15 @@ def create_job():
         "outgroup": data.get("outgroup")
     }
 
+    # Skip Alignment asserts the input is already aligned; ITS extraction
+    # strips gaps and cuts records, so the two cannot be combined.
+    if (
+        str(job_params.get("alignment_method") or "").strip().lower() == "none"
+        and job_params.get("its_region") != ITS_REGION_NONE
+    ):
+        note_request_failure("prealigned_its_extraction")
+        return jsonify({"status": "error", "error": PREALIGNED_EXTRACTION_ERROR}), 400
+
     # job_params is a whitelist, so IQ-TREE's SH-aLRT setting has to be copied
     # across explicitly. Only forward it when the caller actually sent one --
     # leaving the key absent lets the worker apply DEFAULT_IQTREE_ALRT, while an
@@ -3873,6 +4069,10 @@ def create_job():
             return jsonify({"status": "error", "error": str(exc),
                             "fasta_validation": exc.analysis,
                             "diagnostic_id": exc.diagnostic_id}), 400
+        # Recorded before any dedup so the worker's auto-BLAST decision
+        # reflects what the user submitted, not what dedup left.
+        if isinstance(submitted_count, int):
+            job_params["submitted_record_count"] = submitted_count
 
     job_params["sequence"], job_params["sequence_metadata"] = _dedupe_sequence_payload(
         job_params.get("sequence", ""),
@@ -3880,8 +4080,11 @@ def create_job():
     )
 
     # Resolve the outgroup against the same deduplicated records the worker sees.
+    # Alan 12/10/26 - Every method, not only RAxML: run_tree_builder now roots any
+    # method's tree on the outgroup, so an outgroup that names no single sequence
+    # is refused here rather than silently leaving the tree unrooted.
     if job_params.get("sequence"):
-        if tree_method == 'raxml' and job_params.get('outgroup'):
+        if job_params.get('outgroup'):
             try:
                 from app.services.fasta_utils import parse_fasta_records
                 from app.services.raxml_validator import resolve_outgroup_id
@@ -3939,12 +4142,21 @@ def create_job():
     if current_user.is_authenticated:
         job_record.user_id = current_user.id
 
+    # The INSERT is flushed on its own first: a failure there (connection
+    # refused, or dropped before COMMIT) provably stored nothing, so the
+    # Tree Builder may retry it. A failure in COMMIT itself is ambiguous --
+    # PostgreSQL may have committed before the ack was lost -- and must not.
     try:
         db.session.add(job_record)
-        db.session.commit()
+        db.session.flush()
     except Exception as e:
         db.session.rollback()
         return _server_error(e, where="create_job.persist")
+    try:
+        db.session.commit()
+    except Exception as e:
+        db.session.rollback()
+        return _server_error(e, where="create_job.commit", write_may_have_committed=True)
 
     try:
         enqueue_job(job_params, job_id=job_id, prepare=False)
@@ -3973,7 +4185,7 @@ def create_job():
             logger.exception(
                 "event=web.enqueue_failure_unrecorded job=%s", job_id,
             )
-        return _server_error(e, where="create_job.enqueue")
+        return _server_error(e, where="create_job.enqueue", write_may_have_committed=True)
 
 @bp.route('/job/<job_id>/status', methods=['GET'])
 def get_job_status_route(job_id):
@@ -4393,6 +4605,45 @@ def closest_type_specimen(job_id):
         return response
     except Exception as e:
         return _server_error(e, where="closest_type")
+
+
+# Alan 12/12/26 - Record cards and map points for the tree viewer's tips
+# (tip_record_service.py). Public like the viewer itself (check_job_access
+# "view"), and it resolves only the references the job's own headers name, so
+# it cannot be used to make Dikarya fetch arbitrary records. The viewer polls
+# while "pending" is non-empty; each call spends at most ~8 s fetching.
+@bp.route('/job/<job_id>/tip-records', methods=['GET'])
+@limiter.limit("40 per minute; 800 per hour")
+def job_tip_records(job_id):
+    """iNaturalist / Mushroom Observer / GenBank cards for this tree's tips."""
+    if not validate_job_id(job_id):
+        return jsonify({"status": "error", "error": "Invalid job ID format"}), 400
+    _, error_msg, status_code = check_job_access(job_id, mode="view")
+    if error_msg:
+        return jsonify({"status": "error", "error": error_msg}), status_code
+    try:
+        import json  # module-level import is deliberately avoided in this file
+        from app.services.tip_record_service import (
+            job_refs, resolve_tip_records, tip_refs_for_job,
+        )
+        job_dir = Config.JOB_DIR / job_id
+        input_info_path = job_dir / "input_info.json"
+        sequence_metadata = []
+        if validate_safe_file_path(input_info_path, job_dir) and input_info_path.exists():
+            try:
+                with open(input_info_path, "r") as handle:
+                    stored = json.load(handle)
+                if isinstance(stored, dict):
+                    sequence_metadata = stored.get("sequence_metadata") or []
+            except (OSError, ValueError):
+                sequence_metadata = []
+        mapping = tip_refs_for_job(job_dir, sequence_metadata)
+        result = resolve_tip_records(job_id, job_refs(mapping.get("names") or {}))
+        response = jsonify({"status": "ok", "names": mapping.get("names") or {}, **result})
+        response.headers["Cache-Control"] = "no-store"
+        return response
+    except Exception as e:
+        return _server_error(e, where="tip_records")
 
 
 @bp.route('/job/<job_id>/tree/rotate', methods=['POST'])
@@ -5201,7 +5452,17 @@ def recompute_tree_job(job_id):
                     "status": "error",
                     "error": f"Unsupported tree method. Choose one of: {', '.join(sorted(VALID_TREE_METHODS))}"
                 }), 400
+            # Decided before the merge: a recompute that names a different
+            # outgroup must root on it rather than on the viewer's older choice.
+            # Compared with what the live tree was built on, so retrying a
+            # failed recompute with the same outgroup still roots on it.
+            from app.services.tree_edit_service import recompute_outgroup_changed
+            outgroup_changed = "outgroup" in overrides and recompute_outgroup_changed(
+                job_dir, overrides.get("outgroup"), params_dict.get("outgroup")
+            )
             params_dict.update(overrides)
+        else:
+            outgroup_changed = False
         # A value the caller actually supplied -- or an IQ-TREE configuration
         # the caller is newly requesting by overriding tree_method -- obeys the
         # current rule. A count merely inherited from a job that predates that
@@ -5229,6 +5490,8 @@ def recompute_tree_job(job_id):
         # call below and run_recompute_job read them from.
         if "use_current_input" in req_data:
             params_dict["use_current_input"] = req_data["use_current_input"]
+        if outgroup_changed:
+            params_dict["outgroup_changed"] = True
 
         # Recompute can take hours. It must never run inside one of Gunicorn's
         # eight request slots: a routine web restart would SIGTERM the tool and
@@ -5679,6 +5942,45 @@ def download_mrbayes_files(job_id):
     response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
     return response
 
+def _alignment_generation_paths(job_dir, generation=None):
+    """``(aligned, trimmed, report, recomputed)`` for the tree on screen.
+
+    After a recompute the tree was built from ``alignment_pruned_trimmed.fasta``
+    (the alignment viewer, the review and closest-type already read it), so the
+    downloads must serve that generation too; serving the first one handed out
+    a "tree input" that did not build the tree. Same test as
+    `_reconstructed_mrbayes_name_map`. ``generation="original"`` keeps the
+    first generation reachable.
+    """
+    align_dir = job_dir / "alignment"
+    recomputed = (
+        generation != "original"
+        and artifact_exists(job_dir / "tree" / "tree_pruned_metadata.json")
+        and artifact_exists(align_dir / "alignment_pruned_trimmed.fasta")
+    )
+    if recomputed:
+        return (
+            align_dir / "alignment_pruned_aligned.fasta",
+            align_dir / "alignment_pruned_trimmed.fasta",
+            align_dir / "alignment_pruned_trimmed_report.html",
+            True,
+        )
+    aligned = align_dir / "alignment_raw.fasta"
+    if not artifact_exists(aligned):
+        aligned = align_dir / "aligned.fasta"
+    return (
+        aligned,
+        align_dir / "alignment_trimmed.fasta",
+        align_dir / "alignment_trimmed_report.html",
+        False,
+    )
+
+
+def _requested_generation():
+    """``?generation=original`` asks for the first (pre-recompute) alignments."""
+    return "original" if request.args.get("generation") == "original" else None
+
+
 @bp.route('/job/<job_id>/downloads/available', methods=['GET'])
 def available_job_downloads(job_id):
     """Cheap availability check; never read or decompress large downloads."""
@@ -5691,10 +5993,11 @@ def available_job_downloads(job_id):
         stored = resolve_artifact(job_dir / relative)
         return stored is not None and validate_safe_file_path(stored, job_dir)
 
+    aligned_path, trimmed_path, report_path, _ = _alignment_generation_paths(job_dir)
     available = {
         "dl-original": exists("input/input_raw.fasta"),
-        "dl-aligned": exists("alignment/alignment_raw.fasta") or exists("alignment/aligned.fasta"),
-        "dl-trimmed": exists("alignment/alignment_trimmed.fasta"),
+        "dl-aligned": exists(aligned_path.relative_to(job_dir)),
+        "dl-trimmed": exists(trimmed_path.relative_to(job_dir)),
         "dl-pipeline-log": exists("logs/pipeline.log"),
         "dl-alignment-log": exists("logs/alignment.log"),
         "dl-tree-log": exists("logs/tree_builder.log"),
@@ -5702,7 +6005,7 @@ def available_job_downloads(job_id):
     }
     available["dl-alignment-inspection"] = (
         available["dl-aligned"] and available["dl-trimmed"]
-        and exists("alignment/alignment_trimmed_report.html")
+        and exists(report_path.relative_to(job_dir))
     )
     response = jsonify(available)
     response.headers["Cache-Control"] = "no-store"
@@ -5826,10 +6129,8 @@ def download_fasta_aligned(job_id):
     
     job_dir = Config.JOB_DIR / job_id
 
-    # Return the raw alignment (before trimming)
-    path = job_dir / "alignment" / "alignment_raw.fasta"
-    if not artifact_exists(path):
-        path = job_dir / "alignment" / "aligned.fasta"
+    # The alignment before trimming, of the generation that built the tree.
+    path = _alignment_generation_paths(job_dir, _requested_generation())[0]
 
     stored = resolve_artifact(path)
     if stored is None or not validate_safe_file_path(stored, job_dir):
@@ -6110,7 +6411,7 @@ def download_fasta_trimmed(job_id):
         return jsonify({"status": "error", "error": error_msg}), status_code
     
     job_dir = Config.JOB_DIR / job_id
-    path = job_dir / "alignment" / "alignment_trimmed.fasta"
+    path = _alignment_generation_paths(job_dir, _requested_generation())[1]
 
     stored = resolve_artifact(path)
     if stored is None or not validate_safe_file_path(stored, job_dir):
@@ -6141,11 +6442,8 @@ def download_alignment_inspection(job_id):
     from zipfile import ZIP_DEFLATED, ZipFile
 
     job_dir = Config.JOB_DIR / job_id
-    raw_path = job_dir / "alignment" / "alignment_raw.fasta"
-    if not artifact_exists(raw_path):
-        raw_path = job_dir / "alignment" / "aligned.fasta"
-    trimmed_path = job_dir / "alignment" / "alignment_trimmed.fasta"
-    report_path = job_dir / "alignment" / "alignment_trimmed_report.html"
+    raw_path, trimmed_path, report_path, recomputed = _alignment_generation_paths(
+        job_dir, _requested_generation())
 
     # Any of these may be stored gzipped (see app/services/artifact_storage.py).
     # Resolve to whichever form is on disk first, then run the usual symlink /
@@ -6170,13 +6468,39 @@ def download_alignment_inspection(job_id):
             logger.warning("Could not read trimming details for job %s", job_id)
 
     trimming_details = job_details.get("trimming_details") or {}
+    if recomputed:
+        # The recompute trimmed its own realigned set; its details are here,
+        # and only here: the first build's would describe different files.
+        trimming_details = {}
+        metadata_path = job_dir / "tree" / "tree_pruned_metadata.json"
+        try:
+            with open_artifact(metadata_path, "rt") as handle:
+                recompute_metadata = json.load(handle)
+            if isinstance(recompute_metadata, dict) and isinstance(
+                recompute_metadata.get("trimming_details"), dict
+            ):
+                trimming_details = recompute_metadata["trimming_details"]
+        except (OSError, ValueError, TypeError):
+            logger.warning("Could not read recompute trimming details for job %s", job_id)
     terminal_details = trimming_details.get("terminal_overhang_trim") or {}
-    method = str(trimming_details.get("method") or job_details.get("trimming_method") or "unknown")
+    method = str(
+        trimming_details.get("method")
+        or (None if recomputed else job_details.get("trimming_method"))
+        or "unknown"
+    )
     readme_lines = [
         "Dikarya alignment trimming inspection bundle",
         "",
         f"Trimming algorithm: {method}",
         "",
+    ]
+    if recomputed:
+        readme_lines.extend([
+            "These files belong to the recomputed tree shown in the viewer.",
+            "Add ?generation=original to this download's URL for the first build's.",
+            "",
+        ])
+    readme_lines += [
         "alignment_before_trimming.fasta",
         "  The complete aligned FASTA before any trimming.",
         "",
@@ -6228,7 +6552,14 @@ def _review_attempt_counts(response):
     retries it on its own. Counted, those retries turned a short wait into the
     4-per-minute 429 on 2026-11-18. The 120-per-hour ceiling below still counts
     them, so a client looping on them is bounded.
+
+    The same goes for a cached read served while a re-run of that review is
+    still running (X-Review-Refresh-Pending): after a re-run's 409 the viewer
+    polls the cache every 15 s until the new review lands, and those polls
+    reached the 429 too.
     """
+    if response.headers.get("X-Review-Refresh-Pending") == "1":
+        return False
     return not (response.status_code in (409, 503)
                 and "Retry-After" in response.headers)
 
@@ -6391,7 +6722,7 @@ def claude_review(job_id):
         "event=claude_review.served cached=%s model=%s elapsed=%s",
         payload.get("cached"), payload.get("model"), payload.get("elapsed_seconds"),
     )
-    return jsonify({
+    response = jsonify({
         "status": "ok",
         "cached": payload.get("cached", False),
         "model": payload.get("model"),
@@ -6399,6 +6730,10 @@ def claude_review(job_id):
         "review": payload.get("review"),
         "metrics": payload.get("metrics"),
     })
+    if payload.get("cached") and payload.get("refresh_in_flight"):
+        # Not charged by _review_attempt_counts(): a poll waiting for a re-run.
+        response.headers["X-Review-Refresh-Pending"] = "1"
+    return response
 
 
 # =============================================================================
@@ -7237,6 +7572,8 @@ def add_sequences_to_job(job_id):
                 )
             if skipped:
                 message += f" {len(skipped)} accession{'s' if len(skipped) != 1 else ''} skipped."
+            if added_count:
+                message += _its_extraction_add_notice(job_dir)
 
             return jsonify({
                 "status": "success",
@@ -7341,6 +7678,8 @@ def add_sequences_to_job(job_id):
             )
         if skipped:
             message += f" {len(skipped)} accession{'s' if len(skipped) != 1 else ''} skipped."
+        if added_count:
+            message += _its_extraction_add_notice(job_dir)
 
         return jsonify({
             "status": "success",

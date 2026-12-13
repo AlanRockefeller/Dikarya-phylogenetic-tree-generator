@@ -13020,9 +13020,10 @@
           this.size[1] = this.max_depth * this.fixed_width[1];
         }
 
+        // Alan 12/13/26 - An all-zero-length tree has extent 0, which made scales[1] infinite and every x NaN.
         this.scales[1] = 
           (this.size[1] - this.offsets[1] - this.options["left-offset"]) /
-          this._extents[1][1];
+          (this._extents[1][1] > 0 ? this._extents[1][1] : 1);
 
         this.label_width = this._label_width(this.shown_font_size);
 
@@ -13042,12 +13043,13 @@
           this.label_width = available_width * 0.5;
         }
 
+        // Alan 12/13/26 - Same zero-extent guard as the fixed-step branch above.
         this.scales[1] =
           (this.size[1] -
             this.offsets[1] -
             this.options["left-offset"] -
             this.label_width) /
-          this._extents[1][1];
+          (this._extents[1][1] > 0 ? this._extents[1][1] : 1);
       }
     }
 
@@ -13098,7 +13100,8 @@
 
       let at_least_one_dimension_fixed = false;
 
-      this.draw_scale_bar = this.options["show-scale"] && this.do_scaling;
+      // Alan 12/13/26 - A zero-depth tree has nothing to measure, so it draws no axis.
+      this.draw_scale_bar = this.options["show-scale"] && this.do_scaling && this._extents[1][1] > 0;
 
       // this is a hack so that phylotree.pad_height would return ruler spacing
       this.offsets[1] = Math.max(
@@ -13358,8 +13361,10 @@
         } else {
           domain_limit = this._extents[1][1];
 
-          range_limit =
-            this.size[1] - this.offsets[1] - this.options["left-offset"] - this.shown_font_size;
+          // Alan 12/13/26 - The axis must span exactly what placenodes() draws (d.y * scales[1] * .8).
+          // It used size minus offsets minus the font size, so a unit branch drawn to 800 px sat
+          // under a tick at ~986 px and every branch read ~19% short on screen and in exports.
+          range_limit = this._extents[1][1] * this.scales[1] * .8;
        }
 
         let scale = linear()
