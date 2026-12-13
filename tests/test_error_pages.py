@@ -36,6 +36,11 @@ def client():
         # As SQLAlchemy raises it: the psycopg2 error wrapped (job 40ck).
         raise OperationalError("SELECT 1", {}, psycopg2.OperationalError(REFUSED))
 
+    @app.route("/db-timeout")
+    def db_timeout():
+        raise OperationalError("SELECT 1", {}, psycopg2.OperationalError(
+            "canceling statement due to statement timeout"))
+
     @app.route("/busy")
     def busy():
         abort(503)
@@ -54,8 +59,10 @@ def test_missing_page_is_the_dikarya_page(client):
 def test_missing_api_route_is_json(client):
     assert client.get("/api/nope", headers=HTML).get_json() == {
         "status": "error", "error": "Not found."}
-    assert client.get("/api/v1/nope").get_json() == {
-        "error": {"code": "not_found", "message": "Not found."}}
+    response = client.get("/api/v1/nope")
+    assert response.get_json() == {
+        "error": {"code": "not_found", "message": "Not found.", "request_id": "abc123"}}
+    assert response.headers["X-Request-Id"] == "abc123"
 
 
 def test_a_bug_is_a_500_page_with_its_error_id(client):
@@ -140,3 +147,21 @@ def test_real_app_404_page_runs_no_context_processors(monkeypatch):
     assert response.status_code == 404
     assert b"<html" in response.data.lower()
     assert calls == []
+
+
+def test_database_outage_is_not_logged_as_an_unhandled_error(client, caplog):
+    """Flask's handle_exception() logs at ERROR before the 500 handler runs;
+    an expected outage must be caught before it gets there."""
+    caplog.set_level("WARNING")
+    response = client.get("/db-down")
+    assert response.status_code == 503
+    assert not [r for r in caplog.records if r.levelname == "ERROR"]
+    assert any("event=http.database_unavailable" in r.getMessage()
+               for r in caplog.records if r.levelname == "WARNING")
+
+
+def test_statement_timeout_is_still_a_logged_500(client, caplog):
+    caplog.set_level("WARNING")
+    response = client.get("/db-timeout", headers=HTML)
+    assert response.status_code == 500
+    assert any(r.levelname == "ERROR" and r.exc_info for r in caplog.records)
