@@ -28,6 +28,18 @@ DATABASE_UNAVAILABLE_MESSAGE = (
     "Nothing you entered was lost; try again shortly."
 )
 
+# The connection died while a write was being COMMITTED. PostgreSQL may have
+# committed it before the acknowledgement was lost, so "nothing was stored" is
+# not known and an automatic retry could create a duplicate job (the first
+# left queued with no RQ job behind it). Deliberately a different code from
+# DATABASE_UNAVAILABLE_CODE, which the Tree Builder retries by itself, and no
+# Retry-After header.
+SUBMISSION_UNCERTAIN_CODE = "submission_uncertain"
+SUBMISSION_UNCERTAIN_MESSAGE = (
+    "Dikarya's database stopped answering while your job was being saved, so "
+    "it may or may not have been created. Check My Jobs before submitting again."
+)
+
 # The ways psycopg2/PostgreSQL say "the server is not there right now", as
 # opposed to "your query was wrong" or "the query was cancelled". A statement
 # timeout or a deadlock is also an OperationalError, and must stay a 500.
@@ -54,7 +66,14 @@ def _exception_chain(exc, limit=8):
 
 
 def is_database_unavailable(exc):
-    """True when ``exc`` (or what caused it) means PostgreSQL could not be reached."""
+    """True when ``exc`` (or what caused it) means PostgreSQL could not be reached.
+
+    This says nothing about whether a write was stored: a connection that dies
+    during COMMIT looks exactly like one that was never opened. A caller that
+    promises "nothing was stored" (``DATABASE_UNAVAILABLE_CODE``, which the Tree
+    Builder retries automatically) must know from where it failed that no
+    COMMIT was in flight -- see ``create_job`` and SUBMISSION_UNCERTAIN_CODE.
+    """
     for item in _exception_chain(exc):
         if getattr(item, "connection_invalidated", False):
             return True

@@ -27,6 +27,9 @@ class RecordingDb:
         self.added = []
         self.session = SimpleNamespace(
             add=self.add,
+            # create_job flushes the INSERT before COMMIT, so a pre-commit
+            # failure can be told apart from an ambiguous one.
+            flush=lambda: None,
             commit=self.commit,
             rollback=lambda: self.events.append("rollback"),
         )

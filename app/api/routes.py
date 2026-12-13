@@ -119,7 +119,7 @@ def check_fasta_input():
 _FASTA_SIZE_ISSUE_CODES = frozenset({"too_many_records", "sequence_too_long", "too_many_bases"})
 
 
-def _server_error(exc, *, where=""):
+def _server_error(exc, *, where="", write_may_have_committed=False):
     """Return a generic 500 JSON response without leaking internals.
 
     The full exception (including traceback) is logged server-side under a
@@ -136,6 +136,25 @@ def _server_error(exc, *, where=""):
     # Alan 12/8/26 - PostgreSQL restarting (a package upgrade) is not a bug and
     # the same request succeeds a minute later: say so, with Retry-After, and
     # log it as the expected outage it is. Job 40ck got "Internal server error".
+    if is_database_unavailable(exc) and write_may_have_committed:
+        # The connection died during/after a COMMIT: the row may exist, so
+        # never answer with the code the Tree Builder retries on (a retry
+        # mints a new job id and duplicates the job).
+        from app.services.error_responses import (
+            SUBMISSION_UNCERTAIN_CODE, SUBMISSION_UNCERTAIN_MESSAGE,
+        )
+        note_request_failure(SUBMISSION_UNCERTAIN_CODE)
+        logger.warning(
+            "event=http.database_unavailable_after_write where=%s exception=%s detail=%s",
+            where or "unknown", type(exc).__name__,
+            sanitize_log_text(str(getattr(exc, "orig", None) or exc), 200),
+        )
+        return jsonify({
+            "status": "error",
+            "code": SUBMISSION_UNCERTAIN_CODE,
+            "error": SUBMISSION_UNCERTAIN_MESSAGE,
+            "request_id": request_id,
+        }), 503
     if is_database_unavailable(exc):
         note_request_failure(DATABASE_UNAVAILABLE_CODE)
         logger.warning(
@@ -3992,12 +4011,21 @@ def create_job():
     if current_user.is_authenticated:
         job_record.user_id = current_user.id
 
+    # The INSERT is flushed on its own first: a failure there (connection
+    # refused, or dropped before COMMIT) provably stored nothing, so the
+    # Tree Builder may retry it. A failure in COMMIT itself is ambiguous --
+    # PostgreSQL may have committed before the ack was lost -- and must not.
     try:
         db.session.add(job_record)
-        db.session.commit()
+        db.session.flush()
     except Exception as e:
         db.session.rollback()
         return _server_error(e, where="create_job.persist")
+    try:
+        db.session.commit()
+    except Exception as e:
+        db.session.rollback()
+        return _server_error(e, where="create_job.commit", write_may_have_committed=True)
 
     try:
         enqueue_job(job_params, job_id=job_id, prepare=False)
@@ -4026,7 +4054,7 @@ def create_job():
             logger.exception(
                 "event=web.enqueue_failure_unrecorded job=%s", job_id,
             )
-        return _server_error(e, where="create_job.enqueue")
+        return _server_error(e, where="create_job.enqueue", write_may_have_committed=True)
 
 @bp.route('/job/<job_id>/status', methods=['GET'])
 def get_job_status_route(job_id):
