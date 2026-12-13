@@ -689,7 +689,8 @@ def test_failed_request_query_redacts_quoted_and_form_encoded_credentials():
     from app.services.request_diagnostics import _redacted_query
 
     for query in ("q=%22password%22%3A%22hunter2%22", "q=Bearer+hunter2secret",
-                  "q=%27api_key%27%3A%27hunter2%27"):
+                  "q=%27api_key%27%3A%27hunter2%27",
+                  "q=Bearer+hunter2secret%20password%3Dexample"):
         logged = sanitize_log_text(_redacted_query(query))
         assert "hunter2" not in logged, query
     assert sanitize_log_text(_redacted_query("q=password%3Dfirst%26second")) == "q=password=<redacted>"

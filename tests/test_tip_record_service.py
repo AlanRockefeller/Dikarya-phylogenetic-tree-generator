@@ -307,3 +307,31 @@ def test_expired_negative_is_not_served_when_refresh_fails(cache_dir, monkeypatc
     result = trs.resolve_tip_records("job", ["inat:4"])
     assert "inat:4" not in result["records"]
     assert result["unavailable"] == ["inat:4"]
+
+
+def test_genbank_batch_that_times_out_is_backed_off(monkeypatch):
+    from app.services import genbank_location_service as gls
+
+    clock = {"now": 100.0}
+    monkeypatch.setattr(trs.time, "monotonic", lambda: clock["now"])
+
+    def fake_records(accessions, deadline=None):
+        clock["now"] = deadline + 1  # the request ran out the clock
+        yield accessions, None
+
+    monkeypatch.setattr(gls, "fetch_annotation_records", fake_records)
+    cards, attempted, failed = trs._fetch_genbank_within_budget(["MZ017673"], 105.0)
+    assert cards == {} and attempted == ["MZ017673"] and failed == ["MZ017673"]
+
+
+def test_genbank_batch_never_sent_is_not_backed_off(monkeypatch):
+    from app.services import genbank_location_service as gls
+
+    monkeypatch.setattr(trs.time, "monotonic", lambda: 200.0)
+
+    def fake_records(accessions, deadline=None):
+        yield accessions, None
+
+    monkeypatch.setattr(gls, "fetch_annotation_records", fake_records)
+    cards, attempted, failed = trs._fetch_genbank_within_budget(["MZ017673"], 105.0)
+    assert attempted == [] and failed == []

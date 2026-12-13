@@ -652,10 +652,21 @@ def _fetch_genbank_within_budget(accessions: List[str], deadline: float):
     attempted: List[str] = []
     failed: List[str] = []
     answered: Dict[str, Dict[str, Any]] = {}
-    for batch, records in fetch_annotation_records(accessions, deadline=deadline):
+    batches = fetch_annotation_records(accessions, deadline=deadline)
+    while True:
+        # fetch_annotation_records yields an unasked batch only once the
+        # deadline has passed, so time left BEFORE the step means the batch was
+        # sent -- including one whose request then ran out the clock, which
+        # must back off rather than be retried on every poll.
+        asked = _remaining(deadline) > 0
+        try:
+            batch, records = next(batches)
+        except StopIteration:
+            break
         if records is None:
-            if _remaining(deadline) > 0:
-                # Asked and not answered (NCBI error), as opposed to never asked.
+            if asked:
+                # Asked and not answered (NCBI error or timeout), as opposed to
+                # never asked.
                 attempted.extend(batch)
                 failed.extend(batch)
             continue

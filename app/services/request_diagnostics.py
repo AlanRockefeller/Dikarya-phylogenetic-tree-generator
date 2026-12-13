@@ -174,12 +174,26 @@ def _hides_encoded_credential(raw_value):
 
     if not raw_value:
         return False
-    if "<redacted" in sanitize_log_text(raw_value, 2 * len(raw_value) + 64):
-        return False
     decoded = unquote_plus(raw_value)
     if "<redacted" in decoded:
         return False
-    return "<redacted" in sanitize_log_text(decoded, 2 * len(decoded) + 64)
+    if "<redacted" not in sanitize_log_text(decoded, 2 * len(decoded) + 64):
+        return False
+    # The decoded form hides a credential. Leave the value to the sanitizer
+    # only when it redacts every credential the decoded form shows: compare
+    # what survives redaction on each side, so one credential the raw form
+    # catches cannot shield a second one only decoding reveals.
+    raw_sanitized = unquote_plus(sanitize_log_text(raw_value, 2 * len(raw_value) + 64))
+    return _unredacted_tokens(raw_sanitized) - _unredacted_tokens(
+        sanitize_log_text(decoded, 2 * len(decoded) + 64)
+    ) != set()
+
+
+def _unredacted_tokens(text):
+    """Word-like tokens of ``text`` outside any ``<redacted...>`` marker."""
+    import re
+
+    return set(re.findall(r"[A-Za-z0-9_\-]{6,}", re.sub(r"<redacted[^>]*>", " ", text)))
 
 
 def _response_error_message(response):
