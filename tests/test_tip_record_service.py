@@ -274,7 +274,7 @@ def test_invalid_cache_timestamp_is_a_miss(cache_dir):
     trs.cache_write(trs.inat_card({"id": 12, "location": "1,2"}))
     path = cache_dir / "inat" / "12" / "12.json"
     entry = json.loads(path.read_text())
-    for bad in ("invalid", "nan", [1]):
+    for bad in ("invalid", "nan", [1], 10 ** 401):
         entry["fetched_at"] = bad
         path.write_text(json.dumps(entry))
         assert trs.cache_read("inat:12") == (None, False)

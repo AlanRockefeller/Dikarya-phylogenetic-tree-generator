@@ -495,7 +495,7 @@ def cache_read(ref: str, now: Optional[float] = None) -> Tuple[Optional[Dict[str
     now = time.time() if now is None else now
     try:
         fetched_at = float(entry.get("fetched_at") or 0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None, False
     if not math.isfinite(fetched_at):
         return None, False
