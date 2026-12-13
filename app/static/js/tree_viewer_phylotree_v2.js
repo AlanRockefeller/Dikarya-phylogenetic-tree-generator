@@ -933,6 +933,9 @@
             this.tipLabelGap = 2;
             // Alan 5/9/26 - Build a lookup once so tree tips can be matched to stored BLAST metrics quickly.
             this.sequenceMetricMap = this._buildSequenceMetricMap(this.options.sequenceMetrics);
+            // Alan 12/12/26 - Tips whose metadata says GenBank (record_provenance() on the server),
+            // so a bare "MO123456" in their label is read as an accession, not a Mushroom Observer id.
+            this.genbankProvenanceKeys = this._buildGenbankProvenanceKeys(this.options.sequenceMetrics);
             // Alan 9/24/26 - Keep only object-shaped maps so a missing or malformed payload means
             // "no type specimens" rather than a render error.
             const typeSpecimens = this.options.typeSpecimens || {};
@@ -3757,6 +3760,40 @@
             return map;
         }
 
+        // Alan 12/12/26 - Mirror of sequence_dedup_service.record_provenance()'s metadata check:
+        // hit_source, then source, against the same GenBank / observation source names. Keyed on
+        // full normalized labels only -- a first token is exactly the ambiguous part.
+        _buildGenbankProvenanceKeys(records) {
+            const keys = new Set();
+            if (!Array.isArray(records)) return keys;
+            const genbank = new Set(['genbank', 'ncbi', 'blast', 'nuccore']);
+            const observation = new Set(['inat', 'inaturalist', 'mo', 'mushroom_observer',
+                'mushroomobserver', 'mycomap', 'mo_observation', 'inat_observation', 'local']);
+            for (const record of records) {
+                if (!record || typeof record !== 'object') continue;
+                let provenance = '';
+                for (const value of [record.hit_source, record.source]) {
+                    const v = String(value || '').trim().toLowerCase();
+                    if (genbank.has(v)) { provenance = 'genbank'; break; }
+                    if (observation.has(v)) { provenance = 'observation'; break; }
+                }
+                if (provenance !== 'genbank') continue;
+                [record.fasta_header, record.name, record.display_label].forEach(name => {
+                    const key = this._normalizeMetricKey(String(name || '').replace(/^_R_/, ''));
+                    if (key) keys.add(key);
+                });
+            }
+            return keys;
+        }
+
+        // Alan 12/12/26 - Does this tip's metadata say it came from GenBank?
+        _tipHasGenbankProvenance(node) {
+            if (!this.genbankProvenanceKeys || !this.genbankProvenanceKeys.size) return false;
+            return [node?.data?.__original_name, node?.__original_name, node?.data?.name, node?.name]
+                .some(name => name && this.genbankProvenanceKeys.has(
+                    this._normalizeMetricKey(String(name).replace(/^_R_/, ''))));
+        }
+
         // Alan 5/9/26 - Attach stored BLAST metrics to matching tips in the phylotree node cache.
         _attachSequenceMetricsToLeaves() {
             for (const node of this.allNodes) {
@@ -3873,7 +3910,19 @@
             const label = group.querySelector('text.phylotree-node-text');
             if (!label || label.childNodes.length !== 1 || label.firstChild.nodeType !== 3) return;
             const text = label.firstChild.data;
-            const links = findTipRecordLinks(text);
+            let links = findTipRecordLinks(text);
+            // Alan 12/12/26 - A compact "MO123456" is also a valid GenBank accession. When the
+            // tip's metadata says GenBank (an NCBI hit), link the accession instead of a Mushroom
+            // Observer observation, and drop a compact MO link that is not accession-shaped.
+            // Spelled-out forms ("MO #123456", "Mushroom Observer 123456") are left alone.
+            if (links.length && this._tipHasGenbankProvenance(node)) {
+                links = links.flatMap(link => {
+                    const token = text.slice(link.start, link.end);
+                    if (!/^MO[0-9]+$/.test(token)) return [link];
+                    if (!/^MO[0-9]{6}$/.test(token)) return [];
+                    return [{ ...link, url: `https://www.ncbi.nlm.nih.gov/nuccore/${token}`, title: `GenBank ${token}` }];
+                });
+            }
             // A MycoMap id still on show (no public number beside it) opens its MycoMap record
             // through the same resolver as the tip menu's "Open sequence in MycoMap". A curator
             // record ("MycoMap#df-...") has no public page, so it is left unlinked.
@@ -4535,6 +4584,10 @@
         _refreshPersistentColorVisuals() {
             this._updateNodeStylesOnly();
             this._scheduleAnnotationRedraw();
+            // Alan 12/12/26 - Keep the open map's pin colours and legend in step with the groups.
+            if (window.DikaryaTreeMap && typeof window.DikaryaTreeMap.groupsChanged === 'function') {
+                window.DikaryaTreeMap.groupsChanged();
+            }
         }
 
         // Alan 5/12/26 - Normalize user-provided group colors before saving them.

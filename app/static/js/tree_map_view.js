@@ -33,6 +33,8 @@
     const UNGROUPED_COLOR = '#9ca3af';
     const TYPE_STROKE = '#c9a962';
     const HOVER_STROKE = '#111827';
+    // Alan 12/12/26 - Clustering stops above this zoom; the cluster click compares against it.
+    const CLUSTER_MAX_ZOOM = 13;
 
     const state = {
         viewer: null,
@@ -50,6 +52,8 @@
         styleUrl: '',
         treeHighlight: null,
         popup: null,
+        // Alan 12/12/26 - The tip "Show on map" asked for, until its record (and pin) arrives.
+        pendingFocus: null,
     };
 
     function el(tag, className, text) {
@@ -268,7 +272,7 @@
             data: { type: 'FeatureCollection', features: state.features },
             cluster: true,
             clusterRadius: 36,
-            clusterMaxZoom: 13,
+            clusterMaxZoom: CLUSTER_MAX_ZOOM,
         });
         map.addSource('tip-accuracy', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
         map.addLayer({
@@ -462,7 +466,9 @@
             const source = map.getSource('tips');
             const coordinates = feature.geometry.coordinates.slice();
             source.getClusterExpansionZoom(feature.properties.cluster_id).then((zoom) => {
-                if (zoom > map.getMaxZoom() || map.getZoom() >= 13) {
+                // Alan 12/12/26 - Coincident tips expand only past CLUSTER_MAX_ZOOM, where
+                // clustering is off and the pins overlap, so list them instead.
+                if (zoom > CLUSTER_MAX_ZOOM || map.getZoom() >= CLUSTER_MAX_ZOOM) {
                     showClusterList(feature, coordinates);
                 } else {
                     map.easeTo({ center: coordinates, zoom: Math.min(zoom, 14) });
@@ -588,20 +594,49 @@
         renderFooter(stats);
     }
 
+    // Alan 12/12/26 - Pan to a tip's pin. False when it has no pin (yet).
+    function focusKey(key) {
+        const feature = key ? state.featureByKey.get(key) : null;
+        if (!feature || !state.map || !state.mapReady) return false;
+        state.map.easeTo({ center: feature.geometry.coordinates, zoom: Math.max(state.map.getZoom(), 8) });
+        setHover(feature.id);
+        return true;
+    }
+
     let lastCount = 0;
     function onRecordsChanged() {
         if (!state.open) return;
         const before = lastCount;
         refresh(false);
         lastCount = state.features.length;
+        // Alan 12/12/26 - A "Show on map" made before its record arrived focuses the pin
+        // when it does; once the lookup finishes without one, fall back to the full fit.
+        if (state.pendingFocus && state.mapReady) {
+            if (focusKey(state.pendingFocus)) {
+                state.pendingFocus = null;
+                return;
+            }
+            if (records().loadStatus().pending > 0) return;
+            state.pendingFocus = null;
+            if (lastCount > 0) fitToFeatures();
+            return;
+        }
         // Fit once, when the first batch of points arrives.
         if (before === 0 && lastCount > 0 && state.mapReady) fitToFeatures();
+    }
+
+    // Alan 12/12/26 - Called by the viewer when colour groups change (assign, remove, delete,
+    // recolour), so open pins and the legend follow the groups without a reopen.
+    function groupsChanged() {
+        if (state.open) refresh(false);
     }
 
     function downloadGeoJSON() {
         const api = records();
         const features = [];
         for (const node of leafNodes()) {
+            // Alan 12/12/26 - Export only what the map shows: the same clade/selection filter.
+            if (state.cladeKeys && !state.cladeKeys.has(api.originalName(node))) continue;
             const refs = api.refsForNode(node);
             const card = refs.length ? api.locationForRefs(refs) : null;
             if (!card) continue;
@@ -652,8 +687,25 @@
             return;
         }
         if (!state.open) return;
-        if (!state.map) createMap();
-        else {
+        if (!state.map) {
+            // Alan 12/12/26 - MapLibre throws here without WebGL; restore the tree-only
+            // layout (and forget the open preference) instead of leaving an empty pane.
+            try {
+                createMap();
+            } catch (err) {
+                console.warn('Map could not start:', err);
+                if (state.map) {
+                    try { state.map.remove(); } catch (_) { /* already gone */ }
+                }
+                state.map = null;
+                state.mapReady = false;
+                close();
+                if (typeof window.showStatus === 'function') {
+                    window.showStatus('The map could not start: this browser has WebGL turned off or unsupported. '
+                        + 'Enable hardware acceleration or try another browser.', 'error', 0);
+                }
+            }
+        } else {
             state.map.resize();
             refresh(true);
         }
@@ -662,6 +714,8 @@
     function close() {
         if (!state.open) return;
         state.open = false;
+        // Alan 12/12/26 - A pending "Show on map" focus does not outlive the map.
+        state.pendingFocus = null;
         writePref(PREF_OPEN, null);
         setOpenClass(false);
         highlightTreeTip(null);
@@ -697,14 +751,14 @@
         state.cladeKeys = single ? null : keys;
         const what = label || 'of the selected clade';
         state.cladeLabel = single ? '' : `Showing ${keys.size} tip${keys.size === 1 ? '' : 's'} ${what}`;
+        // Alan 12/12/26 - A tip whose record has not arrived yet stays the requested focus
+        // (onRecordsChanged pans to it) instead of being dropped for the full fit.
+        state.pendingFocus = null;
         const after = () => {
             refresh(!single);
             if (single && state.map) {
-                const feature = state.featureByKey.get(api.originalName(node));
-                if (feature) {
-                    state.map.easeTo({ center: feature.geometry.coordinates, zoom: Math.max(state.map.getZoom(), 8) });
-                    setHover(feature.id);
-                }
+                const key = api.originalName(node);
+                if (!focusKey(key) && records().loadStatus().pending > 0) state.pendingFocus = key;
             }
         };
         if (!state.open) {
@@ -783,6 +837,7 @@
         toggle,
         showNodes,
         treeRendered,
+        groupsChanged,
         countLinkedLeaves,
         isAvailable: () => Boolean(records() && records().hasAnyRefs() && splitEl()),
         isOpen: () => state.open,

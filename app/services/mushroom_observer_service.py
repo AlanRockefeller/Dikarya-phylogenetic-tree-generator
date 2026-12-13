@@ -122,8 +122,11 @@ def _map_upstream_status(upstream_code: int) -> Tuple[int, str]:
 
 
 def _api_request(table: str, *, params: Optional[Dict[str, Any]] = None,
-                 method: str = "GET", body: Optional[Dict[str, Any]] = None
-                 ) -> Dict[str, Any]:
+                 method: str = "GET", body: Optional[Dict[str, Any]] = None,
+                 timeout: Optional[float] = None) -> Dict[str, Any]:
+    # ``timeout`` lets a caller with its own request budget (tip record cards)
+    # cap the socket timeout below the default.
+    timeout = REQUEST_TIMEOUT if timeout is None else max(1.0, min(float(timeout), REQUEST_TIMEOUT))
     query = urllib.parse.urlencode(params or {})
     url = f"{MO_API_BASE}/{table}"
     if query:
@@ -135,7 +138,7 @@ def _api_request(table: str, *, params: Optional[Dict[str, Any]] = None,
         headers["Content-Type"] = "application/x-www-form-urlencoded"
     request = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
-        with diagnostic_urlopen(request, timeout=REQUEST_TIMEOUT) as response:
+        with diagnostic_urlopen(request, timeout=timeout) as response:
             import json
 
             payload = json.loads(response.read().decode("utf-8", errors="replace") or "{}")
@@ -157,7 +160,7 @@ def _api_request(table: str, *, params: Optional[Dict[str, Any]] = None,
             "Mushroom Observer API timed out table=%s method=%s", table, method
         )
         raise MushroomObserverError(
-            f"Mushroom Observer did not respond within {REQUEST_TIMEOUT} seconds. "
+            f"Mushroom Observer did not respond within {timeout:g} seconds. "
             "Please try again.",
             status=504,
         )

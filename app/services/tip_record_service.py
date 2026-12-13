@@ -30,6 +30,7 @@ import logging
 import math
 import os
 import re
+import secrets
 import tempfile
 import threading
 import time
@@ -97,6 +98,11 @@ _GB_ID_RE = re.compile(r"[^A-Z0-9_]")
 
 LOCK_KEY = "tip_records:job:{}"
 LOCK_SECONDS = 30
+# A reference whose source failed to answer is not asked again for this long,
+# by any poll. Without it, a source that keeps timing out first in the plan
+# spent every poll's budget and the sources after it never got a turn.
+FAILURE_KEY = "tip_records:failed:{}"
+FAILURE_BACKOFF_SECONDS = 120
 
 
 # --------------------------------------------------------------------------
@@ -114,6 +120,11 @@ def _refs_for_header(header: str, metadata: Dict[str, Any]) -> List[str]:
 
     refs: List[str] = []
     provenance = record_provenance(header, metadata)
+    # An explicit Mushroom Observer import record names its observation in
+    # metadata; that wins over any generic reading of the header.
+    mo_observation = str(metadata.get("observation_id") or "").strip()
+    if mo_observation.isdigit() and metadata.get("mushroom_observer_sequence_id"):
+        refs.append(f"mo:{mo_observation}")
     # The bare MO123456 token is also a valid GenBank accession; read it as a
     # Mushroom Observer number only when the record is known to be one
     # (the same rule observation_reference() and record_accession() use).
@@ -131,7 +142,26 @@ def _refs_for_header(header: str, metadata: Dict[str, Any]) -> List[str]:
         gb_ref = f"gb:{_GB_ID_RE.sub('', accession)}"
         if REF_RE.match(gb_ref) and gb_ref not in refs:
             refs.append(gb_ref)
-    return refs[:MAX_REFS_PER_TIP]
+    canonical: List[str] = []
+    for ref in refs:
+        ref = canonical_ref(ref)
+        if ref and ref not in canonical:
+            canonical.append(ref)
+    return canonical[:MAX_REFS_PER_TIP]
+
+
+def canonical_ref(ref: str) -> str:
+    """The one spelling of a reference: numeric ids without leading zeroes.
+
+    The header extractors keep ``inat:000123`` as written, while the fetchers
+    key cards by the integer, so an uncanonicalised ref would never resolve.
+    """
+    match = REF_RE.match(str(ref or ""))
+    if not match:
+        return ""
+    if match.group(1):
+        return f"{match.group(1)}:{int(match.group(2))}"
+    return str(ref)
 
 
 def tip_refs_for_job(job_dir: Path, sequence_metadata: Any = None) -> Dict[str, Any]:
@@ -153,7 +183,9 @@ def tip_refs_for_job(job_dir: Path, sequence_metadata: Any = None) -> Dict[str, 
                 metadata_by_name.setdefault(name, item)
 
     names: Dict[str, List[str]] = {}
-    total = 0
+    # One budget of DISTINCT references, the same count job_refs() caps, so
+    # the viewer is never told about a reference the endpoint will not resolve.
+    seen: Dict[str, None] = {}
     try:
         headers = list(job_headers(job_dir))
     except OSError as exc:
@@ -161,12 +193,15 @@ def tip_refs_for_job(job_dir: Path, sequence_metadata: Any = None) -> Dict[str, 
         return {"names": {}}
     for header in headers:
         refs = _refs_for_header(header, metadata_by_name.get(header) or {})
-        if not refs:
-            continue
-        names[header] = refs
-        total += len(refs)
-        if total >= MAX_REFS_PER_JOB:
-            break
+        kept = []
+        for ref in refs:
+            if ref in seen:
+                kept.append(ref)
+            elif len(seen) < MAX_REFS_PER_JOB:
+                seen[ref] = None
+                kept.append(ref)
+        if kept:
+            names[header] = kept
     return {"names": names}
 
 
@@ -554,9 +589,12 @@ def fetch_mo(ids: List[int], deadline: float):
         batch = ids[start:start + MO_BATCH_SIZE]
         attempted.extend(batch)
         try:
+            # The socket timeout is the poll's remaining budget, not
+            # _api_request's 30 s default, so a slow answer cannot hold the
+            # Gunicorn slot past REQUEST_BUDGET_SECONDS.
             payload = _api_request("observations", params={
                 "id": ",".join(str(i) for i in batch), "detail": "high", "format": "json",
-            })
+            }, timeout=max(1.0, _remaining(deadline)))
         except MushroomObserverError as exc:
             logger.warning("event=tip_records.mo_failed ids=%d error=%s", len(batch),
                            _clip(str(exc), 200))
@@ -570,14 +608,28 @@ def fetch_mo(ids: List[int], deadline: float):
 
 
 def fetch_genbank(accessions: List[str], deadline: float):
+    from app.services.blast_service import _request_deadline
+
+    if _remaining(deadline) < GENBANK_MIN_BUDGET_SECONDS:
+        return {}, [], []
+    # The BLAST request budget bounds every NCBI call made under it, the shared
+    # pacer's cooldown wait included, and _mycomap_curated_names() takes its
+    # budget from it too: without it a cooldown could wait 60 s and curation
+    # start its own 10 s.
+    token = _request_deadline.set(deadline)
+    try:
+        return _fetch_genbank_within_budget(accessions, deadline)
+    finally:
+        _request_deadline.reset(token)
+
+
+def _fetch_genbank_within_budget(accessions: List[str], deadline: float):
     from app.services.blast_service import _mycomap_curated_names
     from app.services.genbank_location_service import fetch_annotation_records
 
     cards: Dict[str, Dict[str, Any]] = {}
     attempted: List[str] = []
     failed: List[str] = []
-    if _remaining(deadline) < GENBANK_MIN_BUDGET_SECONDS:
-        return cards, attempted, failed
     answered: Dict[str, Dict[str, Any]] = {}
     for batch, records in fetch_annotation_records(accessions, deadline=deadline):
         if records is None:
@@ -612,27 +664,58 @@ def fetch_genbank(accessions: List[str], deadline: float):
 def _acquire_job_lock(job_id: str):
     """A Redis lock so two polls of one job do not fetch the same records.
 
-    Returns ``(client, key)`` when held, ``(None, None)`` when Redis is down
-    (fetch anyway: duplicate work beats no cards), and ``False`` when another
-    request holds it.
+    Returns ``(client, key, token)`` when held, ``(None, None, None)`` when
+    Redis is down (fetch anyway: duplicate work beats no cards), and ``False``
+    when another request holds it. The token is unique to this request, so a
+    release after the lease lapsed cannot delete another poll's lock.
     """
     try:
         from app.workers.queue import get_redis_connection
         client = get_redis_connection()
         key = LOCK_KEY.format(job_id)
-        if client.set(key, "1", nx=True, ex=LOCK_SECONDS):
-            return client, key
+        token = secrets.token_hex(16)
+        if client.set(key, token, nx=True, ex=LOCK_SECONDS):
+            return client, key, token
         return False
     except Exception as exc:
         logger.info("event=tip_records.lock_unavailable error=%s", type(exc).__name__)
-        return None, None
+        return None, None, None
+
+
+_RELEASE_SCRIPT = (
+    "if redis.call('get', KEYS[1]) == ARGV[1] then "
+    "return redis.call('del', KEYS[1]) else return 0 end"
+)
 
 
 def _release_job_lock(lock) -> None:
     if not lock or lock[0] is None:
         return
     try:
-        lock[0].delete(lock[1])
+        lock[0].eval(_RELEASE_SCRIPT, 1, lock[1], lock[2])
+    except Exception:
+        pass
+
+
+def _recently_failed(client, refs: List[str]) -> set:
+    """The refs whose source failed to answer within FAILURE_BACKOFF_SECONDS."""
+    if client is None or not refs:
+        return set()
+    try:
+        flags = client.mget([FAILURE_KEY.format(ref) for ref in refs])
+    except Exception:
+        return set()
+    return {ref for ref, flag in zip(refs, flags) if flag}
+
+
+def _note_failed(client, refs: List[str]) -> None:
+    if client is None or not refs:
+        return
+    try:
+        pipe = client.pipeline(transaction=False)
+        for ref in refs:
+            pipe.set(FAILURE_KEY.format(ref), "1", ex=FAILURE_BACKOFF_SECONDS)
+        pipe.execute()
     except Exception:
         pass
 
@@ -649,7 +732,7 @@ def resolve_tip_records(job_id: str, refs: Iterable[str],
     """
     started = time.monotonic()
     deadline = started + budget
-    wanted = [ref for ref in dict.fromkeys(refs) if REF_RE.match(str(ref))][:MAX_REFS_PER_JOB]
+    wanted = [ref for ref in dict.fromkeys(canonical_ref(r) for r in refs) if ref][:MAX_REFS_PER_JOB]
 
     records: Dict[str, Dict[str, Any]] = {}
     stale: List[str] = []
@@ -670,8 +753,17 @@ def resolve_tip_records(job_id: str, refs: Iterable[str],
             pending = list(stale)
         else:
             try:
+                # A ref that just failed is reported unavailable (or served
+                # stale) without asking again, so the sources after a failing
+                # one still get this poll's budget.
+                backoff = _recently_failed(lock[0], stale)
+                for ref in stale:
+                    if ref in backoff and ref not in records:
+                        unavailable.append(ref)
                 by_source: Dict[str, List[str]] = {"inat": [], "mo": [], "gb": []}
                 for ref in stale:
+                    if ref in backoff:
+                        continue
                     source, ident = ref.split(":", 1)
                     by_source[source].append(ident)
                 plan = (
@@ -689,6 +781,7 @@ def resolve_tip_records(job_id: str, refs: Iterable[str],
                         cards, attempted, failed = {}, list(ids), list(ids)
                     failed_refs = {f"{source}:{i}" for i in failed}
                     attempted_refs = {f"{source}:{i}" for i in attempted}
+                    _note_failed(lock[0], sorted(failed_refs))
                     for ident in ids:
                         ref = f"{source}:{ident}"
                         if ref in cards:

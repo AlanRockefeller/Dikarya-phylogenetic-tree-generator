@@ -24,6 +24,10 @@
     const HIDE_GRACE_MS = 220;
     const POLL_DELAY_MS = 3000;
     const POLL_MAX_ATTEMPTS = 45;
+    // Alan 12/12/26 - A load that ended with records unavailable (network error,
+    // 502, an upstream that did not answer) may be retried after this long, so
+    // one transient failure no longer disables cards for the whole page session.
+    const RETRY_DELAY_MS = 15000;
     const SOURCE_ORDER = { inat: 0, mo: 1, gb: 2 };
     const SOURCE_LABEL = { inat: 'iNaturalist', mo: 'Mushroom Observer', gb: 'GenBank' };
 
@@ -37,6 +41,8 @@
         inflight: false,
         loadedOnce: false,
         stale: false,
+        // Alan 12/12/26 - When an unsuccessful load may be retried (0 = no retry due).
+        retryAt: 0,
         listeners: new Set(),
         hoverListeners: new Set(),
         card: null,
@@ -167,14 +173,24 @@
 
     function ensureLoaded() {
         if (!window.JOB_ID || !hasAnyRefs()) return Promise.resolve();
+        // Alan 12/12/26 - A settled load that left records unavailable is retried
+        // once its delay has passed, the same way a stale mark restarts it.
+        const retryDue = !state.inflight && state.retryAt && Date.now() >= state.retryAt;
         // One poll loop at a time; a stale mark made while it runs is picked up next call.
-        if (state.loadPromise && (state.inflight || !state.stale)) return state.loadPromise;
+        if (state.loadPromise && (state.inflight || (!state.stale && !retryDue))) return state.loadPromise;
         state.stale = false;
+        state.retryAt = 0;
         if (!state.loadedOnce) {
             for (const refs of Object.values(state.names)) refs.forEach(ref => state.pending.add(ref));
         }
+        for (const ref of state.unavailable) state.pending.add(ref);
+        state.unavailable.clear();
         state.inflight = true;
-        state.loadPromise = loadLoop().finally(() => { state.inflight = false; });
+        state.loadPromise = loadLoop().finally(() => {
+            state.inflight = false;
+            // Alan 12/12/26 - Allow a later hover or map open to try again.
+            if (state.unavailable.size) state.retryAt = Date.now() + RETRY_DELAY_MS;
+        });
         return state.loadPromise;
     }
 
@@ -314,7 +330,10 @@
             img.decoding = 'async';
             img.referrerPolicy = 'no-referrer';
             img.src = card.photo.url;
-            img.addEventListener('error', () => figure.remove());
+            // Alan 12/12/26 - The card was positioned before the photo had a height;
+            // re-clamp it to the viewport once the photo loads (or is dropped).
+            img.addEventListener('load', repositionOpenCard);
+            img.addEventListener('error', () => { figure.remove(); repositionOpenCard(); });
             figure.appendChild(img);
             const credit = [card.photo.attribution, card.photo.license && !String(card.photo.attribution || '').includes(card.photo.license) ? card.photo.license : '']
                 .filter(Boolean).join(' · ');
@@ -416,6 +435,11 @@
     let lastAnchor = null;
     let lastTitle = '';
     let lastRefs = [];
+
+    // Alan 12/12/26 - Re-clamp the open card after its content changes size.
+    function repositionOpenCard() {
+        if (state.card && !state.card.hidden && lastAnchor) positionCard(state.card, lastAnchor);
+    }
 
     function renderCard() {
         const card = cardElement();

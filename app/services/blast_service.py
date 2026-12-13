@@ -1450,8 +1450,12 @@ def _parse_genbank_xml(xml_text: str) -> Dict[str, Dict]:
     except ET.ParseError as e:
         record_api_failure(NCBI_EFETCH_URL, reason="invalid_genbank_xml", status=200, body=original_xml)
         logger.error(f"XML Parse Error: {e}")
+        # Lets a caller tell "NCBI answered and named none of these" apart
+        # from "the answer could not be read" (fetch_annotation_records).
+        result["parse_error"] = True
     except Exception as e:
         logger.error(f"Error parsing GenBank XML: {e}")
+        result["parse_error"] = True
 
     # Every GenBank fetch the app makes teaches the tree viewer which accessions
     # are types (type_specimen_service.py). Never raises.

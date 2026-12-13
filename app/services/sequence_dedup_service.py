@@ -152,9 +152,17 @@ def observation_reference(header: str, metadata: Optional[Dict[str, Any]] = None
         value = str(metadata.get(key) or "").strip()
         if not value:
             continue
-        # A bare numeric observation_id carries no source prefix; iNaturalist is
-        # the only source that stores one, so qualify it before extraction.
-        candidate = f"iNat{value}" if value.isdigit() else value
+        # A bare numeric observation_id carries no source prefix. The Mushroom
+        # Observer import stores one too, beside mushroom_observer_sequence_id
+        # (on an exact NCBI hit it keeps hit_source="ncbi"); otherwise it is
+        # iNaturalist's.
+        if value.isdigit():
+            if key == "observation_id" and metadata.get("mushroom_observer_sequence_id"):
+                candidate = f"mo:{value}"
+            else:
+                candidate = f"iNat{value}"
+        else:
+            candidate = value
         reference = extract_mycomap_observation_reference(
             candidate, allow_compact_mo=allow_compact_mo
         )
