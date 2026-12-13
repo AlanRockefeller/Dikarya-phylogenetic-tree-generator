@@ -283,3 +283,52 @@ def test_ncbi_follow_up_refuses_malformed_ids(search, result_id):
     with pytest.raises(org.OrgResultError):
         org.ncbi_search_results(result_id)
     search.fetch.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# The MycoMap project BLAST validates the whole query the same way, instead of
+# extracting the longest valid run (which split on U and dropped any bases
+# around an invalid letter, so the search described a different sequence).
+# ---------------------------------------------------------------------------
+
+def _project_blast(monkeypatch, query):
+    from flask import Flask
+    from app.api import routes
+    from app.services import mycomap_project_blast_service as project
+
+    searched = []
+    monkeypatch.setattr(project, "resolve_projects",
+                        lambda entries, **kw: ([{"id": 1, "name": "P"}], []))
+    monkeypatch.setattr(project, "search_projects",
+                        lambda sequence, ids, **kw: searched.append(sequence) or {
+                            "sequences": [], "projects": [{"id": 1, "name": "P"}],
+                            "searched_sequence_count": 0, "warnings": []})
+    app = Flask(__name__)
+    with app.test_request_context("/api/mycomap/project-blast", method="POST"):
+        response = routes._run_mycomap_project_blast_request(
+            {"query": query, "projects": ["P"]})
+    response, status = response if isinstance(response, tuple) else (response, 200)
+    return status, response.get_json(), searched
+
+
+@pytest.mark.parametrize("query", [
+    "ACGT" * 16 + "U" + "ACGT" * 16,
+    ">rec\nACGU" + "ACGT" * 20,
+])
+def test_project_blast_reads_u_as_t_and_keeps_the_whole_query(monkeypatch, query):
+    status, _body, searched = _project_blast(monkeypatch, query)
+    expected = org.normalize_search_sequence(query)
+    assert status == 200 and searched == [expected]
+    assert "U" not in expected and len(expected) == len("".join(
+        l for l in query.splitlines() if not l.startswith(">")))
+
+
+@pytest.mark.parametrize("query", [
+    "ACGT" * 16 + "X" + "ACGT" * 16,              # invalid letter inside
+    "Amanita notes\n>rec\n" + "ACGT" * 20,        # text before the record
+    "ACGTACGT\n>rec\n" + "ACGT" * 20,             # DNA-looking text before it
+])
+def test_project_blast_refuses_instead_of_extracting_a_run(monkeypatch, query):
+    status, body, searched = _project_blast(monkeypatch, query)
+    assert status == 400 and body["status"] == "error"
+    assert searched == []

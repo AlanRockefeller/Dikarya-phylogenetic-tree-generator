@@ -51,7 +51,7 @@ def _fake_mycomap(rows, refresh_answers, batch_reads=None, http_error=None,
     """
     reads = [] if batch_reads is None else batch_reads
 
-    def urlopen(request, timeout):
+    def urlopen(request, timeout, **_kwargs):
         url = request.full_url
         if "/mycomap/sequences/batch" in url:
             refs = parse_qs(urlparse(url).query)["observations"][0].split(",")
@@ -178,7 +178,7 @@ def test_row_with_no_observation_number_links_with_zero():
 
 
 def test_lookup_failure_still_warns_without_a_list(monkeypatch):
-    def urlopen(request, timeout):
+    def urlopen(request, timeout, **_kwargs):
         raise urllib.error.URLError("down")
 
     pending = {"inat:50523564": {"names_refused": "API_KEY_CANNOT_RENAME_SEQUENCES",

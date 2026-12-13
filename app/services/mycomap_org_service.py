@@ -8,6 +8,7 @@ import os
 import re
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 
@@ -81,6 +82,45 @@ class OrgResultError(Exception):
         self.retry_after = retry_after
         # A 401/403 answering a request that carried Dikarya's X-API-Key.
         self.key_refused = key_refused
+
+
+def _origin(url):
+    parts = urllib.parse.urlsplit(str(url))
+    scheme = (parts.scheme or "").lower()
+    try:
+        port = parts.port
+    except ValueError:
+        return None
+    return scheme, (parts.hostname or "").lower(), port or {"http": 80, "https": 443}.get(scheme)
+
+
+class _SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Follow a redirect only to the same scheme, host and port.
+
+    urllib copies every request header onto a redirected request, so a
+    request carrying an API key or Basic credentials would hand them to
+    whatever host a redirect named, and over plain HTTP after a downgrade.
+    Returning None makes urllib raise the 3xx as an HTTPError instead.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if _origin(newurl) != _origin(req.full_url) or _origin(newurl) is None:
+            logger.warning("event=api.credentialed_redirect_refused from=%s to_host=%s code=%s",
+                           urllib.parse.urlsplit(req.full_url).hostname,
+                           urllib.parse.urlsplit(str(newurl)).hostname, code)
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_credentialed_opener = urllib.request.build_opener(_SameOriginRedirectHandler)
+
+
+def credentialed_open(req, *args, **kwargs):
+    """``urlopen`` for a request carrying credentials: no cross-origin redirects.
+
+    Pass as ``diagnostic_urlopen(..., opener=credentialed_open)``.
+    """
+    return _credentialed_opener.open(req, *args, **kwargs)
 
 
 # MycoMap.org limits genbank-curation per client ("Too many GenBank lookups in
@@ -409,7 +449,10 @@ def _read(path, *, limit=MAX_JSON_BYTES, method="GET", body=None,
     if timeout <= 0:
         raise OrgResultError("MycoMap.org request timed out.")
     try:
-        with diagnostic_urlopen(request, timeout=timeout) as response:
+        # A keyed request must not follow a redirect to another origin or
+        # down to http: urllib would copy X-API-Key onto it.
+        opener = credentialed_open if key else None
+        with diagnostic_urlopen(request, timeout=timeout, opener=opener) as response:
             data = response.read(limit + 1)
             if path == "genbank-curation" and key:
                 _note_curation_exemption(response)
@@ -576,9 +619,24 @@ def _search_query(query):
                 "individual sequence accession instead."
             )
         return "genbank", query.upper()
-    lines = [line.strip() for line in query.splitlines() if line.strip()]
+    return "sequence", normalize_search_sequence(query)
+
+
+def normalize_search_sequence(query, *, label="MycoMap BLAST"):
+    """Validate a whole raw/FASTA query as one sequence; never extract a run.
+
+    Shared by MycoMap BLAST and the MycoMap project BLAST so both search
+    exactly the sequence the user queued: every non-header character must be a
+    nucleotide code (U reads as T), and text before the record is refused
+    rather than skipped. Raises ValueError with a user-facing message.
+    """
+    lines = [line.strip() for line in str(query or "").splitlines() if line.strip()]
     if sum(line.startswith(">") for line in lines) > 1:
-        raise ValueError("MycoMap BLAST searches one sequence at a time; paste a single FASTA record.")
+        raise ValueError(f"{label} searches one sequence at a time; paste a single FASTA record.")
+    header_at = next((i for i, line in enumerate(lines) if line.startswith(">")), None)
+    if header_at and any(not line.startswith(";") for line in lines[:header_at]):
+        # Even DNA-looking text there would be glued onto the record's start.
+        raise ValueError("Remove the text before the FASTA header ('>') and search again.")
     sequence = re.sub(r"[\s\d]", "", "".join(
         line for line in lines if not line.startswith((">", ";"))
     )).upper()
@@ -588,10 +646,10 @@ def _search_query(query):
     if not any(base in sequence for base in "ACGT"):
         raise ValueError("The sequence needs at least one A, C, G or T base.")
     if len(sequence) < SEARCH_MIN_QUERY_LENGTH:
-        raise ValueError(f"MycoMap BLAST needs at least {SEARCH_MIN_QUERY_LENGTH} sequence bases.")
+        raise ValueError(f"{label} needs at least {SEARCH_MIN_QUERY_LENGTH} sequence bases.")
     if len(sequence) > SEARCH_MAX_QUERY_LENGTH:
-        raise ValueError(f"MycoMap BLAST accepts up to {SEARCH_MAX_QUERY_LENGTH:,} sequence bases.")
-    return "sequence", sequence
+        raise ValueError(f"{label} accepts up to {SEARCH_MAX_QUERY_LENGTH:,} sequence bases.")
+    return sequence
 
 
 def _search_bounds(min_identity, max_sequences):

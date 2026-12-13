@@ -374,7 +374,7 @@ def test_rerun_uses_api_key_header_and_fixed_endpoint(monkeypatch):
         def read(self, _limit):
             return json.dumps({"status": "queued"}).encode()
 
-    def urlopen(request, timeout):
+    def urlopen(request, timeout, **_kwargs):
         seen["url"] = request.full_url
         seen["auth"] = request.get_header("Authorization")
         seen["key"] = request.get_header("X-api-key")
@@ -406,7 +406,7 @@ def test_rerun_rate_limit_is_retryable_but_a_refusal_is_not(monkeypatch):
     monkeypatch.setenv("MYCOMAP_ORG_API_KEY", "example-key")
 
     def answer(code):
-        def urlopen(request, timeout):
+        def urlopen(request, timeout, **_kwargs):
             raise urllib.error.HTTPError(request.full_url, code, "x", {"Retry-After": "300"},
                                          io.BytesIO(b"{}"))
         return urlopen
@@ -482,7 +482,7 @@ def test_refresh_asks_mycomap_to_rename_sequences(monkeypatch):
     monkeypatch.setenv("MYCOMAP_ORG_API_KEY", "example-key")
     seen = []
 
-    def urlopen(request, timeout):
+    def urlopen(request, timeout, **_kwargs):
         seen.append({
             "url": request.full_url,
             "auth": request.get_header("Authorization"),
@@ -534,7 +534,7 @@ def test_refresh_sends_one_observation_per_request_and_syncs_in_hundreds(monkeyp
     monkeypatch.setenv("MYCOMAP_ORG_API_KEY", "example-key")
     refreshed, synced = [], []
 
-    def urlopen(request, timeout):
+    def urlopen(request, timeout, **_kwargs):
         body = json.loads(request.data)
         if request.full_url.endswith("/sync-batch"):
             synced.append(len(body["observations"]))
@@ -552,7 +552,7 @@ def test_refresh_sends_one_observation_per_request_and_syncs_in_hundreds(monkeyp
 def test_refresh_not_granted_names_the_admin_page_and_logs_the_body(monkeypatch, caplog):
     monkeypatch.setenv("MYCOMAP_ORG_API_KEY", "secret-key-value")
 
-    def urlopen(request, timeout):
+    def urlopen(request, timeout, **_kwargs):
         raise _http_error(request, 403, {"code": "API_KEY_REFRESH_NOT_GRANTED",
                                          "echo": "secret-key-value"})
 
@@ -583,7 +583,7 @@ def test_refresh_rate_limit_honours_retry_after_and_stops_calling(monkeypatch):
     monkeypatch.setenv("MYCOMAP_ORG_API_KEY", "example-key")
     calls = []
 
-    def urlopen(request, timeout):
+    def urlopen(request, timeout, **_kwargs):
         calls.append(request.full_url)
         raise _http_error(request, 429, {"error": "Too many"}, {"Retry-After": "240"})
 
@@ -604,7 +604,7 @@ def test_refresh_rate_limit_honours_retry_after_and_stops_calling(monkeypatch):
 def test_refresh_bad_reference_explains_the_accepted_forms(monkeypatch):
     monkeypatch.setenv("MYCOMAP_ORG_API_KEY", "example-key")
 
-    def urlopen(request, timeout):
+    def urlopen(request, timeout, **_kwargs):
         raise _http_error(request, 400, {"error": "Invalid observation"})
 
     with patch.object(org, "diagnostic_urlopen", side_effect=urlopen), \
@@ -759,7 +759,7 @@ def test_refresh_keeps_going_after_a_404_on_the_first_reference(monkeypatch):
     monkeypatch.setenv("MYCOMAP_ORG_API_KEY", "example-key")
     refreshed = []
 
-    def urlopen(request, timeout):
+    def urlopen(request, timeout, **_kwargs):
         body = json.loads(request.data)
         if request.full_url.endswith("/sync-batch"):
             return _JsonResponse({})
@@ -790,7 +790,7 @@ def test_refresh_429_on_the_first_call_reports_every_reference(monkeypatch):
     monkeypatch.setattr(ncbi_pacing, "connection", lambda: FakeRedis())
     monkeypatch.setenv("MYCOMAP_ORG_API_KEY", "example-key")
 
-    def urlopen(request, timeout):
+    def urlopen(request, timeout, **_kwargs):
         if request.full_url.endswith("/sync-batch"):
             return _JsonResponse({})
         raise _http_error(request, 429, {"error": "Too many"}, {"Retry-After": "60"})
@@ -811,7 +811,7 @@ def test_refused_key_on_the_first_reference_raises_its_message_without_syncing(m
     monkeypatch.setenv("MYCOMAP_ORG_API_KEY", "example-key")
     calls = []
 
-    def urlopen(request, timeout):
+    def urlopen(request, timeout, **_kwargs):
         calls.append(request.full_url)
         raise _http_error(request, 403, {"code": "API_KEY_REFRESH_NOT_GRANTED"})
 

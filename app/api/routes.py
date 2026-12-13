@@ -1795,9 +1795,9 @@ def run_mycomap_project_blast():
 
 
 def _run_mycomap_project_blast_request(data):
-    from app.services.fasta_utils import clean_dna_sequence
     from app.services.mycomap_project_blast_service import (
-        MAX_PROJECTS_PER_SEARCH, ProjectSearchError, resolve_projects, search_projects,
+        MAX_PROJECTS_PER_SEARCH, RESOLVE_BUDGET_SECONDS, ProjectSearchError,
+        resolve_projects, search_projects,
     )
 
     query = data.get('query')
@@ -1827,18 +1827,24 @@ def _run_mycomap_project_blast_request(data):
                                 "error": f"GenBank accession {query} could not be fetched."}), 400
             sequence = fetched[0]["sequence"]
         else:
-            # As MycoMap BLAST does: two records would be cleaned into one
-            # chimeric query rather than refused.
-            if sum(line.lstrip().startswith(">") for line in query.splitlines()) > 1:
-                return jsonify({"status": "error", "error": (
-                    "MycoMap project BLAST searches one sequence at a time; "
-                    "paste a single FASTA record.")}), 400
-            sequence = clean_dna_sequence(query, min_length=50)
+            # The same strict normalization as MycoMap BLAST: the whole query
+            # must be one sequence. clean_dna_sequence() extracted the longest
+            # valid run (and split on U), so the search described a different
+            # sequence from the one the page queued.
+            from app.services.mycomap_org_service import normalize_search_sequence
+            try:
+                sequence = normalize_search_sequence(query, label="MycoMap project BLAST")
+            except ValueError as exc:
+                return jsonify({"status": "error", "error": str(exc)}), 400
         if not sequence or not 50 <= len(sequence) <= 20000:
             return jsonify({"status": "error", "error": (
                 "Use one GenBank accession or a DNA sequence of 50–20,000 bp.")}), 400
 
-        resolved, problems = resolve_projects(entries)
+        # One absolute deadline for name resolution and the search together,
+        # so the whole request stays inside nginx's 300 s proxy timeout.
+        search_deadline = time.monotonic() + 240
+        resolved, problems = resolve_projects(entries, deadline=min(
+            search_deadline, time.monotonic() + RESOLVE_BUDGET_SECONDS))
         if problems:
             note_request_failure("mycomap_project_not_found")
             return jsonify({"status": "error", "error": _project_problem_message(problems),
@@ -1846,6 +1852,7 @@ def _run_mycomap_project_blast_request(data):
         result = search_projects(
             sequence, [p["id"] for p in resolved],
             min_identity=min_identity, max_sequences=max_sequences, time_budget=240,
+            deadline=search_deadline,
         )
     except ProjectSearchError as exc:
         logger.warning("event=mycomap_project.search_failed status=%s", exc.status)
