@@ -691,7 +691,8 @@ def test_failed_request_query_redacts_quoted_and_form_encoded_credentials():
     for query in ("q=%22password%22%3A%22hunter2%22", "q=Bearer+hunter2secret",
                   "q=%27api_key%27%3A%27hunter2%27",
                   "q=Bearer+hunter2secret%20password%3Dexample",
-                  "q=%22password%22%3A%22hunter2%22+%3Credacted%3E"):
+                  "q=%22password%22%3A%22hunter2%22+%3Credacted%3E",
+                  "q=%22password%22%3A%22%3Credacted%3Ehunter2%22"):
         logged = sanitize_log_text(_redacted_query(query))
         assert "hunter2" not in logged, query
     for query in ("q=%22password%22%3A%22abc%22", "q=Bearer+abcd",

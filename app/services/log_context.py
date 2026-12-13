@@ -726,6 +726,22 @@ def sanitize_log_text(value, max_length: int = 1000) -> str:
     return text
 
 
+def contains_credential(value) -> bool:
+    """True when sanitize_log_text() would redact a credential in ``value``.
+
+    Detects pattern matches directly rather than by looking for a
+    ``<redacted`` marker in the output, which submitted text can supply itself.
+    """
+    text = "" if value is None else str(value)
+    text = _WHITESPACE_RE.sub(" ", _CONTROL_RE.sub("", text))
+    for candidate in (text, _decode_safe_percent_escapes(text)):
+        if _JWT_RE.search(candidate):
+            return True
+        if any(pattern.search(candidate) for pattern, _replacement in _CREDENTIAL_RES):
+            return True
+    return False
+
+
 def sanitize_telemetry_text(value, max_length: int = TELEMETRY_MAX_LENGTH) -> str:
     """Return a bounded, credential-free, sequence-free version of client text.
 

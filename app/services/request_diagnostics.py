@@ -168,19 +168,18 @@ def _hides_encoded_credential(raw_value):
     would get past it if the value were logged as sent. Any redaction in the
     decoded form therefore withholds the WHOLE value: partial comparisons
     (which part the raw pass already caught) proved easy to bypass with short
-    secrets or a submitted ``<redacted>`` marker. Redacting the whole value
+    secrets or a submitted ``<redacted>`` marker, so the check looks for
+    credential matches themselves (``contains_credential()``). Redacting the whole value
     also covers ``password%3Da%26b``, whose decoded "&" would otherwise split
     the credential.
     """
     from urllib.parse import unquote_plus
 
-    from app.services.log_context import sanitize_log_text
+    from app.services.log_context import contains_credential
 
     if not raw_value:
         return False
-    decoded = unquote_plus(raw_value)
-    sanitized = sanitize_log_text(decoded, 2 * len(decoded) + 64)
-    return sanitized.count("<redacted") > decoded.count("<redacted")
+    return contains_credential(unquote_plus(raw_value))
 
 
 def _response_error_message(response):
