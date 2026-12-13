@@ -370,7 +370,7 @@ def _collapse_identical_sequences(
         return None
     message = (
         f"{collapse.removed_count} of {collapse.total_records} sequences are identical "
-        f"to another sequence in the alignment. Building the tree from the "
+        f"to another sequence over the trimmed alignment. Building the tree from the "
         f"{collapse.total_records - collapse.removed_count} distinct sequences; the "
         "identical ones are added back beside their twin at the end."
     )
@@ -403,7 +403,8 @@ def _restore_identical_sequences(
     _convert_newick_to_nexus(output_newick, output_nexus)
     metadata["identical_sequences"] = collapse.metadata()
     message = (
-        f"Added the {collapse.removed_count} identical sequences back to the tree "
+        f"Added the {collapse.removed_count} sequences identical over the trimmed "
+        "alignment back to the tree "
         "on zero-length branches beside their twin. The clades joining them carry "
         "no support value."
     )
@@ -1068,6 +1069,38 @@ def _reroot_tree_file_on_tip(tree_path: Path, tip_name: str) -> bool:
     return True
 
 
+_PROTEIN_ONLY_LETTERS = frozenset("EFILPQZJO")
+
+
+def _detect_alignment_type(alignment_fasta: Path, sample: int = 10) -> str:
+    """'AA' only when most sampled rows hold letters no nucleotide code uses.
+
+    Every IUPAC nucleotide code (ACGTU RYSWKM BDHV N) is also an amino-acid
+    letter, so a fraction-of-ACGT test cannot tell ambiguity-rich DNA from
+    protein. Protein-only letters can: they never pass Dikarya's DNA input
+    validation. Anything unreadable defaults to DNA.
+    """
+    if not HAS_BIOPYTHON:
+        return "DNA"
+    protein_votes = 0
+    checked = 0
+    try:
+        for i, record in enumerate(SeqIO.parse(str(alignment_fasta), "fasta")):
+            if i >= sample:
+                break
+            seq = str(record.seq).upper().replace("-", "").replace("?", "")
+            if not seq:
+                continue
+            checked += 1
+            if any(c in _PROTEIN_ONLY_LETTERS for c in seq):
+                protein_votes += 1
+    except Exception:
+        return "DNA"
+    if checked and protein_votes * 2 > checked:
+        return "AA"
+    return "DNA"
+
+
 def _run_raxml(
     alignment_fasta: Path,
     output_newick: Path,
@@ -1091,44 +1124,14 @@ def _run_raxml(
     """
     from app.services.raxml_validator import validate_and_resolve_raxml_params
     
-    # 1. Detect Data Type
-    # Simple heuristic or check BioPython
-    mol_type = "DNA"
-    if HAS_BIOPYTHON:
-        try:
-             # Fast check first record using SeqIO.parse (stops lazy iterator after 1)
-             # Avoids loading full alignment into memory
-             # Fast heuristic check using first few records
-             dna_votes = 0
-             total_checked = 0
-             
-             for i, record in enumerate(SeqIO.parse(str(alignment_fasta), "fasta")):
-                 if i >= 10: break # Check max 10 records
-                 
-                 seq = str(record.seq).upper().replace("-", "").replace("?", "")
-                 if not seq: continue
-                 
-                 # Strong protein indicators: E, F, I, L, P, Q, Z
-                 # If we see these, it is almost certainly Protein (or bad data, but assume Protein)
-                 if any(c in seq for c in "EFILPQZ"):
-                     # Found protein-specific char
-                     total_checked += 1
-                     continue # Counts as non-DNA (AA)
-                     
-                 # DNA heuristic: Count ACGTU + N
-                 # Ambiguous DNA (R, Y, etc) exists, but high % of canonical bases implies DNA
-                 dna_chars = sum(1 for c in seq if c in "ACGTUN")
-                 if dna_chars / len(seq) > 0.85:
-                     dna_votes += 1
-                 total_checked += 1
-                 
-             # If majority of checked sequences look like AA, switch to AA.
-             # (Default is DNA, so we only switch if evidence suggests AA)
-             if total_checked > 0 and (dna_votes / total_checked) < 0.5:
-                 mol_type = "AA"
-                 
-        except Exception:
-            pass # Default DNA
+    # 1. Data type. Every Dikarya input path validates against the DNA
+    # alphabet (fasta_utils.VALID_DNA_SYMBOLS) and BLAST/GenBank additions are
+    # nucleotide, so this is DNA unless rows carry letters that are never
+    # IUPAC nucleotide codes (_PROTEIN_ONLY_LETTERS). The old rule also voted
+    # "AA" for any row under 85% ACGTUN, so an IUPAC-rich DNA alignment could
+    # flip to LG+G -- and which 10 rows it sampled changed when identical rows
+    # were collapsed. Ambiguity codes alone can no longer change the type.
+    mol_type = _detect_alignment_type(alignment_fasta)
 
     # 2. Validate & Resolve Parameters
     # We resolve again to sure we have the ResolvedRaxmlParams object and handle defaults robustly
@@ -1790,6 +1793,21 @@ def _mrbayes_lset_from_model(model_str: str, task_logger) -> Tuple[int, str, boo
     return nst, rates, equal_freqs, f"{base}{suffix}"
 
 
+def _finite_float(value) -> Optional[float]:
+    """Parse one diagnostic cell, or None when it is not a finite number.
+
+    MrBayes can write ``NA`` (or ``nan``/``inf``) for a degenerate parameter.
+    One such cell must not discard the other rows' diagnostics, and a NaN must
+    never reach ``min()``/``max()`` or the threshold comparisons, where it
+    silently passes every check.
+    """
+    try:
+        number = float(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
 def _read_mrbayes_convergence(nexus_input: Path, task_logger, *, log_result=True) -> Dict[str, Any]:
     """Read the convergence diagnostics MrBayes writes beside the tree.
 
@@ -1822,7 +1840,9 @@ def _read_mrbayes_convergence(nexus_input: Path, task_logger, *, log_result=True
             for name, value in zip(header, last_row):
                 lowered = name.strip().lower()
                 if "stddev" in lowered:
-                    diagnostics["asdsf"] = float(value)
+                    asdsf_value = _finite_float(value)
+                    if asdsf_value is not None:
+                        diagnostics["asdsf"] = asdsf_value
                 elif lowered == "gen":
                     # The last generation MrBayes actually sampled. With the
                     # stop rule on this is what ran, which is not necessarily
@@ -1843,10 +1863,16 @@ def _read_mrbayes_convergence(nexus_input: Path, task_logger, *, log_result=True
             psrf_idx = header.index("psrf") if "psrf" in header else None
             ess_values, psrf_values = [], []
             for row in rows[1:]:
+                # Each cell on its own: an "NA" or "nan" for one degenerate
+                # parameter is skipped, never allowed to drop the rest.
                 if ess_idx is not None and ess_idx < len(row):
-                    ess_values.append(float(row[ess_idx]))
+                    ess = _finite_float(row[ess_idx])
+                    if ess is not None:
+                        ess_values.append(ess)
                 if psrf_idx is not None and psrf_idx < len(row):
-                    psrf_values.append(float(row[psrf_idx]))
+                    psrf = _finite_float(row[psrf_idx])
+                    if psrf is not None:
+                        psrf_values.append(psrf)
             if ess_values:
                 diagnostics["min_ess"] = min(ess_values)
             if psrf_values:
@@ -2363,7 +2389,9 @@ def _convert_nexus_to_newick(nexus_path: Path, newick_path: Path):
             def _fmt_prob(s: str) -> str:
                 try:
                     x = float(s)
-                    return f"{x:.3f}".rstrip("0").rstrip(".")
+                    # Six decimals: three cut 0.9494 to 0.949 before the
+                    # later two-decimal write rounded it to 0.95.
+                    return f"{x:.6f}".rstrip("0").rstrip(".")
                 except (ValueError, TypeError):
                     return s
 
@@ -2410,12 +2438,12 @@ def _convert_fasta_to_nexus(fasta_path: Path, nexus_path: Path):
         # Detect molecule type
         if len(aln) > 0:
             seq_str = str(aln[0].seq).upper()
-            dna_chars = set("ACGTN-")
-            match_count = sum(1 for c in seq_str if c in dna_chars)
-            is_dna = (match_count / len(seq_str)) > 0.8
-            
+            # Ambiguity codes are not evidence of protein (see
+            # _detect_alignment_type); only protein-only letters are. The old
+            # first-row ">80% ACGTN-" test called IUPAC-rich DNA "protein".
+            is_dna = not any(c in _PROTEIN_ONLY_LETTERS for c in seq_str)
             mol_type = "DNA" if is_dna else "protein"
-            
+
             # Annotate records and sanitize IDs
             for record in aln:
                 record.annotations["molecule_type"] = mol_type

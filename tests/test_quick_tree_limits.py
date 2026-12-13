@@ -375,7 +375,8 @@ class QuickTreeSupportTests(unittest.TestCase):
 
     def test_the_advanced_form_keeps_its_bootstrap_control(self):
         # Removing it from the preset must not remove it from RAxML/IQ-TREE.
-        self.assertIn("bootstrap: parseInt(document.getElementById('bootstrap').value)",
+        self.assertIn("bootstrap: readBootstrapReplicates(),", self.html)
+        self.assertIn("parseInt(document.getElementById('bootstrap')?.value, 10)",
                       self.html)
 
     def test_the_advanced_form_still_offers_fasttree_and_the_fast_method(self):

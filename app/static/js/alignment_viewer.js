@@ -1550,7 +1550,19 @@
                 lines.push(r.sequence);
             }
         }
-        return { text: lines.join('\n') + '\n', compact: useCompact && idx && idx.length !== state.alignmentLength };
+        // Alan 12/13/26 - Say when constant columns were dropped (not just gap-only ones), and how many columns the file holds.
+        const compact = Boolean(useCompact && idx && idx.length !== state.alignmentLength);
+        const gapOnlyHidden = state.compactGaps ? (state.gapOnlyHidden || 0) : 0;
+        const variableColumns = Boolean(compact && state.variableOnly && idx.length < state.alignmentLength - gapOnlyHidden);
+        const columns = compact ? idx.length : state.alignmentLength;
+        return { text: lines.join('\n') + '\n', compact, variableColumns, columns };
+    }
+
+    // Alan 12/13/26 - File-name suffix and toast note naming what the export left out.
+    function exportColumnLabels(exported) {
+        if (exported.variableColumns) return { suffix: '_variable_columns', note: ' (variable columns only)' };
+        if (exported.compact) return { suffix: '_compact', note: ' (gap-only columns removed)' };
+        return { suffix: '', note: '' };
     }
 
     function downloadFasta() {
@@ -1559,12 +1571,19 @@
             showStatusMsg('No sequences to download.', 'warning', 2500);
             return;
         }
-        const { text, compact } = exportFastaText();
+        const exported = exportFastaText();
+        // Alan 12/13/26 - Refuse a FASTA with no columns (every column filtered out) instead of writing empty records.
+        if (exported.columns === 0) {
+            showStatusMsg('No columns to download: untick "Variable columns only" to export every column.', 'warning', 3500);
+            return;
+        }
+        const text = exported.text;
         const blob = new Blob([text], { type: 'text/plain' });
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
-        const suffix = compact ? '_compact' : '';
+        // Alan 12/13/26 - "_variable_columns" when constant sites were dropped, "_compact" for gap-only compaction.
+        const suffix = exportColumnLabels(exported).suffix;
         a.download = `alignment_view_${state.jobId || 'job'}${suffix}.fasta`;
         document.body.appendChild(a);
         a.click();
@@ -1578,10 +1597,17 @@
             showStatusMsg('No sequences to copy.', 'warning', 2500);
             return;
         }
-        const { text, compact } = exportFastaText();
+        const exported = exportFastaText();
+        // Alan 12/13/26 - Refuse to copy a FASTA with no columns.
+        if (exported.columns === 0) {
+            showStatusMsg('No columns to copy: untick "Variable columns only" to export every column.', 'warning', 3500);
+            return;
+        }
+        const text = exported.text;
         try {
             await navigator.clipboard.writeText(text);
-            const note = compact ? ' (compacted columns)' : '';
+            // Alan 12/13/26 - Name what was removed: variable columns only vs gap-only compaction.
+            const note = exportColumnLabels(exported).note;
             showStatusMsg(`Copied ${rows.length} sequence${rows.length === 1 ? '' : 's'} as FASTA${note}.`, 'success', 2000);
         } catch (e) {
             showStatusMsg('Copy failed: ' + e.message, 'danger', 3000);

@@ -278,6 +278,19 @@ def _get_candidates(img, cache: Dict[str, Any]):
     return cache["candidates"]
 
 
+def _remember_qr_texts(cache: Dict[str, Any], decoded) -> List[str]:
+    """Add every distinct non-empty decoded text to ``cache["qr_texts"]``.
+
+    Returns that list (in first-seen order), so a photo holding two labels
+    is visible to ``build_row`` rather than silently reduced to the first.
+    """
+    texts = cache.setdefault("qr_texts", [])
+    for text in decoded or ():
+        if text and text not in texts:
+            texts.append(text)
+    return texts
+
+
 def decode_qr(img, cache: Dict[str, Any]) -> Tuple[Optional[str], Optional[str]]:
     """Read a QR code from `img`, trying whole-frame variants then label crops."""
     import cv2
@@ -289,14 +302,15 @@ def decode_qr(img, cache: Dict[str, Any]) -> Tuple[Optional[str], Optional[str]]
         except cv2.error:
             ok, decoded = False, []
         if ok:
-            for text in decoded:
-                if text:
-                    return text, None
+            texts = _remember_qr_texts(cache, decoded)
+            if texts:
+                return texts[0], None
         try:
             text, _, _ = detector.detectAndDecode(variant)
         except cv2.error:
             text = ""
         if text:
+            _remember_qr_texts(cache, [text])
             return text, None
 
     # Second attempt on the deskewed, upscaled label crops: OpenCV often
@@ -311,14 +325,15 @@ def decode_qr(img, cache: Dict[str, Any]) -> Tuple[Optional[str], Optional[str]]
                 except cv2.error:
                     ok, decoded = False, []
                 if ok:
-                    for text in decoded:
-                        if text:
-                            return text, None
+                    texts = _remember_qr_texts(cache, decoded)
+                    if texts:
+                        return texts[0], None
                 try:
                     text, _, _ = detector.detectAndDecode(variant)
                 except cv2.error:
                     text = ""
                 if text:
+                    _remember_qr_texts(cache, [text])
                     return text, None
     except Exception:
         pass
@@ -616,6 +631,18 @@ def build_row(client: INatClient, obs: Dict[str, Any], field_id: int, voucher_re
         return row
 
     row["raw_qr"] = text
+    # Two labels in one photo: never guess which belongs to this observation.
+    # Left unselectable (no detected_voucher) so Apply cannot write either.
+    qr_vouchers: List[str] = []
+    for qr_text in cache.get("qr_texts") or [text]:
+        found = extract_voucher(qr_text, voucher_re)
+        if found and found.upper() not in {v.upper() for v in qr_vouchers}:
+            qr_vouchers.append(found)
+    if len(qr_vouchers) > 1:
+        row["action"] = FLAG
+        row["reason"] = "multiple_vouchers: " + ", ".join(qr_vouchers)
+        row["detected_voucher"] = None
+        return row
     voucher = extract_voucher(text, voucher_re)
     if not voucher:
         row["action"], row["reason"] = FLAG, "unexpected_qr_data"

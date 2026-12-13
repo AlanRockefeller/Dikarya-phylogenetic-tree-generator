@@ -4,11 +4,18 @@ A sequence identical to another one adds nothing a likelihood or Bayesian tree
 search can use. It lands beside its twin on a branch of length zero, yet every
 taxon makes every likelihood evaluation, bootstrap replicate and MCMC generation
 more expensive. RAxML-NG warns about such sequences and keeps them. IQ-TREE
-drops all but two of each group and re-adds the rest at the end. MrBayes keeps
-them all. So the methods whose runs take minutes to hours (RAxML-NG, the
-advanced IQ-TREE method and MrBayes) get an alignment with one sequence per
-identical group, and each group is put back on the finished tree as a
-zero-length polytomy at the position of the sequence that was kept.
+drops all but two of each group and re-adds the rest at the end. So the
+maximum-likelihood methods whose runs take minutes to hours (RAxML-NG and the
+advanced IQ-TREE method) get an alignment with one sequence per identical
+group, and each group is put back on the finished tree as a zero-length
+polytomy at the position of the sequence that was kept.
+
+MrBayes is deliberately NOT collapsed (since 2026-12-13). A posterior computed
+on the reduced taxon set is not the posterior for the full set -- the topology
+and branch-length priors depend on the taxa, and re-adding a tip on a zero-length
+branch fixes a placement the MCMC never sampled -- so its clade probabilities
+would be presented for taxa that never took part. Older MrBayes jobs that were
+collapsed stay readable (`tree_metadata.json["identical_sequences"]`).
 
 Replaying production RAxML-NG jobs, this cut CPU time by 14-39% on jobs with
 12-34% duplicates. The re-added trees scored within 0.7 log-likelihood units of
@@ -33,7 +40,8 @@ logger = logging.getLogger(__name__)
 
 # Tree methods whose runs are long enough to be worth it. iqtree_fast (Quick
 # Tree), FastTree and NJ finish in seconds and run on the alignment as given.
-COLLAPSE_METHODS = frozenset({"raxml", "iqtree", "mrbayes"})
+# MrBayes is left out on purpose: see the module docstring.
+COLLAPSE_METHODS = frozenset({"raxml", "iqtree"})
 
 # RAxML-NG and MrBayes refuse fewer than four taxa. A job with fewer distinct
 # sequences than this keeps its duplicates, exactly as it ran before.
@@ -67,6 +75,10 @@ class IdenticalCollapse:
     def metadata(self) -> Dict[str, object]:
         """The tree_metadata.json record of what was collapsed."""
         return {
+            # Rows are compared on the trimmed alignment the builder reads, so
+            # two records that differ only in trimmed-away columns count as
+            # identical here even though their raw sequences differ.
+            "basis": "trimmed_alignment",
             "sequences_in_alignment": self.total_records,
             "sequences_in_tree_search": self.total_records - self.removed_count,
             "removed": self.removed_count,

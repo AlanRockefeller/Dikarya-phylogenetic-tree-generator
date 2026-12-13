@@ -1515,7 +1515,7 @@
         </div>
 
         <!-- ITS Region -->
-        <div>
+        <div id="its_region_block">
             <label for="its_region" class="block text-sm font-medium text-gray-700 dark:text-gray-200 mb-2">
                 ITS Region
             </label>
@@ -2775,7 +2775,6 @@
         const sequence = String(seq?.sequence || '').replace(/\s+/g, '').toUpperCase();
         const keys = [];
         const source = String(seq?.source || '').toLowerCase();
-        const preserveMycomapNcbiHit = source === 'mycomap' && seq?.hit_source === 'ncbi';
         const explicitLocation = seq?.location || seq?.mycomap_location || '';
         const location = explicitLocation
             ? normalizeDedupLocation(explicitLocation, true)
@@ -2788,10 +2787,12 @@
         //
         // The SAME sequence from a DIFFERENT place is a separate collection and stays a
         // separate tip, so this requires a matching normalized location and is not
-        // emitted at all when the location is unknown. It is an ADDITIONAL key rather
-        // than a relaxation of the NCBI-hit exemption below, which still governs how
-        // these records compare against non-MycoMap ones -- there is no accession to
-        // merge into there, so a match would silently drop the record instead.
+        // emitted at all when the location is unknown.
+        //
+        // Alan 12/13/26 - Two different GenBank accessions with the same sequence and
+        // place are still usually two collections, so a match on this key only counts
+        // when one side is a RefSeq NR_ record -- RefSeq's copy of a GenBank type
+        // record, i.e. the same specimen twice. See queueKeyMatchAllowed().
         if (source === 'mycomap' && sequence && location) {
             keys.push(`mycomap-identical-sequence-location\u0000${sequence}\u0000${location}`);
         }
@@ -2816,14 +2817,17 @@
                 keys.push(`mycomap-record\u0000${id.toLocaleUpperCase()}`);
             });
         }
-        if (location && !preserveMycomapNcbiHit) {
-            keys.push(`sequence-location\u0000${sequence}\u0000${location}`);
-        } else {
-            keys.push(`exact-record\u0000${String(seq?.name || '')}\u0000${sequence}`);
-        }
-        const firstToken = String(seq?.name || '').trim().split(/\s+/)[0] || '';
+        // Alan 12/13/26 - Outside the MycoMap record rules above, a record is a
+        // duplicate only when its whole label and sequence match one already queued
+        // (and, when both carry one, its location). This used to be "same sequence +
+        // same location", which dropped a second collection of the same species from
+        // the same state -- a different iNat observation, a holotype -- because its
+        // ITS happened to be identical. Identical DNA is not the same collection.
+        // Records of one observation under different labels are left to the
+        // server's observation dedup, which compares provenance.
+        keys.push(`exact-record\u0000${String(seq?.name || '')}\u0000${sequence}\u0000${explicitLocation ? location : ''}`);
         const occurrence = Number(seq?.occurrence);
-        const occurrenceIdentifier = String(seq?.internal_id || firstToken).trim();
+        const occurrenceIdentifier = String(mycomapRecordId(seq)).trim();
         if (
             source === 'mycomap'
             && Number.isInteger(occurrence)
@@ -2839,7 +2843,15 @@
     function mycomapRecordId(seq) {
         const explicit = String(seq?.internal_id || '').trim();
         if (explicit) return explicit;
-        return String(seq?.name || '').trim().split(/\s+/)[0] || '';
+        const name = String(seq?.name || '').trim();
+        // Alan 12/13/26 - MycoMap project hits label Mushroom Observer records
+        // "MO #123456 <taxon> <place>". The first word of that is "MO" for every one
+        // of them, so every MO hit after the first was folded into the first as "the
+        // same record" -- keeping the first one's label with the other's DNA. The
+        // whole "MO #123456" is the id, and it is still a literal prefix of the label.
+        const moObservation = name.match(/^MO\s*#\s*\d+/i);
+        if (moObservation) return moObservation[0];
+        return name.split(/\s+/)[0] || '';
     }
 
     // Alan 9/6/26 - Every accession a queued record answers to: the one it is named
@@ -2866,6 +2878,15 @@
     // record should be named after even when an ordinary accession arrived first.
     function isTypeSequenceId(id) {
         return /^NR_/i.test(String(id || '').trim());
+    }
+
+    // Whether a key match really makes `incoming` a duplicate of `existing`. Only the
+    // identical-sequence-and-place key needs a second look: it may fold a RefSeq NR_
+    // copy into the GenBank record it copies, never two ordinary accessions.
+    function queueKeyMatchAllowed(key, existing, incoming) {
+        if (!key.startsWith('mycomap-identical-sequence-location\u0000')) return true;
+        return mycomapRecordIds(existing).some(isTypeSequenceId)
+            || isTypeSequenceId(mycomapRecordId(incoming));
     }
 
     function stripLeadingRecordId(name, id) {
@@ -2904,10 +2925,21 @@
         // Alan 9/6/26 - When the two copies are the same record at different MycoMap trim
         // lengths, keep the longer read: it is the same sequence with more of the flanks
         // intact, and dropping it would hand the aligner fewer columns than we were given.
-        const longestSequence = [String(existing.sequence || ''), String(incoming.sequence || '')]
-            .reduce((longest, candidate) => (candidate.length > longest.length ? candidate : longest));
-        if (longestSequence.length > String(base.sequence || '').length) {
-            base.sequence = longestSequence;
+        const longestRecord = String(incoming.sequence || '').length > String(existing.sequence || '').length
+            ? incoming
+            : existing;
+        if (String(longestRecord.sequence || '').length > String(base.sequence || '').length) {
+            base.sequence = String(longestRecord.sequence || '');
+            // Alan 12/13/26 - BLAST identity and coverage describe one alignment of
+            // one sequence; keep them with the sequence they were measured on rather
+            // than leaving the shorter read's numbers on the longer read.
+            ['identity', 'query_cover', 'subject_cover', 'blast_metrics_available'].forEach(field => {
+                if (Object.prototype.hasOwnProperty.call(longestRecord, field)) {
+                    base[field] = longestRecord[field];
+                } else {
+                    delete base[field];
+                }
+            });
         }
 
         base.dedup_primary_id = primaryId;
@@ -2952,6 +2984,7 @@
                 || (existing?.merged_ids || []).some(
                     id => String(id).toLocaleUpperCase() === incomingId.toLocaleUpperCase()));
         if (sameRecord) return 'same_record_refetched';
+        if (String(existing?.name || '') === String(incoming?.name || '')) return 'already_queued';
         const a = String(existing?.sequence || '').toUpperCase();
         const b = String(incoming?.sequence || '').toUpperCase();
         if (a && b && a === b) return 'identical_sequence_same_location';
@@ -2980,7 +3013,8 @@
             seq.sequence = String(seq.sequence || '');
             const dedupKeys = sequenceDedupKeys(seq);
             const matchedKey = removeDuplicates
-                ? dedupKeys.find(key => keyToIndex.has(key))
+                ? dedupKeys.find(key => keyToIndex.has(key)
+                    && queueKeyMatchAllowed(key, sequenceQueue[keyToIndex.get(key)], seq))
                 : undefined;
 
             if (matchedKey !== undefined) {
@@ -2998,7 +3032,13 @@
                     const merged = collapseIdenticalMycomapRecord(existing, seq);
                     if (merged.name !== previousName) lastCollapsedDuplicateCount++;
                     sequenceQueue[index] = merged;
-                    // The merged label changes the record's exact-record key.
+                    // The merged label changes the record's exact-record key, and a
+                    // longer read changes its sequence keys. Drop every key the slot
+                    // held before re-indexing it, so a stale key cannot fold a later
+                    // record into a merge that no longer holds that sequence.
+                    for (const [key, keyIndex] of keyToIndex) {
+                        if (keyIndex === index) keyToIndex.delete(key);
+                    }
                     rememberKeys(merged, index);
                     // A type-sequence takeover renames the kept tip and a trim merge can
                     // lengthen it, so report what the tree actually ends up carrying.
@@ -3657,7 +3697,11 @@
                 warnings.push('The previous MycoMap search\'s NCBI results will no longer be added; run it again to collect them.');
             }
             // Alan 12/10/26 - A type search that finds nothing says how to widen it.
-            if (typeOnly && !(data.sequences || []).length) {
+            // Alan 12/13/26 - Count with result_count: a search by accession always
+            // returns the searched record, which is not a type hit unless it is one.
+            const typeHits = typeof data.result_count === 'number'
+                ? data.result_count : (data.sequences || []).length;
+            if (typeOnly && !typeHits) {
                 warnings.push(`No type sequences at ${minIdentity}% identity or more; try a lower Min Identity.`);
             }
             showStatus(((projects.length || typeOnly) && data.message ? `${data.message}. ` : `${label} complete! `) +
@@ -6916,7 +6960,7 @@
         // FastTree does not bootstrap. It reports SH-like local support, so there
         // is no replicate count to show and claiming one here told users they had
         // 1000 bootstraps when none were ever run.
-        const bootstrap = parseInt(document.getElementById('bootstrap')?.value, 10) || 100;
+        const bootstrap = readBootstrapReplicates();
         const outgroup = document.getElementById('outgroup_select')?.value;
         const rooting = outgroup ? `outgroup: ${outgroup}` : 'midpoint-rooted';
         let terminalTrim = document.getElementById('trim_terminal_overhangs')?.checked
@@ -6982,6 +7026,18 @@
 
         const aligner = document.getElementById('alignment_method')?.value || 'mafft';
         row.classList.toggle('hidden', aligner === 'none');
+
+        // Alan 12/13/26 - ITS extraction strips alignment gaps, so it cannot be
+        // combined with Skip Alignment (the server refuses the pair); hide it
+        // and reset it to the whole sequence while 'None' is chosen.
+        const itsBlock = document.getElementById('its_region_block');
+        const itsSelect = document.getElementById('its_region');
+        if (itsBlock) itsBlock.classList.toggle('hidden', aligner === 'none');
+        if (aligner === 'none' && itsSelect && itsSelect.value !== 'none') {
+            itsSelect.value = 'none';
+            updateItsRegionOptions(true);
+            refreshAdvancedSummary();
+        }
 
         help.textContent = aligner === 'mafft'
             ? 'Reverse-complement any sequence that was submitted backwards, using MAFFT\u2019s '
@@ -7230,6 +7286,22 @@
         selectEl.value = model;
     }
 
+    // A typed 0 means "no bootstrap" (IQ-TREE UFBoot off); `|| 100` turned it
+    // into 100, which the server then refused. Blank falls back to the
+    // server's own default of 1000.
+    function readBootstrapReplicates() {
+        const n = parseInt(document.getElementById('bootstrap')?.value, 10);
+        return Number.isNaN(n) ? 1000 : n;
+    }
+
+    // The custom cap is sent only with the Custom preset: the validator reads
+    // bootstrap_cap before the preset, so a stale hidden value would win.
+    function readCustomBootstrapCap() {
+        if (document.getElementById('bootstrap_preset')?.value !== 'custom') return null;
+        const n = parseInt(document.getElementById('bootstrap_cap_custom')?.value, 10);
+        return Number.isNaN(n) ? null : n;
+    }
+
     // RAxML Bootstrap Cap Toggle
     const bsPreset = document.getElementById('bootstrap_preset');
     const bsCustomInput = document.getElementById('bootstrap_cap_custom');
@@ -7456,7 +7528,7 @@
             tree_model: isRaxml && model === 'AUTO' ? 'GTR+G' : model, // Fallback model if AUTO triggers moose
 
             // Standard ML params
-            bootstrap: parseInt(document.getElementById('bootstrap').value) || 100,
+            bootstrap: readBootstrapReplicates(),
 
             // IQ-TREE SH-aLRT replicates; 0 disables it and reports UFBoot only.
             alrt_replicates: treeMethodSelect.value === 'iqtree'
@@ -7473,7 +7545,7 @@
             // RAxML Params
             run_preset: document.getElementById('run_preset').value,
             bootstrap_preset: document.getElementById('bootstrap_preset').value,
-            bootstrap_cap: document.getElementById('bootstrap_cap_custom').value ? parseInt(document.getElementById('bootstrap_cap_custom').value) : null,
+            bootstrap_cap: readCustomBootstrapCap(),
             bootstrap_cutoff: isRaxml ? (parseFloat(document.getElementById('bootstrap_cutoff').value) || null) : null,
             enable_bootstrap: document.getElementById('enable_bootstrap').checked,
             start_tree_override: document.getElementById('start_tree_override').value,
@@ -7826,7 +7898,15 @@
         setFieldValue('enable_bootstrap', p.enable_bootstrap);
         setFieldValue('early_stopping', p.early_stopping);
         setFieldValue('start_tree_override', p.start_tree_override);
-        if (p.bootstrap_cap) setFieldValue('bootstrap_cap_custom', p.bootstrap_cap);
+        // The cap field belongs to the Custom preset only. create_job stores the
+        // resolved cap for every RAxML job, so filling it for a named preset
+        // left a hidden value that overrode the next preset chosen.
+        const capInput = document.getElementById('bootstrap_cap_custom');
+        if (capInput) {
+            const customCap = p.bootstrap_preset === 'custom';
+            capInput.value = customCap && p.bootstrap_cap ? p.bootstrap_cap : '';
+            capInput.classList.toggle('hidden', !customCap);
+        }
         // A RAxML job stored before the cutoff setting existed ran RAxML-NG's
         // own 0.03, so the panel shows that rather than this form's default.
         const storedCutoff = p.bootstrap_cutoff ?? (method === 'raxml' ? 0.03 : null);
@@ -7880,7 +7960,7 @@
             fix_orientation: document.getElementById('fix_orientation')?.checked ?? true,
             tree_method: method,
             tree_model: isRaxml && model === 'AUTO' ? 'GTR+G' : model,
-            bootstrap: parseInt(document.getElementById('bootstrap').value, 10) || 100,
+            bootstrap: readBootstrapReplicates(),
             alrt_replicates: method === 'iqtree'
                 ? (parseInt(document.getElementById('alrt_replicates')?.value, 10) || 0)
                 : 0,
@@ -7891,8 +7971,7 @@
             mcmc_stop_early: mbStopEarlyValue(),
             run_preset: document.getElementById('run_preset').value,
             bootstrap_preset: document.getElementById('bootstrap_preset').value,
-            bootstrap_cap: document.getElementById('bootstrap_cap_custom').value
-                ? parseInt(document.getElementById('bootstrap_cap_custom').value, 10) : null,
+            bootstrap_cap: readCustomBootstrapCap(),
             bootstrap_cutoff: isRaxml
                 ? (parseFloat(document.getElementById('bootstrap_cutoff').value) || null) : null,
             enable_bootstrap: document.getElementById('enable_bootstrap').checked,

@@ -42,6 +42,8 @@ from app.services.artifact_storage import (
     resolve_artifact,
 )
 from app.services.its_extraction_service import (
+    PREALIGNED_EXTRACTION_ERROR,
+    REGION_NONE as ITS_REGION_NONE,
     normalize_region as normalize_its_region,
     resolve_min_length as resolve_its_min_length,
 )
@@ -453,10 +455,12 @@ def _normalize_dedup_location(value, preserve_locality=False):
                 if state:
                     locality = ""
                     if preserve_locality:
-                        locality = re.sub(r'[^a-z0-9]+', ' ', " ".join(location_tokens[:-size])).strip()
+                        # Alan 12/13/26 - \W, not [^a-z0-9]: the ASCII class erased
+                        # non-Latin place names, so 東京 JP and 京都 JP were both "jp".
+                        locality = re.sub(r'[\W_]+', ' ', " ".join(location_tokens[:-size])).strip()
                     return "|".join(part for part in ("us", state, locality, zip_code) if part)
 
-    normalized = re.sub(r'[^a-z0-9]+', ' ', text.lower()).strip()
+    normalized = re.sub(r'[\W_]+', ' ', text.casefold()).strip()
     return normalized
 
 
@@ -479,22 +483,34 @@ def _location_from_sequence_label(label):
 
 
 def _sequence_location_dedup_key(seq, metadata=None):
-    """Return a dedup key for same sequence + same known location, else exact record key."""
+    """Return the exact-record key: same header, same sequence, same known location.
+
+    Alan 12/13/26 - This used to be (sequence, normalized location) whenever a
+    location was known, so two different collections with identical ITS from the
+    same state -- two iNat observations, a holotype and an ordinary collection --
+    were reduced to whichever came first, with nothing recorded for "Rebuild
+    including duplicates" to restore. An identical sequence is not the same
+    collection, and the same species turning up in several places is the result.
+    The header carries the record's identity (observation number, accession), so
+    keying on it keeps different records apart; the location keeps apart
+    identically-labelled records the metadata places in different locations.
+    Records of the same observation under different headers are left to the
+    observation dedup, which compares provenance rather than geography.
+    """
     sequence = ''.join(str(seq.get('sequence') or '').split()).upper()
     if not sequence:
         return None
 
     header = str(seq.get('name') or '').strip()
     metadata = metadata or {}
-    location = metadata.get("location") or _location_from_sequence_label(header)
-    normalized_location = _normalize_dedup_location(location, preserve_locality=bool(metadata.get("location")))
-    if normalized_location:
-        return ("sequence_location", sequence, normalized_location)
-    return ("exact_record", header, sequence)
+    normalized_location = _normalize_dedup_location(
+        metadata.get("location") or "", preserve_locality=True
+    )
+    return ("exact_record", header, sequence, normalized_location)
 
 
 def _dedupe_sequence_payload(sequence_text, sequence_metadata):
-    """Remove duplicate FASTA records when both cleaned sequence and known location match."""
+    """Remove exact duplicate FASTA records (same header, sequence and known location)."""
     sequences = _parse_fasta_sequences(sequence_text)
     if not sequences:
         return sequence_text, sequence_metadata
@@ -532,8 +548,8 @@ def _dedupe_sequence_payload(sequence_text, sequence_metadata):
             and str(metadata.get("hit_source") or "").casefold() == "ncbi"
         )
         if preserve_mycomap_ncbi_hit:
-            if key:
-                seen.add(key)
+            # Kept unconditionally, so it must not claim the key either: it used to,
+            # which made an ordinary record's survival depend on input order.
             deduped.append(seq)
             if positional_metadata:
                 deduped_metadata.append(metadata)
@@ -1455,6 +1471,29 @@ def _record_identity(seq):
     return seq_id[:MAX_SEQ_ID_LEN].upper(), sequence.upper()
 
 
+def _its_extraction_add_notice(job_dir):
+    """Sentence telling the user added records are not cut to the job's ITS region.
+
+    The first run overwrote input/input_raw.fasta with extracted regions;
+    recompute deliberately skips extraction, so sequences added later are
+    aligned whole beside them. Empty when the job did not extract a region,
+    or when input_info.json cannot be read.
+    """
+    import json  # module-level import is deliberately avoided in this file
+
+    try:
+        info = json.loads(read_artifact_bytes(job_dir / "input_info.json").decode("utf-8"))
+        region = normalize_its_region((info or {}).get("its_region"))
+    except Exception:
+        return ""
+    if region == ITS_REGION_NONE:
+        return ""
+    return (
+        " The added sequences are aligned as submitted and are not cut to "
+        "this job's ITS region, unlike the sequences it started with."
+    )
+
+
 def _find_duplicate_record(seq_id, sequence, records_by_id):
     """The already-present record this one duplicates, or None.
 
@@ -1473,8 +1512,14 @@ def _find_duplicate_record(seq_id, sequence, records_by_id):
     Same identifier plus a nested sequence is the same record. Two genuinely
     different sequences under one identifier still get the _added suffix, which
     is what that suffix is for.
+
+    An identifier with no digit is not a record id at all -- it is the first
+    word of a free-text header ("Amanita muscaria voucher RET-101" and
+    "... RET-202" both read "AMANITA") -- so it never matches.
     """
     if not seq_id or not sequence:
+        return None
+    if not any(ch.isdigit() for ch in seq_id):
         return None
     for existing in records_by_id.get(seq_id, ()):
         stored = existing.get("sequence") or ""
@@ -2020,8 +2065,11 @@ def _annotate_blast_type_hits(sequences, dedupe=False):
     """Add ``type_status`` to every BLAST hit that is type material.
 
     With ``dedupe``, a hit whose organism and sequence exactly match a
-    higher-ranked hit is dropped: RefSeq's NR_ records are copies of GenBank
-    type records, so a type-only search often returns the same specimen twice.
+    higher-ranked hit is dropped when one of the two is a RefSeq NR_ record:
+    NR_ records are copies of GenBank type records, so a type-only search often
+    returns the same specimen twice. Two INSDC records are never collapsed this
+    way -- a holotype and a paratype can share an ITS sequence -- and neither is
+    a pair whose organism is unknown.
     Returns (sequences, number_dropped).
     """
     from app.services import type_specimen_service as types
@@ -2029,7 +2077,7 @@ def _annotate_blast_type_hits(sequences, dedupe=False):
     genbank_types = types.genbank_index()
     mycomap_types = types.mycomap_index()
     curation_types = types.curation_index()
-    kept, seen, dropped = [], set(), 0
+    kept, seen, dropped = [], {}, 0
     for seq in sequences:
         accession = (seq.get('name') or '').split()[0] if seq.get('name') else ''
         info = types.lookup(accession, genbank_types, mycomap_types, curation_types) if accession else None
@@ -2040,10 +2088,13 @@ def _annotate_blast_type_hits(sequences, dedupe=False):
         if dedupe:
             key = ((seq.get('organism') or '').strip().lower(),
                    (seq.get('sequence') or '').upper().replace('-', ''))
-            if key[1] and key in seen:
+            is_refseq = accession.upper().startswith('NR_')
+            kinds = seen.setdefault(key, set()) if key[0] and key[1] else set()
+            if (not is_refseq) in kinds:
+                # The other half of a RefSeq/GenBank pair is already kept.
                 dropped += 1
                 continue
-            seen.add(key)
+            kinds.add(is_refseq)
         kept.append(seq)
     return kept, dropped
 
@@ -2116,8 +2167,20 @@ def _run_blast_request(data):
         sequences, duplicates = _annotate_blast_type_hits(sequences, dedupe=type_material_only)
         type_count = sum(1 for seq in sequences if seq.get('type_status'))
 
+        # A search by accession always returns the searched record itself; it
+        # is not a type hit unless it is type material in its own right, so a
+        # type-only search that found nothing must not say "Found 1".
+        result_count = len(sequences)
+        if _is_genbank_accession(query):
+            query_root = query.strip().upper().split('.', 1)[0]
+            result_count -= sum(
+                1 for seq in sequences
+                if not seq.get('type_status')
+                and ((seq.get('name') or '').split() or [''])[0].upper().split('.', 1)[0] == query_root
+            )
+
         if type_material_only:
-            message = f"Found {len(sequences)} type sequences"
+            message = f"Found {result_count} type sequences"
             if duplicates:
                 message += f" ({duplicates} RefSeq {'copy' if duplicates == 1 else 'copies'} of the same specimen left out)"
         else:
@@ -2128,6 +2191,10 @@ def _run_blast_request(data):
             "accessions": result.get('hit_accessions', []),
             "type_material_only": type_material_only,
             "type_count": type_count,
+            # Hits other than the searched record (which counts only when it
+            # is type material itself); the client's "no type sequences"
+            # check reads this.
+            "result_count": result_count,
             "message": message
         })
         
@@ -2660,20 +2727,31 @@ def gather_mycomap_sequences_for_queue(url, include_ncbi=True, include_local=Tru
             and seq.get('mycomap_header_format') == 'legacy_flat'
             and _is_genbank_accession(parts[0].split('.')[0])
         ):
-            accessions_to_enrich.append(parts[0].split('.')[0])
+            # Alan 12/13/26 - Keep the version: looking up the bare accession
+            # fetched the current version, whose DNA then replaced the .1 record's
+            # while seq['accession'] and the BLAST metrics still described .1.
+            accessions_to_enrich.append(parts[0])
 
     if accessions_to_enrich:
         enriched_fasta = fetch_fasta_for_accessions(accessions_to_enrich)
         if enriched_fasta:
             enriched_seqs = _parse_fasta_sequences(enriched_fasta)
-            enriched_map = {s['name'].split()[0].split('.')[0]: s for s in enriched_seqs if s['name'].strip()}
+            enriched_map = {}
+            for enriched in enriched_seqs:
+                if not enriched['name'].strip():
+                    continue
+                versioned = enriched['name'].split()[0].upper()
+                enriched_map.setdefault(versioned, enriched)
+                enriched_map.setdefault(versioned.split('.')[0], enriched)
             for seq in sequences:
                 parts = seq['name'].split()
                 if len(parts) == 1:
-                    base_acc = parts[0].split('.')[0]
-                    if base_acc in enriched_map:
-                        seq['name'] = enriched_map[base_acc]['name']
-                        seq['sequence'] = enriched_map[base_acc]['sequence']
+                    # A versioned request matches only that version; a bare one
+                    # takes whatever version NCBI returned.
+                    match = enriched_map.get(parts[0].upper())
+                    if match is not None:
+                        seq['name'] = match['name']
+                        seq['sequence'] = match['sequence']
 
     filtered_records = []
     original_count = len(sequences)
@@ -2923,9 +3001,18 @@ def gather_mycomap_sequences_for_queue(url, include_ncbi=True, include_local=Tru
         )
     if result['errors']:
         msg += f" (warnings: {'; '.join(result['errors'])})"
+    local_fragment_count = int(result.get('local_fragment_count') or 0)
+    if local_fragment_count:
+        msg += (
+            f" -- {local_fragment_count} local hit{'s were' if local_fragment_count != 1 else ' was'} "
+            "imported as the matched region only, because MycoMap.org had no usable "
+            "full sequence for "
+            f"{'them' if local_fragment_count != 1 else 'it'}."
+        )
 
     return {
         "status": "success",
+        "local_fragment_count": local_fragment_count,
         "sequences": sequences,
         "ncbi_count": result['ncbi_count'],
         "local_count": result['local_count'],
@@ -3834,6 +3921,15 @@ def create_job():
         "outgroup": data.get("outgroup")
     }
 
+    # Skip Alignment asserts the input is already aligned; ITS extraction
+    # strips gaps and cuts records, so the two cannot be combined.
+    if (
+        str(job_params.get("alignment_method") or "").strip().lower() == "none"
+        and job_params.get("its_region") != ITS_REGION_NONE
+    ):
+        note_request_failure("prealigned_its_extraction")
+        return jsonify({"status": "error", "error": PREALIGNED_EXTRACTION_ERROR}), 400
+
     # job_params is a whitelist, so IQ-TREE's SH-aLRT setting has to be copied
     # across explicitly. Only forward it when the caller actually sent one --
     # leaving the key absent lets the worker apply DEFAULT_IQTREE_ALRT, while an
@@ -3954,6 +4050,10 @@ def create_job():
             return jsonify({"status": "error", "error": str(exc),
                             "fasta_validation": exc.analysis,
                             "diagnostic_id": exc.diagnostic_id}), 400
+        # Recorded before any dedup so the worker's auto-BLAST decision
+        # reflects what the user submitted, not what dedup left.
+        if isinstance(submitted_count, int):
+            job_params["submitted_record_count"] = submitted_count
 
     job_params["sequence"], job_params["sequence_metadata"] = _dedupe_sequence_payload(
         job_params.get("sequence", ""),
@@ -5333,7 +5433,16 @@ def recompute_tree_job(job_id):
                     "status": "error",
                     "error": f"Unsupported tree method. Choose one of: {', '.join(sorted(VALID_TREE_METHODS))}"
                 }), 400
+            # Decided before the merge: a recompute that names a different
+            # outgroup must root on it rather than on the viewer's older choice.
+            new_outgroup = str(overrides.get("outgroup") or "").strip()
+            outgroup_changed = bool(
+                "outgroup" in overrides and new_outgroup
+                and new_outgroup != str(params_dict.get("outgroup") or "").strip()
+            )
             params_dict.update(overrides)
+        else:
+            outgroup_changed = False
         # A value the caller actually supplied -- or an IQ-TREE configuration
         # the caller is newly requesting by overriding tree_method -- obeys the
         # current rule. A count merely inherited from a job that predates that
@@ -5361,6 +5470,8 @@ def recompute_tree_job(job_id):
         # call below and run_recompute_job read them from.
         if "use_current_input" in req_data:
             params_dict["use_current_input"] = req_data["use_current_input"]
+        if outgroup_changed:
+            params_dict["outgroup_changed"] = True
 
         # Recompute can take hours. It must never run inside one of Gunicorn's
         # eight request slots: a routine web restart would SIGTERM the tool and
@@ -5811,6 +5922,45 @@ def download_mrbayes_files(job_id):
     response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
     return response
 
+def _alignment_generation_paths(job_dir, generation=None):
+    """``(aligned, trimmed, report, recomputed)`` for the tree on screen.
+
+    After a recompute the tree was built from ``alignment_pruned_trimmed.fasta``
+    (the alignment viewer, the review and closest-type already read it), so the
+    downloads must serve that generation too; serving the first one handed out
+    a "tree input" that did not build the tree. Same test as
+    `_reconstructed_mrbayes_name_map`. ``generation="original"`` keeps the
+    first generation reachable.
+    """
+    align_dir = job_dir / "alignment"
+    recomputed = (
+        generation != "original"
+        and artifact_exists(job_dir / "tree" / "tree_pruned_metadata.json")
+        and artifact_exists(align_dir / "alignment_pruned_trimmed.fasta")
+    )
+    if recomputed:
+        return (
+            align_dir / "alignment_pruned_aligned.fasta",
+            align_dir / "alignment_pruned_trimmed.fasta",
+            align_dir / "alignment_pruned_trimmed_report.html",
+            True,
+        )
+    aligned = align_dir / "alignment_raw.fasta"
+    if not artifact_exists(aligned):
+        aligned = align_dir / "aligned.fasta"
+    return (
+        aligned,
+        align_dir / "alignment_trimmed.fasta",
+        align_dir / "alignment_trimmed_report.html",
+        False,
+    )
+
+
+def _requested_generation():
+    """``?generation=original`` asks for the first (pre-recompute) alignments."""
+    return "original" if request.args.get("generation") == "original" else None
+
+
 @bp.route('/job/<job_id>/downloads/available', methods=['GET'])
 def available_job_downloads(job_id):
     """Cheap availability check; never read or decompress large downloads."""
@@ -5823,10 +5973,11 @@ def available_job_downloads(job_id):
         stored = resolve_artifact(job_dir / relative)
         return stored is not None and validate_safe_file_path(stored, job_dir)
 
+    aligned_path, trimmed_path, report_path, _ = _alignment_generation_paths(job_dir)
     available = {
         "dl-original": exists("input/input_raw.fasta"),
-        "dl-aligned": exists("alignment/alignment_raw.fasta") or exists("alignment/aligned.fasta"),
-        "dl-trimmed": exists("alignment/alignment_trimmed.fasta"),
+        "dl-aligned": exists(aligned_path.relative_to(job_dir)),
+        "dl-trimmed": exists(trimmed_path.relative_to(job_dir)),
         "dl-pipeline-log": exists("logs/pipeline.log"),
         "dl-alignment-log": exists("logs/alignment.log"),
         "dl-tree-log": exists("logs/tree_builder.log"),
@@ -5834,7 +5985,7 @@ def available_job_downloads(job_id):
     }
     available["dl-alignment-inspection"] = (
         available["dl-aligned"] and available["dl-trimmed"]
-        and exists("alignment/alignment_trimmed_report.html")
+        and exists(report_path.relative_to(job_dir))
     )
     response = jsonify(available)
     response.headers["Cache-Control"] = "no-store"
@@ -5958,10 +6109,8 @@ def download_fasta_aligned(job_id):
     
     job_dir = Config.JOB_DIR / job_id
 
-    # Return the raw alignment (before trimming)
-    path = job_dir / "alignment" / "alignment_raw.fasta"
-    if not artifact_exists(path):
-        path = job_dir / "alignment" / "aligned.fasta"
+    # The alignment before trimming, of the generation that built the tree.
+    path = _alignment_generation_paths(job_dir, _requested_generation())[0]
 
     stored = resolve_artifact(path)
     if stored is None or not validate_safe_file_path(stored, job_dir):
@@ -6242,7 +6391,7 @@ def download_fasta_trimmed(job_id):
         return jsonify({"status": "error", "error": error_msg}), status_code
     
     job_dir = Config.JOB_DIR / job_id
-    path = job_dir / "alignment" / "alignment_trimmed.fasta"
+    path = _alignment_generation_paths(job_dir, _requested_generation())[1]
 
     stored = resolve_artifact(path)
     if stored is None or not validate_safe_file_path(stored, job_dir):
@@ -6273,11 +6422,8 @@ def download_alignment_inspection(job_id):
     from zipfile import ZIP_DEFLATED, ZipFile
 
     job_dir = Config.JOB_DIR / job_id
-    raw_path = job_dir / "alignment" / "alignment_raw.fasta"
-    if not artifact_exists(raw_path):
-        raw_path = job_dir / "alignment" / "aligned.fasta"
-    trimmed_path = job_dir / "alignment" / "alignment_trimmed.fasta"
-    report_path = job_dir / "alignment" / "alignment_trimmed_report.html"
+    raw_path, trimmed_path, report_path, recomputed = _alignment_generation_paths(
+        job_dir, _requested_generation())
 
     # Any of these may be stored gzipped (see app/services/artifact_storage.py).
     # Resolve to whichever form is on disk first, then run the usual symlink /
@@ -6302,6 +6448,18 @@ def download_alignment_inspection(job_id):
             logger.warning("Could not read trimming details for job %s", job_id)
 
     trimming_details = job_details.get("trimming_details") or {}
+    if recomputed:
+        # The recompute trimmed its own realigned set; its details are here.
+        metadata_path = job_dir / "tree" / "tree_pruned_metadata.json"
+        try:
+            with open_artifact(metadata_path, "rt") as handle:
+                recompute_metadata = json.load(handle)
+            if isinstance(recompute_metadata, dict) and isinstance(
+                recompute_metadata.get("trimming_details"), dict
+            ):
+                trimming_details = recompute_metadata["trimming_details"]
+        except (OSError, ValueError, TypeError):
+            logger.warning("Could not read recompute trimming details for job %s", job_id)
     terminal_details = trimming_details.get("terminal_overhang_trim") or {}
     method = str(trimming_details.get("method") or job_details.get("trimming_method") or "unknown")
     readme_lines = [
@@ -6309,6 +6467,14 @@ def download_alignment_inspection(job_id):
         "",
         f"Trimming algorithm: {method}",
         "",
+    ]
+    if recomputed:
+        readme_lines.extend([
+            "These files belong to the recomputed tree shown in the viewer.",
+            "Add ?generation=original to this download's URL for the first build's.",
+            "",
+        ])
+    readme_lines += [
         "alignment_before_trimming.fasta",
         "  The complete aligned FASTA before any trimming.",
         "",
@@ -7380,6 +7546,8 @@ def add_sequences_to_job(job_id):
                 )
             if skipped:
                 message += f" {len(skipped)} accession{'s' if len(skipped) != 1 else ''} skipped."
+            if added_count:
+                message += _its_extraction_add_notice(job_dir)
 
             return jsonify({
                 "status": "success",
@@ -7484,6 +7652,8 @@ def add_sequences_to_job(job_id):
             )
         if skipped:
             message += f" {len(skipped)} accession{'s' if len(skipped) != 1 else ''} skipped."
+        if added_count:
+            message += _its_extraction_add_notice(job_dir)
 
         return jsonify({
             "status": "success",

@@ -232,6 +232,21 @@ def prepare_phylo_job_params(job_params: Dict[str, Any]) -> None:
     # (web /tree, API v1, iNaturalist auto-tree, Mushroom Observer) instead of
     # only the web one, and so a future entry point cannot silently skip it.
     from app.services.sequence_dedup_service import apply_observation_dedup
+
+    # Record how many records were submitted before dedup can shrink them, so
+    # the worker's "BLAST a single query" rule follows what the user sent, not
+    # what dedup left: two records of one observation collapsed to one must not
+    # quietly turn into a BLAST search nobody asked for. Not recorded for the
+    # iNaturalist/Mushroom Observer flows, whose records are built in the
+    # worker, nor when there is no inline FASTA (accessions, uploads).
+    sequence = job_params.get("sequence")
+    if (isinstance(sequence, str) and sequence.strip()
+            and not job_params.get("_inat_tree_preparation")
+            and not job_params.get("_mo_tree_preparation")):
+        from app.services.fasta_utils import parse_fasta_records
+        job_params.setdefault("submitted_record_count",
+                              len(parse_fasta_records(sequence)))
+
     apply_observation_dedup(job_params)
 
     # After dedup, so the count is the one the pipeline will actually align,

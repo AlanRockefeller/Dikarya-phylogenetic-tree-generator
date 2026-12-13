@@ -788,10 +788,15 @@ When a new CLI version is published:
   `tree_metadata.json` records `bootstrap_cutoff`. The replay behind the
   default is in `ops/raxml/README.md`.
 - **Long tree runs leave identical sequences out and add them back.**
-  `run_tree_builder` hands RAxML-NG, the advanced IQ-TREE method and MrBayes
+  `run_tree_builder` hands RAxML-NG and the advanced IQ-TREE method
   (`COLLAPSE_METHODS` in `app/services/identical_sequences.py`) an alignment
-  with one record per group of identical sequences (exact match after
-  upper-casing, as RAxML-NG and `validate_pipeline_outputs` test). The
+  with one record per group of rows identical over the *trimmed* alignment
+  (exact match after upper-casing, as RAxML-NG and `validate_pipeline_outputs`
+  test; recorded as `basis: "trimmed_alignment"`). **MrBayes is not collapsed
+  (since 2026-12-13)**: a posterior on the reduced taxon set is not the
+  full-set posterior, so re-added tips would sit under clade probabilities they
+  never took part in. Do not add it back for speed; MrBayes jobs collapsed
+  before that date stay readable. The
   builders never see the full set. Afterwards, each group goes back onto
   `tree_original.newick` and the TBE tree as a zero-length polytomy with no
   support label, edited as text by `tree_io.expand_newick_tips`, and the stored
@@ -800,9 +805,9 @@ When a new CLI version is published:
   roots on it before the others are re-added. The collapse is skipped (the job
   runs exactly as before) when two records share a name, when fewer than 4
   distinct sequences would remain, or when the outgroup does not name exactly
-  one record. The raw builder files (`raxml_run.*`, `iqtree_run.*`, the
-  MrBayes `.nex.*` files and `sequence_names.tsv`) cover only the kept
-  records. `tree_metadata.json["identical_sequences"]` lists each group.
+  one record. The raw builder files (`raxml_run.*`, `iqtree_run.*`, and for
+  older collapsed MrBayes jobs the `.nex.*` files and `sequence_names.tsv`)
+  cover only the kept records. `tree_metadata.json["identical_sequences"]` lists each group.
 - **Link previews (Open Graph) for `/job/<id>/view` are server-rendered.**
   `app/services/social_preview_service.py` supplies the page `<title>`
   ("<Genus> phylogenetic tree — Dikarya", else "Phylogenetic tree — Dikarya"),
@@ -925,8 +930,10 @@ When a new CLI version is published:
   viewer itself loads `/download/tree/newick` and matches tips by name, so a
   server-side default would break it. The labelled Original Newick is edited
   as text by `tree_io.relabel_newick_text()`, touching only the type tips'
-  labels -- a Biopython round trip rounds every support value to two decimals,
-  and that download promises the builder's own file.
+  labels -- a Biopython round trip re-formats every branch length and support
+  value (support is written with `%s` since 2026-12-13, so it is no longer
+  rounded, but the text still changes), and that download promises the
+  builder's own file.
 - **The "closest type specimen" callout compares only type tips already in the
   tree.** `app/services/closest_type_service.py` (served by
   `/api/job/<id>/closest-type`, shown in `#notice-closest-type`) computes
@@ -1101,9 +1108,15 @@ When a new CLI version is published:
   written by Biopython's TAXLABELS writer and do not parse, and
   `tree_pruned.nexus` exists for only ~5% of the jobs that have a
   `tree_pruned.newick`, so the old code also served the *unpruned* tree under
-  the current tree's name. The Newick beside it is the source of truth; the
-  stored NEXUS is used only when it is valid and no older. Nothing is written
-  back, so this stays clear of `tree_state` locking and the undo snapshot.
+  the current tree's name. The Newick beside it is the source of truth: the
+  `tree_pruned` NEXUS is always regenerated from it, and a stored
+  `tree_original.nexus` is used only when it is valid and no older (the MrBayes
+  `con.tre` copy carries annotations the writer does not reproduce). The
+  `[&R]`/`[&U]` flag comes from `job_tree_is_rooted()` (the viewer's
+  `root_mode`/`is_midpoint_rooted`, else a bifurcating root), never from
+  Biopython's `tree.rooted`, which flipped with edit history. Nothing is
+  written back, so this stays clear of `tree_state` locking and the undo
+  snapshot.
 - **A format that genuinely cannot hold a label must ship the key.** MrBayes is
   the only one: a NEXUS matrix label is whitespace-delimited, so the run uses
   `SEQnnnnnn` ids from `sanitize_fasta_headers()`. The download bundles

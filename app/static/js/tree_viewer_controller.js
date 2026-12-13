@@ -3765,7 +3765,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         });
     }
 
-    // Current Newick export (client-side with selection annotations)
+    // Alan 12/13/26 - Current Newick export (client-side; selection is no longer tagged in the file)
     const newickCurrentLink = getEl('newick-link-pruned');
     if (newickCurrentLink) {
         newickCurrentLink.removeAttribute('href');

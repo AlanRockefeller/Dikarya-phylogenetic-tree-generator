@@ -224,6 +224,11 @@ class BlastSearchUnavailable(ValueError):
     """The saved upstream search can no longer be resumed."""
 
 
+_UNREADABLE_BLAST_RESULT = (
+    "NCBI returned an unreadable BLAST result. Try again to start a new search."
+)
+
+
 def _remaining_budget() -> Optional[float]:
     """Seconds left in the current request's budget, or None when unbounded.
 
@@ -558,6 +563,28 @@ def _has_record_longer_than(fasta_path: Path, limit: int) -> bool:
                     return True
     return False
 
+def _cache_entry_expired(metadata: Dict, json_path: Path, config) -> bool:
+    """True when a cached BLAST answer is older than its allowed age.
+
+    Zero-hit answers get the shorter ``BLAST_CACHE_EMPTY_MAX_AGE_DAYS``. An
+    entry without a usable ``timestamp`` is dated by its file's mtime.
+    """
+    from app.config import Config as DefaultConfig
+    try:
+        stamp = float(metadata.get("timestamp"))
+    except (TypeError, ValueError):
+        try:
+            stamp = json_path.stat().st_mtime
+        except OSError:
+            return True
+    empty = not metadata.get("sequence_count")
+    name = "BLAST_CACHE_EMPTY_MAX_AGE_DAYS" if empty else "BLAST_CACHE_MAX_AGE_DAYS"
+    max_age_days = getattr(config, name, None)
+    if not isinstance(max_age_days, (int, float)):
+        max_age_days = getattr(DefaultConfig, name)
+    return time.time() - stamp > float(max_age_days) * 86400
+
+
 def _check_cache(query_hash: str, config: Config) -> Optional[Dict]:
     # Validate hash format (SHA-256 = 64 hex chars)
     if not re.match(r'^[0-9a-f]{64}$', query_hash):
@@ -571,6 +598,9 @@ def _check_cache(query_hash: str, config: Config) -> Optional[Dict]:
         try:
             with open(json_path, 'r') as f:
                 metadata = json.load(f)
+            if _cache_entry_expired(metadata, json_path, config):
+                # Too old to trust; the fresh search overwrites both files.
+                return None
             if (metadata.get("hit_region_version") != HIT_REGION_VERSION
                     and _has_record_longer_than(fasta_path, HIT_REGION_MIN_RECORD_BP)):
                 # Cached before hits were cut to their matched region and
@@ -1016,7 +1046,9 @@ def _fetch_blast_results(rid: str, max_sequences: int = DEFAULT_MAX_SEQUENCES) -
                 
                 if not json_files:
                     logger.error("No JSON files found in ZIP archive")
-                    return {"accessions": [], "hit_details": []}
+                    record_requests_failure(response, reason="blast_zip_without_json")
+                    _forget_pending()
+                    raise BlastSearchUnavailable(_UNREADABLE_BLAST_RESULT)
                 
                 # Read the main JSON file (or first JSON ending with _1.json)
                 main_json = None
@@ -1029,10 +1061,13 @@ def _fetch_blast_results(rid: str, max_sequences: int = DEFAULT_MAX_SEQUENCES) -
                 
                 logger.info(f"Reading JSON from ZIP: {main_json}")
                 content = zf.read(main_json).decode('utf-8')
+        except BlastSearchUnavailable:
+            raise
         except Exception as e:
             logger.error(f"Failed to extract ZIP: {e}")
             record_requests_failure(response, reason="invalid_blast_zip")
-            return {"accessions": [], "hit_details": []}
+            _forget_pending()
+            raise BlastSearchUnavailable(_UNREADABLE_BLAST_RESULT)
     else:
         content = response.text
     
@@ -1046,16 +1081,12 @@ def _fetch_blast_results(rid: str, max_sequences: int = DEFAULT_MAX_SEQUENCES) -
             "response_chars=%s response_fingerprint=%s",
             len(content), stable_fingerprint(content),
         )
-        # Try to extract accessions from text-based format as fallback
-        import re
-        accession_pattern = r'\b([A-Z]{1,2}_?\d{6,}(?:\.\d+)?)\b'
-        matches = re.findall(accession_pattern, content)
-        if matches:
-            unique_accessions = list(dict.fromkeys(matches))[:limit]
-            logger.info(f"Extracted {len(unique_accessions)} accessions from text response")
-            return {"accessions": unique_accessions, "hit_details": []}
-        logger.warning("Could not extract accessions from non-JSON response")
-        return {"accessions": [], "hit_details": []}
+        # Not a BLAST result at all. Scraping accession-shaped strings out of
+        # it (the old fallback) produced a hit list nobody searched for, and
+        # an empty answer here was cached as a genuine zero-hit search.
+        record_requests_failure(response, reason="blast_response_not_json")
+        _forget_pending()
+        raise BlastSearchUnavailable(_UNREADABLE_BLAST_RESULT)
     
     try:
         data = json.loads(content)
@@ -1077,7 +1108,8 @@ def _fetch_blast_results(rid: str, max_sequences: int = DEFAULT_MAX_SEQUENCES) -
                 "response_fingerprint=%s",
                 sorted(data.keys())[:20], len(content), stable_fingerprint(content),
             )
-            return {"accessions": [], "hit_details": []}
+            _forget_pending()
+            raise BlastSearchUnavailable(_UNREADABLE_BLAST_RESULT)
         
         # Handle both dict and list formats
         if isinstance(blast_output, dict):
@@ -1088,7 +1120,9 @@ def _fetch_blast_results(rid: str, max_sequences: int = DEFAULT_MAX_SEQUENCES) -
             report = blast_output[0].get("report", {})
         else:
             logger.warning(f"Unexpected BlastOutput2 type: {type(blast_output)}")
-            return {"accessions": [], "hit_details": []}
+            record_requests_failure(response, reason="unexpected_blastoutput2")
+            _forget_pending()
+            raise BlastSearchUnavailable(_UNREADABLE_BLAST_RESULT)
         
         logger.debug(f"Report keys: {list(report.keys())}")
         
@@ -1563,12 +1597,24 @@ def _build_header(record: Dict, display_organism: Optional[str] = None) -> str:
 
     # Extract type status so we can append it at the end without the "type_material" label.
     # Prefer structured /type_material, but reduce it to just known statuses when possible.
+    from app.services.type_specimen_service import (
+        _NEGATED_TYPE_RE,
+        classify_type_material,
+    )
+
     TYPE_KEYWORDS = ["holotype", "isotype", "epitype", "lectotype", "neotype", "paratype", "syntype", "topotype"]
 
     def _extract_type_status(rec: Dict) -> List[str]:
         # 1) Structured
         t_val = rec.get("type_material")
         if t_val:
+            # A specific status ("holotype", "ex-holotype", "isotype"...) is
+            # what the qualifier means; reducing "culture from holotype of X"
+            # to the bare keyword labelled an ex-type culture "holotype".
+            # The generic "type"/"ex-type" keeps the existing handling below.
+            classified = classify_type_material(t_val)
+            if classified and classified not in ("type", "ex-type"):
+                return [classified]
             t_val_norm = " ".join(str(t_val).split())
             t_val_norm = _strip_organism(t_val_norm, organism)
             low = t_val_norm.lower()
@@ -1579,8 +1625,12 @@ def _build_header(record: Dict, display_organism: Optional[str] = None) -> str:
             # Otherwise return the cleaned structured value as-is (still appended at end)
             return [t_val_norm] if t_val_norm else []
 
-        # 2) Fallback keyword scan
+        # 2) Fallback keyword scan. A negation ("not a holotype",
+        # "non-type specimen") anywhere in the record vetoes it: the bare
+        # keyword search would otherwise read it as a type.
         blob = (rec.get("blob") or "").lower()
+        if _NEGATED_TYPE_RE.search(blob):
+            return []
         found = [kw for kw in TYPE_KEYWORDS if re.search(rf"\b{re.escape(kw)}\b", blob)]
         return found
 

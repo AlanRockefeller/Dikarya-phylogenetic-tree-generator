@@ -2094,15 +2094,41 @@ def _dna_matches_with_terminal_overhangs(first: str, second: str) -> bool:
     return first_norm in second_norm or second_norm in first_norm
 
 
-def _observation_id_pattern(observation_id: int) -> re.Pattern:
-    obs_id = str(int(observation_id))
-    return re.compile(rf"(?<!\d){re.escape(obs_id)}(?!\d)", re.IGNORECASE)
+def _other_observation_references(name: str, observation_id: int) -> List[str]:
+    """Observation references in ``name`` that are not this iNat observation.
+
+    The compact ``MO123456`` form is ignored: it is shape-identical to a
+    GenBank accession, and an accession is not a competing observation.
+    """
+    from app.services.mycomap_service import extract_mycomap_observation_references
+    own = f"inat:{int(observation_id)}"
+    return [
+        ref for ref in extract_mycomap_observation_references(
+            str(name or ""), allow_compact_mo=False)
+        if ref != own
+    ]
 
 
 def _name_has_observation_id(name: str, observation_id: int) -> bool:
+    """Whether a tip label names this iNaturalist observation.
+
+    An explicit iNaturalist reference ("iNat123456", "inat:123456", an
+    observations URL) always counts. A bare number counts only when it is not
+    glued to letters (so the digits inside the accession "AB123456" do not),
+    has at least six digits, and the label names no other observation --
+    MycoMap sample labels embed the number as "...-DIK-A55-238849364-...".
+    """
     if not name or not observation_id:
         return False
-    return bool(_observation_id_pattern(observation_id).search(str(name)))
+    from app.services.mycomap_service import extract_mycomap_observation_references
+    text = str(name)
+    refs = extract_mycomap_observation_references(text, allow_compact_mo=False)
+    if f"inat:{int(observation_id)}" in refs:
+        return True
+    obs_id = str(int(observation_id))
+    if len(obs_id) < 6 or _other_observation_references(text, observation_id):
+        return False
+    return bool(re.search(rf"(?<![A-Za-z0-9]){re.escape(obs_id)}(?!\d)", text))
 
 
 def _name_has_inat_token(name: str, observation_id: int) -> bool:
@@ -2239,6 +2265,11 @@ def _maybe_add_inat_its_sequence(observation: Dict[str, Any], observation_id: in
         if _CONTAMINANT_LABEL_RE.search(str(s.get("name") or "")):
             continue
         if _normalize_dna_for_match(s.get("sequence") or "") == its_norm:
+            # Identical DNA is not shared provenance: a record that names a
+            # different observation is another collection, so it keeps its
+            # label and the source is added as its own record below.
+            if _other_observation_references(s.get("name") or "", observation_id):
+                continue
             # Rename the matching tip so the iNaturalist observation # is
             # visible directly in the tree label. The first token (usually
             # a GenBank accession) is preserved; iNat<id> is inserted

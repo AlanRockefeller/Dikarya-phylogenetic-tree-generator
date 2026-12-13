@@ -3201,8 +3201,9 @@
         }
 
         /**
-         * Export the current tree as a Newick string with selected nodes annotated.
-         * Selected nodes receive a {Selected} tag comment.
+         * Export the current tree as a Newick string.
+         * Selection is not written: a {Selected} tag after a label is read as part of the
+         * name (or replaces a quoted one) by Biopython and most other parsers.
          * @returns {string} Newick string representation of the current tree state.
          */
         getNewickString(options = {}) {
@@ -3210,7 +3211,7 @@
             // Alan 9/24/26 - With options.typeLabels, type-specimen tips are written as
             // "<label> (holotype)". Names are swapped only for the serialization and restored in
             // `finally`. A tip with no __original_name is keyed by its name, so that is pinned too
-            // or its {Selected} tag would be lost.
+            // so its node id stays stable while relabelled.
             const relabeled = [];
             if (options.typeLabels) {
                 for (const node of this._getLeafNodes()) {
@@ -3248,16 +3249,8 @@
                     node.notshown = Boolean(display.notshown);
                 });
             }
-            return tree.getNewick((node) => {
-                // The callback determines what annotation gets appended to the node name
-                const id = this._getNodeId(node);
-                // Alan 5/11/26 - Export only visible active selections after local Deselect has been used.
-                if (id && this._isVisibleSelection(id)) {
-                    // Appends {Selected} to the node, recognized as a comment/tag by most tree viewers
-                    return "{Selected}";
-                }
-                return "";
-            });
+            // Alan 12/13/26 - No {Selected} tag: Biopython read 'A B'{Selected} as a tip named "{Selected}", losing the real name.
+            return tree.getNewick(() => "");
         }
 
         exportSVG() {

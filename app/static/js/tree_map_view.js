@@ -35,6 +35,9 @@
     const HOVER_STROKE = '#111827';
     // Alan 12/12/26 - Clustering stops above this zoom; the cluster click compares against it.
     const CLUSTER_MAX_ZOOM = 13;
+    // Alan 12/13/26 - Positional accuracy (metres) past which an unobscured point
+    // is drawn as approximate rather than as an exact collection site.
+    const INEXACT_ACCURACY_M = 10000;
 
     const state = {
         viewer: null,
@@ -212,7 +215,11 @@
                 unresolved += 1;
                 continue;
             }
-            const inexact = Boolean(card.obscured || card.approximate);
+            // Alan 12/13/26 - An unobscured point whose stated accuracy is over 10 km
+            // (some iNat records say hundreds) is not an exact site either: draw it
+            // hollow, count it as approximate and give it the hover circle.
+            const inexact = Boolean(card.obscured || card.approximate
+                || Number(card.accuracy_m) > INEXACT_ACCURACY_M);
             if (inexact) approximate += 1;
             const colored = tipColor(node, card);
             if (colored.group) groups.set(colored.group, colored.color);

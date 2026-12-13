@@ -1800,7 +1800,11 @@ def fetch_results(result_id, *, include_ncbi=True, include_local=True,
     record = _json(result_id, deadline=deadline)
     result = {"sequences": [], "ncbi_count": 0, "local_count": 0,
               "errors": [], "failed_sources": [], "pending_sources": [],
-              "ncbi_queue_position": None, "metrics_by_key": {}}
+              "ncbi_queue_position": None, "metrics_by_key": {},
+              # Local hits imported as their aligned region only (the stored
+              # record was unusable). Deliberately not in "errors", which
+              # search_from_query() treats as a failed local search.
+              "local_fragment_count": 0}
     # Local first: its hits are what a search must return, and the NCBI half
     # (XML, full GenBank records, curation) must not spend the budget they
     # need. The output keeps NCBI hits first, as before.
@@ -1902,8 +1906,11 @@ def fetch_results(result_id, *, include_ncbi=True, include_local=True,
             else:
                 # A malformed stored sequence falls back to the BLAST
                 # subject text, exactly as a missing one does.
-                sequence = (_normalize_record_bases(item.get("sequence"))
-                            or hit["sequence"])
+                stored = _normalize_record_bases(item.get("sequence"))
+                sequence = stored or hit["sequence"]
+                if (not stored and hit.get("subject_length")
+                        and len(hit["sequence"] or "") < hit["subject_length"]):
+                    result["local_fragment_count"] += 1
             result["sequences"].append({
                 "name": name, "sequence": sequence, "source": "mycomap",
                 "hit_source": source, "accession": accession, "taxon": taxon,
@@ -1921,5 +1928,14 @@ def fetch_results(result_id, *, include_ncbi=True, include_local=True,
         logger.info("event=import.source_summary operation=mycomap_org source=%s expected=%s fetched=%s omitted=%s",
                     source, len(hits), result[f"{source}_count"],
                     max(0, len(hits) - result[f"{source}_count"]))
+    if result["local_fragment_count"]:
+        from app.services.log_context import log_degradation
+        log_degradation(
+            logger,
+            "mycomap_org_local_hit_fragment",
+            f"{result['local_fragment_count']} local hit(s) had no usable stored "
+            "sequence and were imported as their matched region only",
+            result_id=result_id, fragments=result["local_fragment_count"],
+        )
     result["sequences"].sort(key=lambda sequence: sequence["hit_source"] != "ncbi")
     return result

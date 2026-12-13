@@ -184,6 +184,25 @@ def _remove_job_log_handler(handler):
         pass
 
 
+def _tip_label_key(name: str) -> str:
+    """Normalise a tip/record label for comparison: quotes, '_' vs ' ', case."""
+    text = str(name or "").strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in "'\"":
+        text = text[1:-1].replace(text[0] * 2, text[0])
+    return " ".join(text.replace("_", " ").split()).casefold()
+
+
+def _tip_name_mismatch(alignment_names, tip_names):
+    """(missing, unexpected) label lists when the two multisets differ, else None."""
+    expected = collections.Counter(_tip_label_key(n) for n in alignment_names)
+    actual = collections.Counter(_tip_label_key(n) for n in tip_names)
+    if expected == actual:
+        return None
+    missing = sorted((expected - actual).elements())
+    unexpected = sorted((actual - expected).elements())
+    return missing, unexpected
+
+
 def validate_pipeline_outputs(job_dir, job_params, logger_obj=logger,
                               recompute: bool = False) -> dict:
     """Check completed artifacts without modifying them or job status."""
@@ -216,6 +235,8 @@ def validate_pipeline_outputs(job_dir, job_params, logger_obj=logger,
             failures.append(f"missing_or_empty:{path.relative_to(job_dir)}")
 
     fasta_counts = {}
+    alignment_names = None
+    tip_names = None
     duplicate_alignment_names = None
     redundant_duplicate_names = None
     for path in required[:3]:
@@ -227,10 +248,12 @@ def validate_pipeline_outputs(job_dir, job_params, logger_obj=logger,
                         duplicate_alignment_names = set()
                         redundant_duplicate_names = []
                         count = 0
+                        alignment_names = []
                         for record in SeqIO.parse(handle, "fasta"):
                             count += 1
                             sequence = str(record.seq).upper()
                             name = (record.description or record.id or "").strip()
+                            alignment_names.append(name)
                             if sequence in seen_sequences:
                                 duplicate_alignment_names.add(seen_sequences[sequence])
                                 duplicate_alignment_names.add(name)
@@ -254,6 +277,7 @@ def validate_pipeline_outputs(job_dir, job_params, logger_obj=logger,
         try:
             tree = Phylo.read(StringIO(tree_path.read_text(errors="replace")), "newick")
             terminal_count = len(tree.get_terminals())
+            tip_names = [str(tip.name or "") for tip in tree.get_terminals()]
             tree_quality = _summarize_tree_quality(
                 tree, logger_obj,
                 support_expected=_support_expected(job_params),
@@ -292,6 +316,24 @@ def validate_pipeline_outputs(job_dir, job_params, logger_obj=logger,
         and final_count is not None and terminal_count != final_count
     ):
         failures.append(f"terminal_count_mismatch:fasta={final_count}:tree={terminal_count}")
+    elif (
+        (recompute or not legitimately_pruned) and tip_names is not None
+        and alignment_names is not None and final_count == len(alignment_names)
+    ):
+        # Equal counts do not mean the same tips: "A, B, B, D" against
+        # "A, B, C, D" passes the count check. Compare the names as multisets.
+        # Advisory only (DEGRADED, never a failure): label quoting and the
+        # builders' own renaming make an exact match a heuristic, so this must
+        # not fail a job whose tree was written.
+        mismatch = _tip_name_mismatch(alignment_names, tip_names)
+        if mismatch:
+            missing, unexpected = mismatch
+            log_degradation(
+                logger_obj, "tree_tip_identity_mismatch",
+                "Tree tips do not match the final alignment's records by name",
+                missing=", ".join(missing[:5]), unexpected=", ".join(unexpected[:5]),
+                missing_count=len(missing), unexpected_count=len(unexpected),
+            )
 
     # run_phylo_job passes the raw params dict; run_recompute_job passes a
     # JobParams dataclass, which has no .get at all. Every attribute below is
@@ -706,6 +748,36 @@ def record_blast_query_final_header(job_params: dict, header_map) -> Optional[st
     return None
 
 
+def remap_outgroup_to_final_header(job_params: dict, header_map) -> Optional[str]:
+    """Follow the selected outgroup through ID uniquification.
+
+    Headers "X first" and "X" with outgroup "X" name the second record
+    exactly, but uniquification turns it into "X_2"; the builders' first-token
+    fallback would then root on "X first" instead. Resolve the outgroup the
+    way the submit-time check did (exact header, else a unique first token)
+    against the headers *before* the rename, and when that record was renamed,
+    store its final header. Returns the new outgroup, or None if unchanged.
+    """
+    outgroup = str(job_params.get("outgroup") or "").strip()
+    if not outgroup or not header_map:
+        return None
+    pairs = [(str(original).strip(), str(final).strip())
+             for original, final in header_map]
+    matches = [pair for pair in pairs if pair[0] == outgroup]
+    if not matches:
+        matches = [pair for pair in pairs
+                   if pair[0] and pair[0].split(None, 1)[0] == outgroup]
+    if len({final for _original, final in matches}) != 1:
+        return None
+    original, final = matches[0]
+    if original == final:
+        return None
+    job_params["outgroup"] = final
+    logger.info("Outgroup %r follows its record through ID uniquification to %r",
+                outgroup, final)
+    return final
+
+
 def dedupe_and_uniquify_fasta(fasta_text: str) -> tuple[str, dict]:
     """Drop exact records, then make the surviving tool identifiers unique."""
     records = parse_fasta_records(fasta_text)
@@ -761,6 +833,30 @@ def _should_blast_single_only(blast_mode: str, n_queries: int) -> bool:
     if blast_mode == "off":
         return False
     return n_queries == 1  # for "auto" and effectively for "on" too
+
+
+def dedup_left_single_query_error(job_params: dict, blast_mode: str,
+                                  n_records: int) -> Optional[str]:
+    """Refuse a single-query BLAST that only dedup produced.
+
+    Auto BLAST is for a user who submitted one sequence. When several were
+    submitted and the observation dedup collapsed them to one, BLASTing that
+    one would answer a different question than the one asked, so stop with an
+    explanation instead. Jobs without ``submitted_record_count`` (older jobs,
+    the iNaturalist/Mushroom Observer flows, accession and upload input) keep
+    the old behaviour.
+    """
+    if blast_mode == "off" or n_records != 1:
+        return None
+    submitted = job_params.get("submitted_record_count")
+    if isinstance(submitted, bool) or not isinstance(submitted, int) or submitted <= 1:
+        return None
+    return (
+        f"All {submitted} submitted sequences were duplicates of "
+        "one another, so only one sequence is left to build a tree from. Add "
+        "sequences from other collections, or submit just one sequence to "
+        "search for relatives with BLAST."
+    )
 
 
 def blast_expected_at_start(input_type: str | None, blast_mode: str) -> Optional[bool]:
@@ -914,7 +1010,8 @@ def run_recompute_job(job_id: str, params_dict: dict) -> dict:
             logger,
             event_job_id=job_id,
             rq_job=job,
-            use_current_input=coerce_bool(params_dict.get("use_current_input"), False)[0]
+            use_current_input=coerce_bool(params_dict.get("use_current_input"), False)[0],
+            outgroup_changed=coerce_bool(params_dict.get("outgroup_changed"), False)[0],
         )
         require_valid_pipeline_outputs(
             job_dir, job_params, logger, recompute=True
@@ -2080,6 +2177,11 @@ def run_phylo_job(job_params: dict) -> dict:
                 # Optional BLAST only if exactly 1 record
                 if blast_mode == "on" and n_records != 1:
                     raise ValueError("Refusing to BLAST multi-sequence FASTA (blast_mode=on requested). Provide exactly 1 record.")
+                dedup_single_error = dedup_left_single_query_error(
+                    job_params, blast_mode, n_records,
+                )
+                if dedup_single_error:
+                    raise ValueError(dedup_single_error)
 
                 do_blast = _should_blast_single_only(blast_mode, n_records)
 
@@ -2220,6 +2322,8 @@ def run_phylo_job(job_params: dict) -> dict:
                 final_fasta, stats = dedupe_and_uniquify_fasta(final_fasta)
             input_raw_path.write_text(final_fasta, encoding="utf-8")
             record_blast_query_final_header(job_params, stats.get("header_map"))
+            if remap_outgroup_to_final_header(job_params, stats.get("header_map")):
+                _save_job_params(input_info_path, job_params)
 
             logger.info(
                 "FASTA cleanup: input_records=%s kept=%s dropped_exact=%s renamed_ids=%s",
@@ -2349,6 +2453,7 @@ def run_phylo_job(job_params: dict) -> dict:
                 describe_its_step,
                 format_its_detail,
                 normalize_region,
+                PREALIGNED_EXTRACTION_ERROR,
                 resolve_min_length,
                 run_its_extraction,
             )
@@ -2356,6 +2461,13 @@ def run_phylo_job(job_params: dict) -> dict:
             its_region = normalize_region(job_params.get("its_region"))
             should_extract, current_step_label = describe_its_step(its_region)
             its_stats = None
+
+            # Extraction strips gaps, which would destroy an alignment the
+            # submitter declared ready (alignment_method "none"). The submit
+            # route refuses this; a job that reaches here anyway must fail
+            # with the real reason, not a later "sequences differ in length".
+            if should_extract and _resolved_alignment_method(job_params) == "none":
+                raise ValueError(PREALIGNED_EXTRACTION_ERROR)
 
             if job:
                 job.meta["current_step"] = current_step

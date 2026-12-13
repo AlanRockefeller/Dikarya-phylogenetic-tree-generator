@@ -761,6 +761,7 @@ def _ensure_source_sequence(sequences: List[Dict[str, Any]], preparation: Dict[s
     from app.services.mycomap_service import (
         MYCOMAP_NEAR_DUPLICATE_MAX_DIFFERENCES,
         extract_mycomap_observation_reference,
+        extract_mycomap_observation_references,
         mycomap_sequence_difference_count,
     )
 
@@ -771,15 +772,34 @@ def _ensure_source_sequence(sequences: List[Dict[str, Any]], preparation: Dict[s
         current = re.sub(r"[^ACGTNRYSWKMBDHV]", "", str(sequence.get("sequence") or "").upper())
         if current == wanted:
             exact.append(sequence)
+    selected = None
     if exact:
         source_pattern = re.compile(
             rf"(?:\bMO\s*#?\s*{observation_id}\b|mushroomobserver\.org/(?:obs/)?{observation_id}\b)",
             re.IGNORECASE,
         )
+        own_reference = f"mo:{observation_id}"
+
+        def names_other_observation(item: Dict[str, Any]) -> bool:
+            # Identical DNA is not shared provenance: a record of another
+            # observation must not be relabelled as this one.
+            refs = extract_mycomap_observation_references(
+                str(item.get("name") or ""), allow_compact_mo=False)
+            if any(ref != own_reference for ref in refs):
+                return True
+            field_id = str(item.get("observation_id") or "").strip()
+            return bool(field_id) and field_id != str(observation_id)
+
         selected = next(
             (item for item in exact if source_pattern.search(str(item.get("name") or ""))),
-            exact[0],
+            None,
         )
+        if selected is None:
+            selected = next(
+                (item for item in exact if not names_other_observation(item)),
+                None,
+            )
+    if selected is not None:
         selected["name"] = _source_name(selected.get("name") or "", observation_id)
         selected["observation_id"] = str(observation_id)
         selected["mushroom_observer_sequence_id"] = int(preparation["sequence_id"])

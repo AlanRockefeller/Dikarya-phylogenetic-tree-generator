@@ -110,7 +110,7 @@ def serialize_job(job):
             "fix_orientation": _serialized_bool(info, job, "fix_orientation"),
             "tree_method":      info.get("tree_method")      or (job.metrics or {}).get("tree_method"),
             "tree_model":       info.get("tree_model"),
-            "bootstrap":        info.get("bootstrap"),
+            "bootstrap":        _serialized_bootstrap(info, job),
             "alrt_replicates":  info.get("alrt_replicates"),
             "mcmc_generations": info.get("mcmc_generations"),
             "mcmc_nruns":       info.get("mcmc_nruns", Config.DEFAULT_MCMC_NRNS),
@@ -135,6 +135,26 @@ def serialize_job(job):
     }
 
 
+def _serialized_bootstrap(info, job):
+    """The stored replicate count, or None for a method that never reads it.
+
+    Quick Tree, FastTree, MrBayes and NJ run no bootstrap, and RAxML-NG runs
+    adaptive autoMRE bootstrapping from its own preset, so echoing the stored
+    generic default (1000) claimed replicates that were never run.
+    """
+    method = str(
+        info.get("tree_method") or (job.metrics or {}).get("tree_method") or ""
+    ).strip().lower()
+    if method in BOOTSTRAP_UNUSED_TREE_METHODS:
+        return None
+    return info.get("bootstrap")
+
+
+BOOTSTRAP_UNUSED_TREE_METHODS = frozenset(
+    {"iqtree_fast", "fasttree", "mrbayes", "nj", "raxml"}
+)
+
+
 # The set of files a v1 client is allowed to enumerate / download. Mapping
 # from a stable artifact name to a relative path inside job_dir. We never
 # leak arbitrary files from the dir; only this allowlist is exposed.
@@ -154,11 +174,21 @@ DOWNLOADABLE_ARTIFACTS = {
     "input_info.json":         "input_info.json",
     "tree_state.json":         "tree_state.json",
     "tree_metadata.json":      "tree/tree_metadata.json",
+    # The first build's files. After a recompute the three names above serve
+    # the recomputed generation (see _logical_artifact_path); these keep the
+    # original reachable. Listed by /files only for a recomputed job.
+    "alignment.original.fasta": "alignment/alignment_raw.fasta",
+    "trimmed.original.fasta":   "alignment/alignment_trimmed.fasta",
+    "tree_metadata.original.json": "tree/tree_metadata.json",
     "mrbayes.input.nexus":     "tree/mrbayes_input.nex",
     "mrbayes.parameters.p":    "tree/mrbayes_input.nex.p",
     "mrbayes.trees.t":         "tree/mrbayes_input.nex.t",
     "mrbayes.parameters.pstat": "tree/mrbayes_input.nex.pstat",
     "mrbayes.trees.tstat":     "tree/mrbayes_input.nex.tstat",
+    # The SEQnnnnnn -> real name key for the MrBayes files above. Served
+    # through the browser download's reconstruction (download_job_file), so
+    # older runs without a stored file still get one.
+    "mrbayes.sequence_names.tsv": "tree/sequence_names.tsv",
 }
 
 for _run_number in range(1, 9):
@@ -181,8 +211,27 @@ def list_available_artifacts(job_id):
     """Return [{name, size, mime}, ...] for artifacts that actually exist."""
     base = Config.JOB_DIR / job_id
     out = []
+    recomputed = _is_recomputed(base)
     for name, rel in DOWNLOADABLE_ARTIFACTS.items():
+        if name in _ORIGINAL_GENERATION_NAMES and not recomputed:
+            continue
         p = _logical_artifact_path(base, name, rel)
+        if name == MRBAYES_NAME_MAP_ARTIFACT:
+            # Listed from the same text download_job_file serves: the stored
+            # key when it matches the run, else one rebuilt from the alignment
+            # (older MrBayes runs stored none).
+            run_input = base / "tree" / "mrbayes_input.nex"
+            if artifact_exists(run_input):
+                from app.api.routes import _mrbayes_name_map_text
+
+                text = _mrbayes_name_map_text(base)
+                if text is not None:
+                    out.append({
+                        "name": name,
+                        "size_bytes": len(text.encode("utf-8")),
+                        "mime": _guess_mime(name),
+                    })
+            continue
         if artifact_exists(p):
             out.append({
                 "name": name,
@@ -210,16 +259,39 @@ def artifact_path(job_id, name):
     return resolve_artifact(path)
 
 
+MRBAYES_NAME_MAP_ARTIFACT = "mrbayes.sequence_names.tsv"
+
+_ORIGINAL_GENERATION_NAMES = frozenset({
+    "alignment.original.fasta", "trimmed.original.fasta", "tree_metadata.original.json",
+})
+
+# After a recompute the tree on screen was built from these, not from the
+# first build's alignment/metadata.
+_RECOMPUTED_GENERATION_PATHS = {
+    "alignment.fasta":    "alignment/alignment_pruned_aligned.fasta",
+    "trimmed.fasta":      "alignment/alignment_pruned_trimmed.fasta",
+    "tree_metadata.json": "tree/tree_pruned_metadata.json",
+}
+
+
+def _is_recomputed(base):
+    """Same test as the web downloads (`_alignment_generation_paths`)."""
+    return (artifact_exists(base / "tree" / "tree_pruned_metadata.json")
+            and artifact_exists(base / "alignment" / "alignment_pruned_trimmed.fasta"))
+
+
 def _logical_artifact_path(base, name, rel):
-    """Prefer the edited Nexus tree while retaining the original fallback."""
+    """Prefer the edited Nexus tree and the current generation's alignment."""
     path = base / rel
     if name == "tree.nexus" and not artifact_exists(path):
         return base / "tree" / "tree_original.nexus"
+    if name in _RECOMPUTED_GENERATION_PATHS and _is_recomputed(base):
+        return base / _RECOMPUTED_GENERATION_PATHS[name]
     return path
 
 
 def _guess_mime(name):
     if name.endswith(".json"): return "application/json"
     if name.endswith(".fasta"): return "text/plain"
-    if name.endswith((".newick", ".nexus", ".p", ".t", ".pstat", ".tstat")): return "text/plain"
+    if name.endswith((".newick", ".nexus", ".p", ".t", ".pstat", ".tstat", ".tsv")): return "text/plain"
     return "application/octet-stream"

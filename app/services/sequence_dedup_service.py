@@ -5,7 +5,7 @@ The same physical collection often reaches a job twice: once from an
 iNaturalist/Mushroom Observer import and once from a MycoMap local-BLAST hit.
 Those two records carry different headers and different location strings, so
 neither the worker's exact-record cleanup (identical header AND sequence) nor
-`_dedupe_sequence_payload` (sequence + normalized location) collapses them, and
+`_dedupe_sequence_payload` (exact label + sequence + location) collapses them, and
 the tree ends up with two tips for one observation.
 
 This module collapses records that share an observation number *and* whose
@@ -136,15 +136,30 @@ def observation_reference(header: str, metadata: Optional[Dict[str, Any]] = None
     record whose ``/isolate`` says "Mushroom Observer 123456" is still linked
     to that observation -- which is the point of the GenBank annotation lookup.
     """
-    from app.services.mycomap_service import extract_mycomap_observation_reference
+    from app.services.log_context import sanitize_log_text
+    from app.services.mycomap_service import extract_mycomap_observation_references
 
     provenance = record_provenance(header, metadata)
     allow_compact_mo = provenance == "observation"
 
-    reference = extract_mycomap_observation_reference(
-        header or "", allow_compact_mo=allow_compact_mo
-    )
-    if reference:
+    def single_reference(text: str) -> Optional[str]:
+        # A label naming two different observations ("iNat123456 compare
+        # iNat999999") says nothing about which one this record is, and this
+        # answer is used to delete records: refuse rather than take the first.
+        found = extract_mycomap_observation_references(
+            text, allow_compact_mo=allow_compact_mo
+        )
+        if len(found) > 1:
+            logger.info(
+                "event=dedup.observation_reference_ambiguous references=%s "
+                "label=%s Not grouping a record that names several observations.",
+                ",".join(found[:4]), sanitize_log_text(text),
+            )
+            return ""
+        return found[0] if found else None
+
+    reference = single_reference(header or "")
+    if reference is not None:
         return reference
 
     metadata = metadata or {}
@@ -163,10 +178,8 @@ def observation_reference(header: str, metadata: Optional[Dict[str, Any]] = None
                 candidate = f"iNat{value}"
         else:
             candidate = value
-        reference = extract_mycomap_observation_reference(
-            candidate, allow_compact_mo=allow_compact_mo
-        )
-        if reference:
+        reference = single_reference(candidate)
+        if reference is not None:
             return reference
     return ""
 
@@ -212,12 +225,33 @@ def _metadata_lookup(
     records: List[Dict[str, str]],
     sequence_metadata: List[Dict[str, Any]],
 ) -> Tuple[bool, Dict[str, Dict[str, Any]]]:
-    """Mirror _dedupe_sequence_payload: prefer positional metadata when it lines up."""
+    """Mirror _dedupe_sequence_payload: prefer positional metadata when it lines up.
+
+    The header-key fallback drops punctuation, so "Sample-1" and "Sample 1"
+    share a key. A key that two different metadata rows or two FASTA records
+    claim is left out of ``by_header`` altogether: handing one row to both
+    records applied the wrong observation id and let dedup delete a distinct
+    record (audit F11). Such a record simply has no metadata here.
+    """
     by_header: Dict[str, Dict[str, Any]] = {}
+    ambiguous = set()
     for item in sequence_metadata or []:
         for key in (item.get("fasta_header"), item.get("name")):
-            if key:
-                by_header.setdefault(_header_key(key), item)
+            if not key:
+                continue
+            header_key = _header_key(key)
+            existing = by_header.get(header_key)
+            if existing is None:
+                by_header[header_key] = item
+            elif existing is not item:
+                ambiguous.add(header_key)
+    record_key_counts: Dict[str, int] = {}
+    for record in records:
+        header_key = _header_key(record.get("name"))
+        record_key_counts[header_key] = record_key_counts.get(header_key, 0) + 1
+    ambiguous.update(key for key, count in record_key_counts.items() if count > 1)
+    for header_key in ambiguous:
+        by_header.pop(header_key, None)
 
     positional = (
         len(sequence_metadata or []) == len(records)
@@ -379,7 +413,9 @@ def _resolve_genbank_references(
     for index, accession in enumerate(accessions):
         if references[index] or not accession:
             continue
-        reference = resolved.get(accession) or resolved.get(accession.split(".")[0])
+        # A versioned request is answered only by that version: the bare key
+        # belongs to whichever version NCBI returned, which may be another one.
+        reference = resolved.get(accession)
         if reference:
             references[index] = reference
             filled += 1
@@ -411,9 +447,13 @@ def _normalized_with_positions(value: str):
     chars = []
     positions = []
     for index, char in enumerate(text):
-        if char.isalnum():
-            chars.append(char.lower())
-            positions.append(index)
+        # One character can lowercase to several ("İ" -> "i̇"); emit a position
+        # for each kept character so the two lists stay in step, and keep only
+        # what _header_key keeps.
+        for lowered in char.lower():
+            if lowered.isascii() and lowered.isalnum():
+                chars.append(lowered)
+                positions.append(index)
     return "".join(chars), positions
 
 
@@ -483,6 +523,12 @@ def _merge_identifier_into_name(kept_name: str, identifier: str) -> str:
     return f"{kept_name} {identifier}"
 
 
+def _concrete_base_count(sequence: str) -> int:
+    """Count unambiguous A/C/G/T bases (case-insensitive)."""
+    upper = sequence.upper()
+    return sum(upper.count(base) for base in "ACGT")
+
+
 def dedupe_by_observation(
     sequence_text: str,
     sequence_metadata: Optional[List[Dict[str, Any]]] = None,
@@ -506,7 +552,13 @@ def dedupe_by_observation(
     a Gunicorn request. The lookup is opted into by the orchestration layer --
     today only the worker, which has the time budget for it.
     """
-    sequence_metadata = list(sequence_metadata or [])
+    # Copy each row: the pass edits rows in place (query flag, merged labels,
+    # accession carry-over), and a failure part way through must leave the
+    # caller's metadata exactly as it was.
+    sequence_metadata = [
+        dict(item) if isinstance(item, dict) else item
+        for item in (sequence_metadata or [])
+    ]
     try:
         records = _parse_fasta(sequence_text)
         if len(records) < 2:
@@ -576,12 +628,18 @@ def dedupe_by_observation(
                     reference, len(indexes), MAX_GROUP_SIZE,
                 )
                 continue
-            # Longest first, so the representative left in the tree is the most
-            # complete read of the observation and the shorter trimmings are the
-            # ones removed -- never the other way round.
+            # Most informative first, so the representative left in the tree is
+            # the most complete read of the observation and the shorter
+            # trimmings are the ones removed -- never the other way round.
+            # Concrete bases (A/C/G/T) rank before raw length: N matches
+            # anything, so a run of Ns would otherwise beat the real read.
             ordered = sorted(
                 indexes,
-                key=lambda i: (-len(records[i].get("sequence") or ""), i),
+                key=lambda i: (
+                    -_concrete_base_count(records[i].get("sequence") or ""),
+                    -len(records[i].get("sequence") or ""),
+                    i,
+                ),
             )
             kept: List[int] = []
             for index in ordered:
@@ -649,6 +707,9 @@ def dedupe_by_observation(
             # A survivor with no metadata row of its own gets a minimal one
             # (a pasted record beside BLAST hits has none), or the flag would
             # be dropped with the removed record.
+            if removed_metadata is kept_metadata:
+                # Never move a flag from a row onto itself (and then pop it).
+                continue
             if removed_metadata and removed_metadata.get("blast_query") is True:
                 if not positional and not any(
                     kept_metadata is item for item in sequence_metadata
