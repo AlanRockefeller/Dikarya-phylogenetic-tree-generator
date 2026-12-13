@@ -643,6 +643,7 @@ def uniquify_fasta_identifiers(fasta_text: str) -> tuple[str, dict]:
     next_suffix: dict[str, int] = {}
     unique_records: list[tuple[str, str]] = []
     renamed = 0
+    header_map: list[tuple[str, str]] = []
 
     for header, sequence in records:
         parts = header.split(None, 1) if header.strip() else ["seq"]
@@ -658,15 +659,51 @@ def uniquify_fasta_identifiers(fasta_text: str) -> tuple[str, dict]:
             next_suffix[base_id] = suffix + 1
             renamed += 1
         used_ids.add(unique_id)
-        unique_records.append((f"{unique_id} {description}".rstrip(), sequence))
+        final_header = f"{unique_id} {description}".rstrip()
+        unique_records.append((final_header, sequence))
+        header_map.append((header, final_header))
 
     stats = {
         "input_records": len(records),
         "kept_records": len(unique_records),
         "dropped_exact_duplicates": 0,
         "renamed_due_to_duplicate_ids": renamed,
+        # (submitted header, header the tools see), one pair per kept record,
+        # so a caller can follow a flagged record through a rename.
+        "header_map": header_map,
     }
     return _format_fasta_records(unique_records), stats
+
+
+def record_blast_query_final_header(job_params: dict, header_map) -> Optional[str]:
+    """Stamp the flagged BLAST query row with the header it ends up under.
+
+    Two bare searches submit "BLAST Query" and "BLAST Query 2"; ID
+    uniquification turns the second into "BLAST_2 Query 2", which no longer
+    matches its metadata, and a first-token fallback would then pick the
+    *first* query's tip. Recording the final header beside the flag lets
+    apply_blast_query_sequence_of_interest() match exactly. Returns the header,
+    or None when there is no single flagged row or it maps ambiguously.
+    """
+    rows = [row for row in (job_params.get("sequence_metadata") or [])
+            if isinstance(row, dict) and row.get("blast_query") is True]
+    if len(rows) != 1:
+        return None
+    row = rows[0]
+    for key in ("fasta_header", "name"):
+        wanted = str(row.get(key) or "").strip()
+        if not wanted:
+            continue
+        finals = {final for original, final in (header_map or [])
+                  if original.strip() == wanted}
+        if len(finals) == 1:
+            final = finals.pop()
+            row["pipeline_fasta_header"] = final
+            return final
+        if finals:
+            break
+    row.pop("pipeline_fasta_header", None)
+    return None
 
 
 def dedupe_and_uniquify_fasta(fasta_text: str) -> tuple[str, dict]:
@@ -2182,6 +2219,7 @@ def run_phylo_job(job_params: dict) -> dict:
             else:
                 final_fasta, stats = dedupe_and_uniquify_fasta(final_fasta)
             input_raw_path.write_text(final_fasta, encoding="utf-8")
+            record_blast_query_final_header(job_params, stats.get("header_map"))
 
             logger.info(
                 "FASTA cleanup: input_records=%s kept=%s dropped_exact=%s renamed_ids=%s",

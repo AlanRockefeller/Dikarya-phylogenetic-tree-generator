@@ -633,16 +633,26 @@ def dedupe_by_observation(
             kept_index = dropped[index]["kept_index"]
             removed_metadata = metadata_for(index, records[index])
             kept_metadata = metadata_for(kept_index, records[kept_index])
-            if not removed_metadata or not kept_metadata:
-                continue
             # The BLAST query designation follows the record that represents
             # it, as the outgroup does: apply_blast_query_sequence_of_interest()
             # looks for exactly one flagged row among the survivors. The flag
             # is moved, not copied, so the copy stored with the removal does
             # not make a "rebuild including duplicates" hold two flagged rows.
-            if removed_metadata.get("blast_query") is True:
+            # A survivor with no metadata row of its own gets a minimal one
+            # (a pasted record beside BLAST hits has none), or the flag would
+            # be dropped with the removed record.
+            if removed_metadata and removed_metadata.get("blast_query") is True:
+                if not positional and not any(
+                    kept_metadata is item for item in sequence_metadata
+                ):
+                    kept_name = str(records[kept_index].get("name") or "")
+                    kept_metadata = {"name": kept_name, "fasta_header": kept_name}
+                    sequence_metadata.append(kept_metadata)
+                    by_header[_header_key(kept_name)] = kept_metadata
                 kept_metadata["blast_query"] = True
                 removed_metadata.pop("blast_query", None)
+            if not removed_metadata or not kept_metadata:
+                continue
             if not dropped[index]["reference"].startswith(ACCESSION_GROUP_PREFIX):
                 continue
             if accessions[kept_index] or not accessions[index]:

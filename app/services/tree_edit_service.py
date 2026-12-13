@@ -3267,7 +3267,11 @@ def apply_blast_query_sequence_of_interest(job_dir: Path,
             if isinstance(row, dict) and row.get("blast_query") is True]
     if len(rows) != 1:
         return None
-    wanted = [str(rows[0].get(key) or "").strip() for key in ("fasta_header", "name")]
+    # pipeline_fasta_header is the header after the worker's ID uniquification
+    # (record_blast_query_final_header()); it is the tip's real name, so it
+    # goes first and also drives the first-token fallback below.
+    wanted = [str(rows[0].get(key) or "").strip()
+              for key in ("pipeline_fasta_header", "fasta_header", "name")]
     wanted = [name for name in wanted if name]
     if not wanted:
         return None
