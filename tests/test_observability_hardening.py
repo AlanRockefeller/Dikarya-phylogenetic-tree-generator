@@ -678,7 +678,7 @@ def test_failed_request_query_keeps_tokens_and_encoded_values_redacted(tmp_path,
     assert token[8:] not in capture.text
     assert "plainkeyvalue1" not in text and "abcdef123" not in text
     assert "second" not in text and "first" not in text
-    assert "q=password=<redacted>" in lines[3]
+    assert "q=<redacted>" in lines[3]
 
 
 def test_failed_request_query_redacts_quoted_and_form_encoded_credentials():
@@ -690,10 +690,14 @@ def test_failed_request_query_redacts_quoted_and_form_encoded_credentials():
 
     for query in ("q=%22password%22%3A%22hunter2%22", "q=Bearer+hunter2secret",
                   "q=%27api_key%27%3A%27hunter2%27",
-                  "q=Bearer+hunter2secret%20password%3Dexample"):
+                  "q=Bearer+hunter2secret%20password%3Dexample",
+                  "q=%22password%22%3A%22hunter2%22+%3Credacted%3E"):
         logged = sanitize_log_text(_redacted_query(query))
         assert "hunter2" not in logged, query
-    assert sanitize_log_text(_redacted_query("q=password%3Dfirst%26second")) == "q=password=<redacted>"
+    for query in ("q=%22password%22%3A%22abc%22", "q=Bearer+abcd",
+                  "q=Bearer+abcd.efgh.ijkl.mnop"):
+        assert _redacted_query(query) == "q=<redacted>", query
+    assert sanitize_log_text(_redacted_query("q=password%3Dfirst%26second")) == "q=<redacted>"
     assert _redacted_query("q=Amanita+muscaria&sort=name") == "q=Amanita+muscaria&sort=name"
 
 

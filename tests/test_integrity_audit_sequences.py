@@ -323,7 +323,7 @@ class MapAccuracyTests(unittest.TestCase):
         self.assertIn("const INEXACT_ACCURACY_M = 10000;", js)
         self.assertIn("Number(card.accuracy_m) > INEXACT_ACCURACY_M", js)
         html = (REPO / "app" / "templates" / "job_viewer.html").read_text(encoding="utf-8")
-        self.assertIn("tree_map_view.js') }}?v=8", html)
+        self.assertIn("tree_map_view.js') }}?v=9", html)
 
 
 if __name__ == "__main__":

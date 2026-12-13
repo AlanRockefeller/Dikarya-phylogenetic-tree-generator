@@ -858,7 +858,10 @@ def resolve_tip_records(job_id: str, refs: Iterable[str],
                             card = _not_found_card(ref)
                             records[ref] = card
                             cache_write(card)
-                        elif ref not in records or records[ref].get("status") == "not_found":
+                        else:
+                            # Not reached this poll. A stale card stays on
+                            # show, but the reference stays pending so the
+                            # browser polls again and the refresh completes.
                             pending.append(ref)
             finally:
                 _release_job_lock(lock)

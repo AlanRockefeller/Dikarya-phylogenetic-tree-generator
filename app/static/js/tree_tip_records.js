@@ -166,7 +166,7 @@
             ingestNames(payload.names);
             Object.assign(state.records, payload.records || {});
             state.pending = new Set(payload.pending || []);
-            // A not_found card kept from an earlier poll is not an answer once
+            // Alan 12/13/26 - A not_found card kept from an earlier poll is not an answer once
             // its refresh has failed: drop it so the reference stays retryable.
             for (const ref of payload.unavailable || []) {
                 const kept = state.records[ref];

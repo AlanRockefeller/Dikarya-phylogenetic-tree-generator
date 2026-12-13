@@ -335,6 +335,12 @@
         const source = map && map.getSource('tips');
         if (!source) return;
         state.hoverId = null;
+        // Alan 12/13/26 - A cluster list's ids and paging offset belong to the
+        // index this setData replaces, so close it; reopening queries the new one.
+        if (state.popup && state.popupIsClusterList) {
+            state.popup.remove();
+            state.popup = null;
+        }
         source.setData({ type: 'FeatureCollection', features: state.features });
         if (fit) fitToFeatures();
     }
@@ -460,6 +466,8 @@
             box.appendChild(list);
             state.popup = new window.maplibregl.Popup({ closeButton: true, maxWidth: '320px' })
                 .setLngLat(lngLat).setDOMContent(box).addTo(map);
+            // Alan 12/13/26 - Marked so a source replacement closes it (see updateSource).
+            state.popupIsClusterList = true;
         }).catch(() => {});
     }
 

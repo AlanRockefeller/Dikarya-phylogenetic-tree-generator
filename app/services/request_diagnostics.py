@@ -160,13 +160,17 @@ def _redacted_query(query_string):
 
 
 def _hides_encoded_credential(raw_value):
-    """True when a query value carries a credential only its decoded form shows.
+    """True when a query value's decoded form carries anything the sanitizer
+    would redact.
 
     The sanitizer decodes just a few safe escapes, so a quoted field
-    (``%22password%22%3A%22x%22``) or a form-encoded scheme (``Bearer+x``) got
-    past it once values stopped being decoded. A value the sanitizer already
-    redacts as sent is left to it, so ``password%3Da%26b`` is still consumed
-    whole rather than split at the decoded "&".
+    (``%22password%22%3A%22x%22``) or a form-encoded scheme (``Bearer+x``)
+    would get past it if the value were logged as sent. Any redaction in the
+    decoded form therefore withholds the WHOLE value: partial comparisons
+    (which part the raw pass already caught) proved easy to bypass with short
+    secrets or a submitted ``<redacted>`` marker. Redacting the whole value
+    also covers ``password%3Da%26b``, whose decoded "&" would otherwise split
+    the credential.
     """
     from urllib.parse import unquote_plus
 
@@ -175,25 +179,8 @@ def _hides_encoded_credential(raw_value):
     if not raw_value:
         return False
     decoded = unquote_plus(raw_value)
-    if "<redacted" in decoded:
-        return False
-    if "<redacted" not in sanitize_log_text(decoded, 2 * len(decoded) + 64):
-        return False
-    # The decoded form hides a credential. Leave the value to the sanitizer
-    # only when it redacts every credential the decoded form shows: compare
-    # what survives redaction on each side, so one credential the raw form
-    # catches cannot shield a second one only decoding reveals.
-    raw_sanitized = unquote_plus(sanitize_log_text(raw_value, 2 * len(raw_value) + 64))
-    return _unredacted_tokens(raw_sanitized) - _unredacted_tokens(
-        sanitize_log_text(decoded, 2 * len(decoded) + 64)
-    ) != set()
-
-
-def _unredacted_tokens(text):
-    """Word-like tokens of ``text`` outside any ``<redacted...>`` marker."""
-    import re
-
-    return set(re.findall(r"[A-Za-z0-9_\-]{6,}", re.sub(r"<redacted[^>]*>", " ", text)))
+    sanitized = sanitize_log_text(decoded, 2 * len(decoded) + 64)
+    return sanitized.count("<redacted") > decoded.count("<redacted")
 
 
 def _response_error_message(response):
