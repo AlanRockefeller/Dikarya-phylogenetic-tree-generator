@@ -577,7 +577,15 @@ def _running_ahead(conn, queue_name: str) -> Dict[str, Any]:
     result: Dict[str, Any] = {"running": None, "running_since": None}
     try:
         registry = StartedJobRegistry(queue_name, connection=conn)
-        ids = registry.get_job_ids()
+        # Read-only on purpose: get_job_ids() defaults to cleanup=True, which
+        # in RQ 2.x handles expired executions (failure callbacks, retries)
+        # from inside a Gunicorn status poll. Entries whose expiry score has
+        # passed are skipped instead, leaving that cleanup to the workers.
+        import time as _time
+        ids = sorted({
+            registry.parse_job_id(entry)
+            for entry in conn.zrangebyscore(registry.key, _time.time(), "+inf")
+        })
         # A registry entry whose job hash has expired is not running anything.
         jobs = [job for job in RqJob.fetch_many(ids, connection=conn) if job]
         result["running"] = len(jobs)
