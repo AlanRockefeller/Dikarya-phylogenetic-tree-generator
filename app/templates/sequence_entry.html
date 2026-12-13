@@ -3081,6 +3081,8 @@
         selectedQueueOutgroup = '';
         // A MycoMap BLAST's deferred NCBI hits must not refill the cleared queue.
         mycomapNcbiCollection++;
+        // Alan 12/12/26 - Nor may its MycoMap result URL describe whatever is queued next.
+        lastMycomapBlastUrl = '';
         updateQueueDisplay();
     }
 
@@ -3637,6 +3639,23 @@
             markBlastQueryInQueue(text, source, queryRecord);
             const warnings = Array.isArray(data.warnings)
                 ? data.warnings.filter(warning => typeof warning === 'string') : [];
+            // Alan 12/12/26 - A searched accession that is neither among the hits nor
+            // fetchable from GenBank is not in the tree; say so and keep the input.
+            const queryAccession = blastQueryAccession(text, source);
+            const queryMissing = !queryRecord && !!queryAccession
+                && !sequenceQueue.some(seq => sameGenBankAccession(queryAccession, recordAccessionWord(seq)));
+            if (queryMissing) {
+                warnings.push(`The searched accession ${queryAccession} could not be fetched from GenBank, ` +
+                    'so it is not in the queue and no sequence of interest is set. Check it and search again.');
+            }
+            // Alan 12/12/26 - A newer MycoMap search takes over the queue: a previous
+            // search's NCBI half still being collected must not land under this one.
+            if (source === 'mycomap_blast' && mycomapNcbiPendingCollection
+                && !(!projects.length && data.ncbi_pending && data.ncbi_result_id)) {
+                mycomapNcbiCollection++;
+                mycomapNcbiPendingCollection = 0;
+                warnings.push('The previous MycoMap search\'s NCBI results will no longer be added; run it again to collect them.');
+            }
             // Alan 12/10/26 - A type search that finds nothing says how to widen it.
             if (typeOnly && !(data.sequences || []).length) {
                 warnings.push(`No type sequences at ${minIdentity}% identity or more; try a lower Min Identity.`);
@@ -3657,9 +3676,9 @@
             }
 
             // Preserve anything typed during the search, and keep both inputs
-            // available for a retry when the search fails.
-            if (config.input.value.trim() === text) config.input.value = '';
-            if (pasteText !== null && sequenceTextInput.value === pasteText) {
+            // available for a retry when the search fails or its query is missing.
+            if (!queryMissing && config.input.value.trim() === text) config.input.value = '';
+            if (!queryMissing && pasteText !== null && sequenceTextInput.value === pasteText) {
                 sequenceTextInput.value = '';
             }
         } catch (e) {
@@ -3678,14 +3697,29 @@
     // has one, "BLAST Query" for a bare sequence, and the GenBank record for an
     // accession (unless the search already returned that accession as a hit).
     // Returns null when there is nothing to add; a failed lookup never fails the search.
+    // Alan 12/12/26 - A version the user typed (OR807397.1) names that version only;
+    // an unversioned accession matches any version of it.
+    function sameGenBankAccession(requested, candidate) {
+        const wanted = String(requested || '').trim().toUpperCase();
+        const found = String(candidate || '').trim().toUpperCase();
+        if (!wanted || !found) return false;
+        return /\.\d+$/.test(wanted) ? found === wanted : found.replace(/\.\d+$/, '') === wanted;
+    }
+    function recordAccessionWord(record) {
+        return String(record?.name || '').trim().split(/\s+/)[0];
+    }
+    // The accession a BLAST query names, or null for a sequence query.
+    function blastQueryAccession(text, source) {
+        const pasted = pasteBlastQuery(text, source);
+        return pasted && !pasted.startsWith('>') && isGenBankAccession(pasted) ? pasted : null;
+    }
+
     async function blastQueryRecord(text, source, hits) {
         const pasted = pasteBlastQuery(text, source);
         if (!pasted) return null;
         if (!pasted.startsWith('>') && isGenBankAccession(pasted)) {
-            const bare = acc => String(acc || '').toUpperCase().replace(/\.\d+$/, '');
-            const accession = bare(pasted);
             const alreadyHit = (Array.isArray(hits) ? hits : []).some(hit =>
-                bare(String(hit?.name || '').trim().split(/\s+/)[0]) === accession);
+                sameGenBankAccession(pasted, recordAccessionWord(hit)));
             if (alreadyHit) return null;
             try {
                 const csrfToken = document.querySelector('meta[name="csrf-token"]').getAttribute('content');
@@ -3736,12 +3770,14 @@
                 || sequenceQueue.find(sameSequence)
                 || sequenceQueue.find(seq => seq.name === queryRecord.name);
         } else if (pasted && !pasted.startsWith('>') && isGenBankAccession(pasted)) {
-            const bare = acc => String(acc || '').toUpperCase().replace(/\.\d+$/, '');
-            const accession = bare(pasted);
-            target = sequenceQueue.find(seq =>
-                bare(String(seq.name || '').trim().split(/\s+/)[0]) === accession);
+            target = sequenceQueue.find(seq => sameGenBankAccession(pasted, recordAccessionWord(seq)));
         }
-        if (!target) return;
+        // Alan 12/12/26 - The query is not in the queue (its GenBank record could not be
+        // fetched): an older search's flag would make the wrong tip the sequence of interest.
+        if (!target) {
+            sequenceQueue.forEach(seq => { delete seq.blast_query; });
+            return;
+        }
         sequenceQueue.forEach(seq => { if (seq !== target) delete seq.blast_query; });
         target.blast_query = true;
     }
@@ -3843,6 +3879,14 @@
             if (!sequence) {
                 const words = trimmed.slice(1).trim().split(/\s+/);
                 const last = words.pop() || '';
+                // Alan 12/12/26 - Same one-reading rule as the server's automatic repair:
+                // a '>' left in the name is several records flattened onto one line, and
+                // DNA just before the last word is a sequence pasted in blocks (or a short
+                // name word); neither says what the query is, so offer no BLAST.
+                if (words.some(word => word.includes('>'))
+                    || (words.length && /^[ACGTURYSWKMBDHVN?-]+$/i.test(words[words.length - 1]))) {
+                    return null;
+                }
                 if (words.length && last.length >= 30 && /^[ACGTURYSWKMBDHVN]+$/i.test(last)) {
                     sequence = last;
                     const query = `>${words.join(' ')}\n${last}`;
@@ -3851,6 +3895,10 @@
                     return last.length >= minLength && last.length <= maxLength ? query : null;
                 }
             }
+        } else if (/\n\s*\n/.test(trimmed)) {
+            // Alan 12/12/26 - Header-less DNA blocks separated by blank lines could be
+            // several sequences; the server's lone-sequence repair refuses them too.
+            return null;
         }
         const collapsed = sequence.replace(/\s+/g, '');
         const minLength = source === 'mycomap_blast' ? 50 : 20;
@@ -4343,7 +4391,11 @@
     // Alan 6/26/26 - Preserve MycoMap import filter diagnostics so tree Generation Details can explain excluded records.
     let importFilterDetails = {};
     function getMycomapBlastUrlForPayload() {
-        return sequenceQueue.some(seq => seq && seq.source === 'mycomap') ? lastMycomapBlastUrl : '';
+        // Alan 12/12/26 - Project BLAST hits are source 'mycomap' too but come from no
+        // MycoMap.org result, so they alone never carry a result URL (the server would
+        // schedule an NCBI follow-up against it).
+        return sequenceQueue.some(seq => seq && seq.source === 'mycomap' && !seq.mycomap_project)
+            ? lastMycomapBlastUrl : '';
     }
     function getInaturalistSourceUrlForPayload() {
         const urls = [...new Set(sequenceQueue
@@ -4454,12 +4506,21 @@
     let mycomapHitCountsPromise = null;
     let mycomapHitCountsTimer = null;
     const mycomapHitCountsEdited = new Set();
+    // Alan 12/12/26 - The link the edits above were made for. Edits are forgotten only
+    // when the link changes, not when its lookup starts: a count typed during the
+    // 500 ms debounce, or before Fetch starts the lookup early, is the user's to keep.
+    let mycomapHitCountsEditedUrl = '';
+    function forgetMycomapHitCountEditsUnless(url) {
+        if (url === mycomapHitCountsEditedUrl) return;
+        mycomapHitCountsEditedUrl = url;
+        mycomapHitCountsEdited.clear();
+    }
     [mycomapRefreshLocalLimitInput, mycomapRefreshNcbiLimitInput].forEach(input =>
         input?.addEventListener('input', () => mycomapHitCountsEdited.add(input)));
     function prefillMycomapHitCounts(url) {
         if (!url || url === mycomapHitCountsUrl) return mycomapHitCountsPromise;
         mycomapHitCountsUrl = url;
-        mycomapHitCountsEdited.clear();
+        forgetMycomapHitCountEditsUnless(url);
         const csrfToken = document.querySelector('meta[name="csrf-token"]')?.getAttribute('content') || '';
         mycomapHitCountsPromise = fetch('/api/mycomap/hit-counts', {
             method: 'POST',
@@ -4492,6 +4553,7 @@
     function scheduleMycomapHitCounts() {
         clearTimeout(mycomapHitCountsTimer);
         const url = normalizeMycomapUrl(mycomapUrlInput.value.trim()).url;
+        forgetMycomapHitCountEditsUnless(url);
         if (url !== mycomapHitCountsUrl) {
             // A note about the previous link no longer describes the boxes; forget
             // its lookup so returning to it asks again.
@@ -4914,7 +4976,10 @@
                 }
                 return {
                     warnings: result.warnings || [],
-                    refreshedSources: Array.isArray(result.refreshed_sources) ? result.refreshed_sources : null
+                    refreshedSources: Array.isArray(result.refreshed_sources) ? result.refreshed_sources : null,
+                    // Alan 12/12/26 - The BLAST an older-style link resolved to, so the import
+                    // reads (and the job records) the search that was refreshed.
+                    resolvedUrl: typeof startData.resolved_url === 'string' ? startData.resolved_url.trim() : ''
                 };
             }
             if (statusData.status === 'failed' || statusData.status === 'error') {
@@ -5015,11 +5080,17 @@
 
         let refreshWarnings = [];
         let refreshSummary = '';
+        // Alan 12/12/26 - What is imported and stored: the refreshed BLAST when the refresh
+        // resolved an older-style link, so /api/mycomap cannot resolve it to another search.
+        let importUrl = url;
         if (mycomapRefreshBlastCheckbox?.checked || mycomapRebuildNcbiCheckbox?.checked) {
             try {
                 const refreshResult = await refreshMycomapBlastBeforeImport(url);
                 refreshWarnings = refreshResult.warnings;
                 refreshSummary = describeMycomapRefresh(refreshResult.refreshedSources);
+                if (refreshResult.resolvedUrl && isValidMycomapUrl(refreshResult.resolvedUrl)) {
+                    importUrl = refreshResult.resolvedUrl;
+                }
             } catch (e) {
                 if (e && e.mycomapStopped) {
                     showStatus(e.message, 'info', 10000);
@@ -5044,7 +5115,7 @@
                     'X-CSRFToken': csrfToken
                 },
                 body: JSON.stringify({
-                    url: url,
+                    url: importUrl,
                     include_ncbi: includeNcbi,
                     include_local: includeLocal,
                     // Alan 7/10/26 - Send the opt-in local FASTA filter policy with each MycoMap import.
@@ -5089,7 +5160,7 @@
             }
             showStatus(statusMsg, refreshWarnings.length ? 'warning' : 'success', refreshSummary || refreshWarnings.length ? 10000 : 5000);
 
-            lastMycomapBlastUrl = url;
+            lastMycomapBlastUrl = importUrl;
             mergeImportFilterDetails(data.import_filter_details);
             mycomapUrlInput.value = '';
             checkMycomapState();
