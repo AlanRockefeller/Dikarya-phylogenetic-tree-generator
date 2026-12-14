@@ -13103,6 +13103,10 @@
       // Alan 12/13/26 - A zero-depth tree has nothing to measure, so it draws no axis.
       this.draw_scale_bar = this.options["show-scale"] && this.do_scaling && this._extents[1][1] > 0;
 
+      // Alan 12/14/26 - Pixels per unit of branch length in the radial layout, set where the
+      // nodes are placed so the radial scale bar below is built from the same number.
+      let radial_px_per_unit = null;
+
       // this is a hack so that phylotree.pad_height would return ruler spacing
       this.offsets[1] = Math.max(
         this.font_size,
@@ -13233,6 +13237,10 @@
           this.radius *= scaler;
         }
 
+        // Alan 12/14/26 - d.radius is d.y * scales[1] / size[1] (above) and cartesianToPolar
+        // multiplies it by this.radius. Read size[1] here: it is replaced after the loop.
+        radial_px_per_unit = (this.radius * this.scales[1]) / this.size[1];
+
         this.phylotree.nodes.each(d => {
           cartesianToPolar(
             d,
@@ -13341,17 +13349,21 @@
         let domain_limit, range_limit;
 
         if (this.radial()) {
+          // Alan 12/14/26 - The radial bar assumed radius / extent pixels per unit, but the
+          // branches are drawn at radius * scales[1] / size[1] (label width and offsets come
+          // out of scales[1]), so the bar read 4-16% long. Use the drawn scale; keep the old
+          // expression only if that is not a usable number.
+          if (!(radial_px_per_unit > 0 && Number.isFinite(radial_px_per_unit))) {
+            radial_px_per_unit = this.radius / this._extents[1][1];
+          }
+
           range_limit = Math.min(this.radius / 5, 50);
           domain_limit = Math.pow(
             10,
-            Math.ceil(
-              Math.log((this._extents[1][1] * range_limit) / this.radius) /
-                Math.log(10)
-            )
+            Math.ceil(Math.log(range_limit / radial_px_per_unit) / Math.log(10))
           );
-          
 
-          range_limit = domain_limit * (this.radius / this._extents[1][1]);
+          range_limit = domain_limit * radial_px_per_unit;
 
           if (range_limit < 30) {
             let stretch = Math.ceil(30 / range_limit);
