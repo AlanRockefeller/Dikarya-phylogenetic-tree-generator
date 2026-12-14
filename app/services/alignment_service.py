@@ -410,6 +410,47 @@ def _append_filtered_log(log_file: Path, cmd, stderr: str, returncode: int) -> N
         )
 
 
+# MAFFT cuts every header line it writes at 255 characters (">" included), and
+# its "_R_" marker counts against that, so a long GenBank definition line comes
+# back as ">_R_<first 251 characters>". Matching on the exact header missed
+# those flips: in job o9u8 three SSU-ITS-LSU records went unrecognised, which
+# also put forward records into the k-mer veto's "unflipped" reference pool,
+# and the realignment left five rows backwards against the other 63.
+MAFFT_TRUNCATED_HEADER_MIN = 200
+
+
+def _fasta_header_order(text: str) -> list:
+    """Header lines of FASTA text, in order, without the ">"."""
+    return [line[1:].strip() for line in text.splitlines() if line.startswith(">")]
+
+
+def _mafft_direction_marks(input_order: list, output_order: list):
+    """Pair MAFFT's output headers with the input record each one came from.
+
+    MAFFT keeps the input order (Dikarya never passes --reorder), so record i
+    of the output is record i of the input; the header text only confirms the
+    pairing. Returns ``[(input_header, flipped), ...]`` in order, or ``None``
+    when the two lists do not line up, so callers fall back to exact matching
+    rather than guess.
+    """
+    if len(input_order) != len(output_order):
+        return None
+    marks = []
+    for original, emitted in zip(input_order, output_order):
+        if emitted == original:
+            marks.append((original, False))
+            continue
+        flipped = emitted.startswith("_R_")
+        name = emitted[3:] if flipped else emitted
+        if name == original or (
+            len(emitted) >= MAFFT_TRUNCATED_HEADER_MIN and original.startswith(name)
+        ):
+            marks.append((original, flipped))
+            continue
+        return None
+    return marks
+
+
 def _restore_mafft_direction_headers(
     input_fasta: Path,
     output_fasta: Path,
@@ -427,22 +468,31 @@ def _restore_mafft_direction_headers(
     re-check the call and report it: the count is logged as a degradation and
     surfaced to the user.
     """
-    input_headers = {
-        line[1:].strip()
-        for line in input_fasta.read_text(encoding="utf-8", errors="replace").splitlines()
-        if line.startswith(">")
-    }
+    input_order = _fasta_header_order(
+        input_fasta.read_text(encoding="utf-8", errors="replace")
+    )
+    input_headers = set(input_order)
     output_lines = output_fasta.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
+    header_indexes = [i for i, line in enumerate(output_lines) if line.startswith(">")]
+    marks = _mafft_direction_marks(
+        input_order, [output_lines[i][1:].strip() for i in header_indexes]
+    )
     restored = set()
 
-    for index, line in enumerate(output_lines):
+    for position, index in enumerate(header_indexes):
+        line = output_lines[index]
         header_line = line.rstrip("\r\n")
-        if not header_line.startswith(">_R_"):
-            continue
-
-        restored_header = header_line[4:]
-        if restored_header not in input_headers:
-            continue
+        if marks is not None:
+            # Positional: also recovers a flip whose header MAFFT truncated.
+            restored_header, flipped = marks[position]
+            if not flipped:
+                continue
+        else:
+            if not header_line.startswith(">_R_"):
+                continue
+            restored_header = header_line[4:]
+            if restored_header not in input_headers:
+                continue
 
         newline = line[len(header_line):]
         output_lines[index] = f">{restored_header}{newline}"
@@ -455,14 +505,21 @@ def _restore_mafft_direction_headers(
     return restored
 
 
-def _flipped_headers_from_mafft(aligned_text: str, input_headers: set) -> set:
+def _flipped_headers_from_mafft(aligned_text: str, input_headers,
+                                input_order: Optional[list] = None) -> set:
     """Headers MAFFT marked with ``_R_``, restricted to ones we actually sent.
 
     Split out from the rewrite so the marker parsing is testable on its own and
     so a mangled header can never cause a record to be flipped by accident: a
     ``_R_`` line that does not correspond to a real input header is ignored,
-    exactly as in _restore_mafft_direction_headers.
+    exactly as in _restore_mafft_direction_headers. Given ``input_order`` (the
+    headers in the order MAFFT read them), records are paired by position
+    first, which also recovers a flip whose header MAFFT truncated.
     """
+    if input_order is not None:
+        marks = _mafft_direction_marks(input_order, _fasta_header_order(aligned_text))
+        if marks is not None:
+            return {header for header, flipped in marks if flipped}
     flipped = set()
     for line in aligned_text.splitlines():
         if not line.startswith(">_R_"):
@@ -508,7 +565,12 @@ def _motif_within(seq: str, motif: str, max_mm: int) -> bool:
 
 
 def _direction_anchor_index(blocks: list) -> int:
-    """Index of the first record ORIENT confidently calls forward, or 0.
+    """Index of the first record ORIENT confidently calls forward, or 0."""
+    return _direction_anchor_choice(blocks) or 0
+
+
+def _direction_anchor_choice(blocks: list) -> Optional[int]:
+    """Index of the first record ORIENT confidently calls forward, or None.
 
     MAFFT's direction check keeps the FIRST record's direction and turns every
     other record to match it. A job whose first record is reversed and that
@@ -552,22 +614,26 @@ def _direction_anchor_index(blocks: list) -> int:
                     and fwd.best.mism <= CORE_MAX_MM
                     and not any(hit.mism <= CORE_MAX_MM for hit in rev.hits)):
                 fallback = index
-    return fallback or 0
+    return fallback
 
 
 def _write_direction_anchored_input(input_fasta: Path, logger):
     """Copy ``input_fasta`` with a confidently forward record moved to the front.
 
-    Returns ``(path, index)``: the scratch copy and the original position of
-    the moved record, or ``(input_fasta, 0)`` when the first record already is
-    one or no record qualifies, so nothing changes for the ordinary job. The
-    caller runs MAFFT on the copy, deletes it, and -- where row order matters
-    -- moves output record 0 back with _restore_direction_anchor_order.
+    Returns ``(path, index, anchored)``: the scratch copy and the original
+    position of the moved record, or ``(input_fasta, 0, ...)`` when the first
+    record already is one or no record qualifies, so nothing changes for the
+    ordinary job. ``anchored`` is False only when no record qualified, i.e.
+    MAFFT's frame rests on a first record nobody vouched for (see
+    _prefer_forward_frame). The caller runs MAFFT on the copy, deletes it,
+    and -- where row order matters -- moves output record 0 back with
+    _restore_direction_anchor_order.
     """
     blocks = _fasta_blocks(input_fasta.read_text(encoding="utf-8", errors="replace"))
-    index = _direction_anchor_index(blocks) if len(blocks) > 1 else 0
+    choice = _direction_anchor_choice(blocks) if len(blocks) > 1 else None
+    index = choice or 0
     if index == 0:
-        return input_fasta, 0
+        return input_fasta, 0, choice is not None
     anchored = input_fasta.parent / f"{input_fasta.stem}.direction_anchor.fasta"
     anchored.write_text(
         "".join([blocks[index]] + blocks[:index] + blocks[index + 1:]), encoding="utf-8"
@@ -576,7 +642,50 @@ def _write_direction_anchored_input(input_fasta: Path, logger):
         "event=alignment.direction_anchor record=%s of %s moved first for MAFFT's direction check",
         index + 1, len(blocks),
     )
-    return anchored, index
+    return anchored, index, True
+
+
+def _prefer_forward_frame(records_or_none, flipped: set, total: int, logger) -> set:
+    """Flip set to use when MAFFT's frame rested on an unvouched first record.
+
+    With no anchor, MAFFT turns everything to match record 1. When that record
+    is itself reversed (job o9u8: an LR5 read first in an LSU dataset ORIENT
+    has no motifs for), MAFFT flips the majority -- 66 of 68 there -- and the
+    whole alignment comes out reverse-complemented. The rows still agree with
+    one another, so the tree is unaffected, but the viewer and every download
+    show reversed sequences. Flipping the complement instead gives the same
+    relative orientation in the majority's frame. Returns the complement when
+    MAFFT flipped more than half the records, otherwise ``flipped`` unchanged.
+    """
+    if not flipped or len(flipped) * 2 <= total:
+        return flipped
+    headers = [header for header, _ in records_or_none]
+    if len(set(headers)) != len(headers):
+        return flipped  # duplicate names: the complement is not well defined
+    complement = set(headers) - flipped
+    logger.info(
+        "event=alignment.direction_frame_inverted MAFFT flipped %s of %s records "
+        "with no confident forward anchor; using the majority's frame (%s flipped)",
+        len(flipped), total, len(complement),
+    )
+    return complement
+
+
+def _invert_alignment_frame(output_fasta: Path) -> list:
+    """Reverse-complement every row of an alignment in place.
+
+    Every row turns together, so column correspondence is kept (the columns
+    simply run in the opposite order). Returns the records written.
+    """
+    from app.services.orientation_service import fasta_reader, format_fasta, revcomp
+
+    records = fasta_reader(output_fasta.read_text(encoding="utf-8", errors="replace"))
+    inverted = [(header, revcomp(seq)) for header, seq in records]
+    output_fasta.write_text(
+        "\n".join(format_fasta(header, seq) for header, seq in inverted) + "\n",
+        encoding="utf-8",
+    )
+    return inverted
 
 
 def _restore_direction_anchor_order(output_fasta: Path, index: int) -> None:
@@ -727,9 +836,13 @@ def fix_direction_with_mafft(
         return 0
 
     threads = _get_thread_count()
-    # Only the _R_ markers are read back, by header, so the anchored copy's
-    # row order never needs restoring here.
-    mafft_input, _ = _write_direction_anchored_input(input_fasta, logger)
+    # Only the _R_ markers are read back, so the anchored copy's row order
+    # never needs restoring here; it is recorded so they can be paired by
+    # position (see _mafft_direction_marks).
+    mafft_input, _, anchored = _write_direction_anchored_input(input_fasta, logger)
+    mafft_input_order = _fasta_header_order(
+        mafft_input.read_text(encoding="utf-8", errors="replace")
+    )
     cmd = [
         config.MAFFT_BINARY, "--thread", str(threads),
         "--adjustdirectionaccurately",
@@ -785,7 +898,9 @@ def fix_direction_with_mafft(
         return 0
 
     input_headers = {header for header, _ in records}
-    flipped = _flipped_headers_from_mafft(stdout, input_headers)
+    flipped = _flipped_headers_from_mafft(stdout, input_headers, mafft_input_order)
+    if not anchored:
+        flipped = _prefer_forward_frame(records, flipped, len(records), logger)
     if not flipped:
         return 0
 
@@ -945,9 +1060,9 @@ def _run_mafft(
     # MAFFT turns every record to match the first one, so give its direction
     # check a confidently forward record to start from (see
     # _direction_anchor_index). The output's row order is put back below.
-    mafft_input, anchor_index = (
+    mafft_input, anchor_index, anchored = (
         _write_direction_anchored_input(input_fasta, logger)
-        if direction_flag else (input_fasta, 0)
+        if direction_flag else (input_fasta, 0, True)
     )
     cmd.append(str(mafft_input))
 
@@ -1045,6 +1160,16 @@ def _run_mafft(
         reversed_headers = _restore_mafft_direction_headers(
             input_fasta, output_fasta, logger
         )
+        if reversed_headers and not anchored:
+            from app.services.orientation_service import fasta_reader
+
+            aligned = fasta_reader(output_fasta.read_text(encoding="utf-8", errors="replace"))
+            preferred = _prefer_forward_frame(
+                aligned, reversed_headers, len(aligned), logger
+            )
+            if preferred is not reversed_headers:
+                _invert_alignment_frame(output_fasta)
+                reversed_headers = preferred
     finally:
         if mafft_input != input_fasta:
             mafft_input.unlink(missing_ok=True)
