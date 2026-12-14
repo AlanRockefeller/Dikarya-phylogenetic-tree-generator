@@ -183,6 +183,85 @@ class RemovalRecheckIsDurable(unittest.TestCase):
             self.assertEqual(refresh.read_pending_rechecks(), set())
             self.assertEqual(self._run_genbank(unanswered=False), [])
 
+    def test_unreadable_queue_is_an_error_not_an_empty_queue(self):
+        from unittest import mock
+        from app.services import type_specimen_service as tss
+        with TemporaryDirectory() as d, mock.patch.object(tss, "DATA_DIR", Path(d)):
+            self.assertEqual(refresh.read_pending_rechecks(), set())
+            path = Path(d) / refresh.RECHECK_PENDING_NAME
+            for broken in ('["AF353566"', '{"AF353566": 1}'):
+                path.write_text(broken, encoding="utf-8")
+                with self.assertRaises(RuntimeError):
+                    refresh.update_pending_rechecks(add={"MK0000001"})
+                self.assertEqual(path.read_text(encoding="utf-8"), broken)
+
+    def test_an_overlapping_runs_additions_survive(self):
+        from unittest import mock
+        from app.services import blast_service
+        from app.services import type_specimen_service as tss
+
+        def fetch(batch, unchecked=None):
+            # Another refresh queues an accession while this one is asking NCBI.
+            refresh.update_pending_rechecks(add={"MK0000001"})
+            return []
+
+        args = type("Args", (), {"since_days": 0, "max_accessions": 0, "dry_run": False,
+                                 "recheck_accessions": ""})()
+        with TemporaryDirectory() as d, mock.patch.object(tss, "DATA_DIR", Path(d)), \
+                mock.patch.object(refresh, "candidate_accessions", lambda since_days: (set(), 0)), \
+                mock.patch.object(blast_service, "_fetch_genbank_xml_batch", fetch), \
+                contextlib.redirect_stdout(io.StringIO()):
+            refresh.write_pending_rechecks({"AF353566"})
+            refresh.run_genbank(args)
+            self.assertEqual(refresh.read_pending_rechecks(), {"MK0000001"})
+
+    def test_a_type_answer_that_was_not_stored_stays_queued(self):
+        from unittest import mock
+        from app.services import blast_service
+        from app.services import type_specimen_service as tss
+        record = {"accession": "AF353566"}
+        args = type("Args", (), {"since_days": 0, "max_accessions": 0, "dry_run": False,
+                                 "recheck_accessions": ""})()
+        with TemporaryDirectory() as d, mock.patch.object(tss, "DATA_DIR", Path(d)), \
+                mock.patch.object(refresh, "candidate_accessions", lambda since_days: (set(), 0)), \
+                mock.patch.object(blast_service, "_fetch_genbank_xml_batch",
+                                  lambda batch, unchecked=None: ["<xml/>"]), \
+                mock.patch.object(blast_service, "_parse_genbank_xml",
+                                  lambda document: {"by_acc": {"AF353566": record}}), \
+                mock.patch.object(tss, "genbank_type_entry",
+                                  lambda r: {"accession": "AF353566", "status": "holotype"}), \
+                mock.patch.object(tss, "remember_genbank_records", lambda *a, **k: 0), \
+                contextlib.redirect_stdout(io.StringIO()):
+            refresh.write_pending_rechecks({"AF353566"})
+            refresh.run_genbank(args)
+            self.assertEqual(refresh.read_pending_rechecks(), {"AF353566"})
+
+    def test_removals_are_queued_before_the_snapshot_is_replaced(self):
+        from unittest import mock
+        from app.services import type_specimen_service as tss
+        old = {"AF353566": {"status": "holotype"}, "MK0000001": {"status": "holotype"}}
+        new = {"MK0000001": {"status": "holotype"}}
+        real_write = refresh.write_atomically
+
+        def write(path, text):
+            if path.name == tss.MYCOMAP_SNAPSHOT_NAME:
+                raise OSError("disk full")
+            real_write(path, text)
+
+        args = type("Args", (), {"dry_run": False, "force": True})()
+        with TemporaryDirectory() as d, mock.patch.object(tss, "DATA_DIR", Path(d)), \
+                mock.patch.object(refresh, "download_mycomap", lambda: []), \
+                mock.patch.object(refresh, "build_snapshot", lambda rows: (
+                    dict(new), {"not_an_accession": 0, "not_type_material": 0})), \
+                mock.patch.object(tss, "mycomap_index", lambda: old), \
+                mock.patch.object(refresh, "rescue_undecided_types", lambda a, b: {}), \
+                mock.patch.object(refresh, "write_atomically", write), \
+                contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(OSError):
+                refresh.run_mycomap(args)
+            self.assertEqual(args.mycomap_removed, ["AF353566"])
+            self.assertEqual(refresh.read_pending_rechecks(), {"AF353566"})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -47,6 +47,8 @@ API notes, including why the paging sorts by accession and sends a User-Agent,
 are in mycomap.org.type.specimen.api.txt at the repository root.
 """
 import argparse
+import contextlib
+import fcntl
 import json
 import os
 import re
@@ -258,17 +260,49 @@ RECHECK_PENDING_NAME = "genbank_recheck_pending.json"
 
 
 def read_pending_rechecks():
+    """The queued accessions; empty only when the file does not exist.
+
+    A file that is there but cannot be read or parsed raises instead: read as
+    empty, the next update would replace it and lose what it held.
+    """
+    path = tss.DATA_DIR / RECHECK_PENDING_NAME
     try:
-        data = json.loads((tss.DATA_DIR / RECHECK_PENDING_NAME).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
         return set()
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"{path} cannot be read ({exc}); fix or delete it") from exc
     if not isinstance(data, list):
-        return set()
+        raise RuntimeError(f"{path} does not hold a list of accessions; fix or delete it")
     return {acc for acc in (tss.accession_root(str(item)) for item in data) if acc}
 
 
 def write_pending_rechecks(accessions):
     write_atomically(tss.DATA_DIR / RECHECK_PENDING_NAME, json.dumps(sorted(accessions)))
+
+
+@contextlib.contextmanager
+def _pending_rechecks_locked():
+    path = tss.DATA_DIR / f"{RECHECK_PENDING_NAME}.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+
+
+def update_pending_rechecks(add=(), remove=()):
+    """Add to and remove from the queue; returns what it holds afterwards.
+
+    A read-modify-write under a lock, never a replacement: a manual refresh can
+    overlap the weekly one, and a run that wrote back the set it read at its
+    start would delete what the other queued in the meantime.
+    """
+    with _pending_rechecks_locked():
+        current = read_pending_rechecks()
+        updated = (current | set(add)) - set(remove)
+        if updated != current:
+            write_pending_rechecks(updated)
+    return updated
 
 
 def run_mycomap(args):
@@ -300,20 +334,23 @@ def run_mycomap(args):
         "rows": len(rows),
         "records": records,
     }
-    write_atomically(path, json.dumps(payload, ensure_ascii=False, sort_keys=True))
-    log(f"mycomap: wrote {path} ({len(records)} accessions, previously {previous})")
-    removed = report_mycomap_changes(old_records, records, len(rows), genbank_types)
     # Alan 12/14/26 - The 2026-12-14 run dropped 11 accessions that are real
     # types: MycoMap.org's new type classifier filed GenBank records whose
     # /type_material qualifier reads "holotype of ..." as "no_evidence", and
     # the list now returns typeStatus=type only. The genbank pass asks NCBI
     # about every accession dropped here, so one that GenBank itself calls
-    # type material stays marked whatever MycoMap's list says. Recorded on
-    # disk as well: the snapshot is already replaced, so a later run cannot
-    # see these removals again.
-    args.mycomap_removed = [acc for acc in removed if acc not in genbank_types]
+    # type material stays marked whatever MycoMap's list says. Queued on disk
+    # as well, and before the snapshot is replaced: once it is, no later run
+    # can see these removals again, so a failure to queue them stops the pass
+    # with the old snapshot still in place.
+    args.mycomap_removed = sorted(
+        acc for acc in set(old_records) - set(records) if acc not in genbank_types
+    )
     if args.mycomap_removed:
-        write_pending_rechecks(read_pending_rechecks() | set(args.mycomap_removed))
+        update_pending_rechecks(add=args.mycomap_removed)
+    write_atomically(path, json.dumps(payload, ensure_ascii=False, sort_keys=True))
+    log(f"mycomap: wrote {path} ({len(records)} accessions, previously {previous})")
+    report_mycomap_changes(old_records, records, len(rows), genbank_types)
 
 
 def report_mycomap_changes(old_records, records, rows, genbank_types):
@@ -432,7 +469,7 @@ def run_genbank(args):
         if pending and not args.dry_run:
             # Nothing left to ask: every pending accession is a known type or
             # back on MycoMap's list.
-            write_pending_rechecks(set())
+            update_pending_rechecks(remove=pending)
         return
 
     found = written = missing = unanswered = 0
@@ -467,12 +504,19 @@ def run_genbank(args):
         log(f"genbank: {min(start + GENBANK_BATCH, len(todo))}/{len(todo)} fetched, {found} types so far")
     log(f"genbank: done, {found} type accessions found, {written} negative answers recorded, "
         f"{missing} accessions NCBI returned no record for")
-    # A dropped accession stays pending until NCBI answers for it.
-    if recheck_unanswered != pending:
-        write_pending_rechecks(recheck_unanswered)
-    if recheck_unanswered:
-        log(f"genbank: {len(recheck_unanswered)} dropped accession(s) NCBI did not answer "
-            "for stay queued for the next run")
+    # A dropped accession stays pending until NCBI answers for it and, when the
+    # answer is "type material", until that answer is in the cache: the cache
+    # write reports a failure only in the log, and a type found here but not
+    # stored would otherwise be reported as added and never marked.
+    stored = tss.genbank_index()
+    unstored = {acc for acc in recheck
+                if acc in new_types and not (stored.get(acc) or {}).get("status")}
+    keep = recheck_unanswered | unstored
+    update_pending_rechecks(add=keep, remove=(pending | set(recheck)) - keep)
+    if keep:
+        log(f"genbank: {len(keep)} dropped accession(s) stay queued for the next run "
+            f"({len(recheck_unanswered)} NCBI did not answer for, {len(unstored)} whose "
+            "answer could not be stored)")
     # Every accession asked about here was unknown to both sources, so each type
     # found is newly marked.
     event("genbank_summary", jobs=jobs, candidates=len(candidates), checked=len(todo),
