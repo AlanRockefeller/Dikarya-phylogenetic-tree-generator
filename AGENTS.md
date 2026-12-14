@@ -950,7 +950,12 @@ When a new CLI version is published:
   `cache/blast`). If the processed snapshot is absent on a fresh deployment,
   the app reads and normalizes the committed raw API dump
   (`mycomap-type-specimens.json`) as a fallback; the weekly refresh replaces
-  it with the current processed snapshot. Neither
+  it with the current processed snapshot. MycoMap's list returns
+  `typeStatus=type` only, so an accession that leaves it is looked up once in
+  the full table (`rescue_undecided_types()`) and kept when MycoMap still
+  annotates it as type, with type-material text, in `no_evidence`/`candidate`
+  -- "undecided", which dropped 11 real holotypes on 2026-12-14. A
+  `not_type` row anywhere is a curator's verdict and is always honoured. Neither
   source contains the other: the MycoMap list holds no
   RefSeq `NR_` records, and 93% of the `NR_` accessions in existing jobs are
   types. Never match on organism name -- that marks every sequence of a species

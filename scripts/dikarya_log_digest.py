@@ -1006,7 +1006,7 @@ def analyze_type_specimens(cutoff, until, path=REFRESH_LOG_PATH):
     say when a refresh last happened even on the six days a week it does not.
     """
     result = {"path": path, "exists": path.is_file(), "runs": [], "added": [],
-              "removed": [], "reclassified": [], "failures": [],
+              "removed": [], "reclassified": [], "kept": [], "failures": [],
               "last_run": None, "last_ok": None}
     if not result["exists"]:
         return result
@@ -1035,7 +1035,7 @@ def analyze_type_specimens(cutoff, until, path=REFRESH_LOG_PATH):
                 run["finished"] = fields
             elif name == "pass_failed":
                 result["failures"].append(fields)
-            elif name in ("added", "removed", "reclassified"):
+            elif name in ("added", "removed", "reclassified", "kept"):
                 result[name].append(fields)
     return result
 
@@ -1101,7 +1101,10 @@ def print_type_specimens(data, until, limit=200):
     # Every added type is listed: this is the part a reviewer reports.
     for key, sign, title in (("added", "+", "New type sequences"),
                              ("reclassified", "~", "Type status changed"),
-                             ("removed", "-", "No longer a MycoMap type")):
+                             ("removed", "-", "No longer a MycoMap type"),
+                             # MycoMap's list dropped them with no decision while
+                             # still annotating them as type (refresh "kept").
+                             ("kept", "=", "Kept although MycoMap's list dropped them")):
         items = data[key]
         if not items:
             continue
