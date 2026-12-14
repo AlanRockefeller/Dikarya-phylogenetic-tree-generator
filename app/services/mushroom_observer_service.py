@@ -612,11 +612,15 @@ def _mycomap_title(observation_id: int, sequence_id: int, sequence: str) -> str:
 def create_tree_job(raw_input: str, sequence_id: Any, *, user=None,
                     rebuild_ncbi_blast: bool = False,
                     mycomap_local_limit=None, mycomap_ncbi_limit=None,
-                    public_base_url: Optional[str] = None) -> Dict[str, Any]:
+                    public_base_url: Optional[str] = None,
+                    thorough_tree: bool = False) -> Dict[str, Any]:
     from app.config import Config
     from app.extensions import db
     from app.models import Job
-    from app.services.inaturalist_tree_service import DEFAULT_TREE_PARAMS
+    from app.services.inaturalist_tree_service import (
+        DEFAULT_TREE_PARAMS,
+        one_click_tree_engine_params,
+    )
     from app.services.mycomap_service import validate_mycomap_rerun_limit
     from app.workers.queue import enqueue_job
 
@@ -643,6 +647,8 @@ def create_tree_job(raw_input: str, sequence_id: Any, *, user=None,
         "mycomap_blast_url": candidate.get("mycomap_blast_url") or "",
         "mycomap_local_limit": local_limit,
         "mycomap_ncbi_limit": ncbi_limit,
+        # Read back by prepare_tree_job when it builds the real payload.
+        "thorough_tree": bool(thorough_tree),
     }
     job_params = {
         "input_type": "mo_tree_preparation",
@@ -653,7 +659,7 @@ def create_tree_job(raw_input: str, sequence_id: Any, *, user=None,
     metrics = {
         "via": "mo_phylogenetic_tree",
         "notes": title,
-        "tree_method": DEFAULT_TREE_PARAMS["tree_method"],
+        "tree_method": one_click_tree_engine_params(thorough_tree)["tree_method"],
         "alignment_method": DEFAULT_TREE_PARAMS["alignment_method"],
         "trimming_method": DEFAULT_TREE_PARAMS["trimming_method"],
         "trim_terminal_overhangs": DEFAULT_TREE_PARAMS["trim_terminal_overhangs"],
@@ -863,7 +869,7 @@ def prepare_tree_job(preparation: Dict[str, Any], *, defer_after_ncbi_rerun: boo
         DEFAULT_TREE_PARAMS,
         _build_fasta_text,
         _build_sequence_metadata,
-        default_bootstrap_params,
+        one_click_tree_engine_params,
         _check_auto_created_mycomap_ncbi_results,
         _mycomap_creation_discovery_message,
         _record_creation_queue_position,
@@ -1177,9 +1183,7 @@ def prepare_tree_job(preparation: Dict[str, Any], *, defer_after_ncbi_rerun: boo
         "trimming_method": DEFAULT_TREE_PARAMS["trimming_method"],
         "trim_terminal_overhangs": DEFAULT_TREE_PARAMS["trim_terminal_overhangs"],
         "alignment_options": {},
-        "tree_method": DEFAULT_TREE_PARAMS["tree_method"],
-        "tree_model": DEFAULT_TREE_PARAMS["tree_model"],
-        **default_bootstrap_params(),
+        **one_click_tree_engine_params(bool(preparation.get("thorough_tree"))),
         "mcmc_generations": DEFAULT_TREE_PARAMS["mcmc_generations"],
         "mcmc_nruns": 2,
         "mcmc_nchains": 4,

@@ -1708,6 +1708,7 @@ def run_phylo_job(job_params: dict) -> dict:
                                 mycomap_org_sequence_id=tree_preparation.get(
                                     "mycomap_org_sequence_id"
                                 ),
+                                thorough_tree=bool(tree_preparation.get("thorough_tree")),
                             )
                     except PreparationError as exc:
                         deferral = _defer_for_inat_rate_limit(job, job_id, exc)

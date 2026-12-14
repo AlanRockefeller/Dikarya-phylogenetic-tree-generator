@@ -191,8 +191,199 @@ class TestInaturalistTreeInputParsing(unittest.TestCase):
             template.count(
                 "inat_source_url: getInaturalistSourceUrlForPayload()"
             ),
-            3,
+            # MycoMap One-Click/Thorough (one shared handler), Build Quick Tree,
+            # Build Thorough Tree and the advanced form.
+            4,
         )
+
+
+class TestInaturalistScopeFilters(unittest.TestCase):
+    """An /observations search URL keeps its filters through to the query."""
+
+    FUNDIS_URL = (
+        "https://www.inaturalist.org/observations?nelat=37.95347465741656"
+        "&nelng=-122.06832514367187&project_id=ca-fundis-umbrella&subview=map"
+        "&swlat=37.75042145460574&swlng=-122.2940941789375"
+    )
+
+    def test_project_url_keeps_map_area_and_drops_view_params(self):
+        parsed = inaturalist_tree_service.parse_inaturalist_tree_input(self.FUNDIS_URL)
+
+        self.assertEqual(parsed["type"], "project_candidate")
+        self.assertEqual(parsed["value"], "ca-fundis-umbrella")
+        self.assertEqual(parsed["filters"], {
+            "nelat": "37.95347465741656",
+            "nelng": "-122.06832514367187",
+            "swlat": "37.75042145460574",
+            "swlng": "-122.2940941789375",
+        })
+        self.assertNotIn("ignored_filters", parsed)
+
+        with patch.object(
+            inaturalist_tree_service, "_lookup_inaturalist_project_exact",
+            return_value={"id": 12345, "slug": "ca-fundis-umbrella",
+                          "display_name": "CA FunDiS"},
+        ):
+            resolved = inaturalist_tree_service.resolve_inaturalist_user_or_project(
+                parsed, preferred_type="project",
+            )
+        scope = resolved["scope"]
+        self.assertEqual(scope["query_params"], {
+            "project_id": 12345,
+            "nelat": "37.95347465741656",
+            "nelng": "-122.06832514367187",
+            "swlat": "37.75042145460574",
+            "swlng": "-122.2940941789375",
+        })
+        self.assertEqual(scope["display_name"], "CA FunDiS (map area filter)")
+
+    def test_user_id_url_keeps_filters(self):
+        parsed = inaturalist_tree_service.parse_inaturalist_tree_input(
+            "https://www.inaturalist.org/observations?user_id=alan&place_id=14"
+            "&d1=2024-01-01&d2=2024-12-31&verifiable=any"
+        )
+        self.assertEqual(parsed["source"], "observations_user_id")
+        self.assertEqual(
+            parsed["filters"], {"place_id": "14", "d1": "2024-01-01", "d2": "2024-12-31"},
+        )
+        scope = inaturalist_tree_service._scope_from_user({"login": "alan"}, parsed)
+        self.assertEqual(scope["query_params"], {
+            "user_login": "alan", "place_id": "14",
+            "d1": "2024-01-01", "d2": "2024-12-31",
+        })
+        self.assertEqual(scope["display_name"], "alan (place, date filters)")
+
+    def test_unlisted_params_are_never_forwarded_but_are_reported(self):
+        parsed = inaturalist_tree_service.parse_inaturalist_tree_input(
+            "https://www.inaturalist.org/observations?project_id=fungi"
+            "&per_page=1000&order_by=random&id_above=5&iconic_taxa=Fungi"
+            "&field:Phylogenetic+Tree=x&taxon_id=47170"
+        )
+        self.assertEqual(parsed["filters"], {"taxon_id": "47170"})
+        self.assertEqual(
+            sorted(parsed["ignored_filters"]),
+            ["field:Phylogenetic Tree", "iconic_taxa", "id_above"],
+        )
+        scope = inaturalist_tree_service._scope_from_project(
+            {"id": 7, "slug": "fungi", "display_name": "Fungi"}, parsed,
+        )
+        self.assertEqual(scope["query_params"], {"project_id": 7, "taxon_id": "47170"})
+
+    def test_malformed_filter_values_are_refused_not_dropped(self):
+        for query in (
+            "nelat=abc&nelng=1&swlat=1&swlng=1",
+            "nelat=95&nelng=1&swlat=1&swlng=1",
+            "nelat=37.9&nelng=-122.0",
+            "d1=2024-02-31",
+            "place_id=14;drop",
+            "quality_grade=research,bogus",
+            "month=13",
+            "lat=37.9",
+        ):
+            with self.subTest(query=query):
+                with self.assertRaises(inaturalist_tree_service.InatTreeError) as raised:
+                    inaturalist_tree_service.parse_inaturalist_tree_input(
+                        f"https://www.inaturalist.org/observations?project_id=x&{query}"
+                    )
+                self.assertEqual(
+                    raised.exception.failure_code, "inat_tree_url_filter_invalid",
+                )
+
+    def test_projects_path_url_carries_no_filters(self):
+        parsed = inaturalist_tree_service.parse_inaturalist_tree_input(
+            "https://www.inaturalist.org/projects/fungi?nelat=1"
+        )
+        self.assertNotIn("filters", parsed)
+
+
+class TestScopeKeysetPagination(unittest.TestCase):
+    """Scope paging walks by id_above, never by page number."""
+
+    def _page(self, ids, field):
+        return {
+            "total_results": 99999,
+            "results": [
+                {"id": i, "ofvs": [{"name": field, "value": "x"}]} for i in ids
+            ],
+        }
+
+    def test_walks_by_id_above_until_a_short_page(self):
+        field = inaturalist_tree_service.MYCOMAP_BLAST_FIELD_NAME
+        per_page = inaturalist_tree_service.MAX_PER_PAGE
+        pages = [
+            self._page(range(1, per_page + 1), field),
+            self._page(range(per_page + 1, 2 * per_page + 1), field),
+            self._page([5000, 5001], field),
+        ]
+        urls = []
+
+        def fake_request(url, **_kwargs):
+            urls.append(url)
+            return pages[len(urls) - 1]
+
+        scope = {"query_params": {"project_id": 1, "nelat": "37.9"}}
+        with patch.object(inaturalist_tree_service, "_http_request", side_effect=fake_request):
+            found = inaturalist_tree_service._collect_scope_observations_with_field(
+                scope, field,
+            )
+
+        self.assertEqual(len(urls), 3)
+        self.assertEqual(len(found), 2 * per_page + 2)
+        queries = [
+            inaturalist_tree_service.urllib.parse.parse_qs(
+                inaturalist_tree_service.urllib.parse.urlsplit(u).query,
+                keep_blank_values=True,
+            )
+            for u in urls
+        ]
+        for query in queries:
+            self.assertNotIn("page", query)
+            self.assertEqual(query["order_by"], ["id"])
+            self.assertEqual(query["order"], ["asc"])
+            self.assertEqual(query["nelat"], ["37.9"])
+            self.assertEqual(query[f"field:{field}"], [""])
+        self.assertNotIn("id_above", queries[0])
+        self.assertEqual(queries[1]["id_above"], [str(per_page)])
+        self.assertEqual(queries[2]["id_above"], [str(2 * per_page)])
+
+    def test_stops_on_empty_page_and_on_a_page_that_does_not_advance(self):
+        field = inaturalist_tree_service.MYCOMAP_BLAST_FIELD_NAME
+        per_page = inaturalist_tree_service.MAX_PER_PAGE
+        full = self._page(range(1, per_page + 1), field)
+        with patch.object(
+            inaturalist_tree_service, "_http_request",
+            side_effect=[full, {"results": []}],
+        ) as request:
+            inaturalist_tree_service._collect_scope_observations_with_field(
+                {"query_params": {}}, field,
+            )
+        self.assertEqual(request.call_count, 2)
+
+        # iNaturalist ignoring id_above would hand back the same page forever.
+        with patch.object(
+            inaturalist_tree_service, "_http_request", side_effect=[full, full, full],
+        ) as request:
+            inaturalist_tree_service._collect_scope_observations_with_field(
+                {"query_params": {}}, field,
+            )
+        self.assertEqual(request.call_count, 2)
+
+    def test_scope_too_large_fails_before_paging(self):
+        scope = {"type": "project", "display_name": "CA FunDiS",
+                 "query_params": {"project_id": 1}}
+        limit = inaturalist_tree_service.MAX_SCOPE_FIELD_OBSERVATIONS
+        with patch.object(
+            inaturalist_tree_service, "_http_request",
+            side_effect=[{"total_results": limit * 3},
+                         {"total_results": limit + 1}],
+        ) as request:
+            with self.assertRaises(inaturalist_tree_service.InatTreeError) as raised:
+                inaturalist_tree_service.count_tree_eligible_observations(scope)
+        self.assertEqual(request.call_count, 2)
+        self.assertEqual(raised.exception.failure_code, "inat_tree_scope_too_large")
+        self.assertIn("CA FunDiS", str(raised.exception))
+        for call in request.call_args_list:
+            self.assertIn("per_page=1", call.args[0])
 
 
 class TestMycoMapResultSelection(unittest.TestCase):

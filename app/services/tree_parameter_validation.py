@@ -211,6 +211,12 @@ QUICK_TREE_PRESET = {
 SUBMISSION_MODE_FIELD = "submission_mode"
 QUICK_TREE_SUBMISSION_MODE = "quick_tree"
 ADVANCED_SUBMISSION_MODE = "advanced"
+# The "Build Thorough Tree" button: the advanced form's IQ-TREE defaults
+# (ModelFinder, full search, UFBoot + SH-aLRT) behind one click. It is a
+# different run from Quick Tree, so submission_is_quick_tree() stays False for
+# it, but it is the same kind of two-click preset aimed at barcode reads and
+# carries the same per-sequence cap (see capped_preset_label).
+THOROUGH_TREE_SUBMISSION_MODE = "thorough_tree"
 
 # Fields only the advanced tree-builder form sends. Used to narrow the
 # *fallback* only -- see submission_is_quick_tree for why that matters and why
@@ -313,21 +319,41 @@ def oversized_quick_tree_records(sequence_text,
     ]
 
 
+def capped_preset_label(data):
+    """The one-click preset a /api/job body is, by name, or None.
+
+    "Quick Tree" or "Thorough Tree": the two presets with no parameter form,
+    which is what the per-sequence cap is scoped to. Thorough Tree is decided
+    by its marker alone -- its parameters are the advanced form's IQ-TREE
+    defaults, so there is no shape to fall back on, and a body without the
+    marker is an ordinary advanced or API request.
+    """
+    if not isinstance(data, dict):
+        return None
+    mode = str(data.get(SUBMISSION_MODE_FIELD) or "").strip().lower()
+    if mode == THOROUGH_TREE_SUBMISSION_MODE:
+        return "Thorough Tree"
+    return "Quick Tree" if submission_is_quick_tree(data) else None
+
+
 def quick_tree_length_error(data, sequence_text,
                             limit: int = QUICK_TREE_MAX_SEQUENCE_BP):
-    """The user-facing rejection for a Quick Tree body, or None if it is fine.
+    """The user-facing rejection for a one-click preset body, or None if it is fine.
 
-    Returns None for any submission that is not Quick-Tree-shaped, so the
-    advanced workflows keep accepting the long loci they legitimately handle.
+    Covers both Quick Tree and Thorough Tree. Returns None for any submission
+    that is neither, so the advanced workflows keep accepting the long loci
+    they legitimately handle.
     """
-    if not submission_is_quick_tree(data):
+    label = capped_preset_label(data)
+    if label is None:
         return None
     oversized = oversized_quick_tree_records(sequence_text, limit)
     if not oversized:
         return None
     longest = max(length for _header, length in oversized)
+    message = QUICK_TREE_TOO_LONG_MESSAGE.replace("Quick Tree", label, 1)
     return (
-        f"{QUICK_TREE_TOO_LONG_MESSAGE} "
+        f"{message} "
         f"{len(oversized)} sequence(s) exceed the limit; the longest is "
         f"{longest:,} bp."
     )
