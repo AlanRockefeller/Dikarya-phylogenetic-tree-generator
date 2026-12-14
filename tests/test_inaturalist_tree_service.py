@@ -278,6 +278,10 @@ class TestInaturalistScopeFilters(unittest.TestCase):
             "place_id=14;drop",
             "quality_grade=research,bogus",
             "month=13",
+            # str.isdigit() accepts these; int() does not, or iNaturalist would not.
+            "month=%C2%B2",
+            "year=%D9%A2%D9%A0%D9%A2%D9%A4",
+            "place_id=%D9%A3",
             "lat=37.9",
         ):
             with self.subTest(query=query):
@@ -746,6 +750,52 @@ class TestInaturalistTreeSourceLabel(unittest.TestCase):
         self.assertFalse(result["mycomap_ncbi_blast_rebuild_requested"])
         self.assertFalse(queued_params["_inat_tree_preparation"]["rebuild_ncbi_blast"])
         self.assertEqual(len(fake_session.added), 1)
+
+    def test_preparation_payload_names_the_engine_for_the_queue_timeout(self):
+        """The RQ timeout is fixed at enqueue, from the top-level tree_method."""
+        from app.workers.queue import resolve_job_timeout
+
+        class FakeSession:
+            def add(self, record):
+                pass
+
+            def commit(self):
+                pass
+
+        class FakeJob:
+            def __init__(self, **kwargs):
+                self.__dict__.update(kwargs)
+
+        fake_db = type("FakeDb", (), {"session": FakeSession()})()
+        queued = {}
+        for thorough in (False, True):
+            with (
+                patch.object(inaturalist_tree_service, "parse_single_observation_input", return_value=123456789),
+                patch.object(
+                    inaturalist_tree_service,
+                    "fetch_observation",
+                    return_value={"ofvs": [{"name": "DNA Barcode ITS", "value": "ACGT" * 100}]},
+                ),
+                patch("app.extensions.db", fake_db),
+                patch("app.models.Job", FakeJob),
+                patch(
+                    "app.workers.queue.enqueue_job",
+                    side_effect=lambda _params, **kwargs: kwargs["job_id"],
+                ) as enqueue_job,
+            ):
+                inaturalist_tree_service.create_job_from_inat_observation(
+                    "123456789", thorough_tree=thorough,
+                )
+            queued[thorough] = enqueue_job.call_args.args[0]
+
+        self.assertEqual(queued[False]["tree_method"], "iqtree_fast")
+        self.assertEqual(queued[True]["tree_method"], "iqtree")
+        self.assertTrue(queued[True]["_inat_tree_preparation"]["thorough_tree"])
+        without_engine = {k: v for k, v in queued[True].items() if k != "tree_method"}
+        self.assertGreater(
+            int(resolve_job_timeout(queued[True]).rstrip("s")),
+            int(resolve_job_timeout(without_engine).rstrip("s")),
+        )
 
     def test_local_rerun_failure_falls_back_to_saved_results(self):
         from app.services.mycomap_service import MycoMapRerunError

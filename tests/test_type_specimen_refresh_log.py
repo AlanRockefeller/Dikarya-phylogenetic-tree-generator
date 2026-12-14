@@ -148,5 +148,41 @@ class CurationCursor(unittest.TestCase):
             self.assertEqual(cursor, "")
 
 
+
+class RemovalRecheckIsDurable(unittest.TestCase):
+    """An accession MycoMap dropped stays queued until NCBI answers for it."""
+
+    def _run_genbank(self, unanswered):
+        from unittest import mock
+        from app.services import blast_service
+        asked = []
+
+        def fetch(batch, unchecked=None):
+            asked.extend(batch)
+            if unanswered:
+                unchecked.extend(batch)
+            return []
+
+        args = type("Args", (), {"since_days": 0, "max_accessions": 0, "dry_run": False,
+                                 "recheck_accessions": ""})()
+        with mock.patch.object(refresh, "candidate_accessions", lambda since_days: (set(), 0)), \
+                mock.patch.object(blast_service, "_fetch_genbank_xml_batch", fetch), \
+                contextlib.redirect_stdout(io.StringIO()):
+            refresh.run_genbank(args)
+        return asked
+
+    def test_unanswered_recheck_is_asked_again_by_a_later_run(self):
+        from unittest import mock
+        from app.services import type_specimen_service as tss
+        with TemporaryDirectory() as d, mock.patch.object(tss, "DATA_DIR", Path(d)):
+            refresh.write_pending_rechecks({"AF353566"})
+            self.assertEqual(self._run_genbank(unanswered=True), ["AF353566"])
+            self.assertEqual(refresh.read_pending_rechecks(), {"AF353566"})
+            # No job holds it and no snapshot diff names it: only the file does.
+            self.assertEqual(self._run_genbank(unanswered=False), ["AF353566"])
+            self.assertEqual(refresh.read_pending_rechecks(), set())
+            self.assertEqual(self._run_genbank(unanswered=False), [])
+
+
 if __name__ == "__main__":
     unittest.main()

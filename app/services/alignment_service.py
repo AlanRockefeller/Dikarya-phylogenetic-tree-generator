@@ -478,6 +478,7 @@ def _restore_mafft_direction_headers(
         input_order, [output_lines[i][1:].strip() for i in header_indexes]
     )
     restored = set()
+    untruncated = 0
 
     for position, index in enumerate(header_indexes):
         line = output_lines[index]
@@ -486,6 +487,13 @@ def _restore_mafft_direction_headers(
             # Positional: also recovers a flip whose header MAFFT truncated.
             restored_header, flipped = marks[position]
             if not flipped:
+                # An unflipped record whose header MAFFT cut at 255 characters
+                # gets its full name back too: downstream steps match on the
+                # exact input header, and _prefer_forward_frame builds its
+                # complement from the names in this file.
+                if header_line != f">{restored_header}":
+                    output_lines[index] = f">{restored_header}{line[len(header_line):]}"
+                    untruncated += 1
                 continue
         else:
             if not header_line.startswith(">_R_"):
@@ -498,9 +506,12 @@ def _restore_mafft_direction_headers(
         output_lines[index] = f">{restored_header}{newline}"
         restored.add(restored_header)
 
-    if restored:
+    if restored or untruncated:
         output_fasta.write_text("".join(output_lines), encoding="utf-8")
+    if restored:
         logger.info("Restored %s MAFFT direction-marked header(s)", len(restored))
+    if untruncated:
+        logger.info("Restored %s header(s) MAFFT truncated", untruncated)
 
     return restored
 

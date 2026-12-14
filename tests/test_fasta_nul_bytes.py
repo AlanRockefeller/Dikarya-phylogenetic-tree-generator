@@ -27,3 +27,31 @@ def test_control_bytes_in_a_sequence_get_their_own_hint():
     assert issue["code"] == "invalid_symbols"
     assert "not text" in issue["message"]
     assert "FASTA header" not in issue["message"]
+
+
+def test_byte_order_mark_behind_a_leading_nul_is_still_removed():
+    text = "\x00﻿>s1\n" + "ACGT" * 20 + "\n"
+    assert detect_non_fasta_format(text) is None
+    repaired = apply_unambiguous_fasta_repairs(text)
+    assert repaired is not None
+    assert {"nul_bytes", "bom"} <= set(repaired["kinds"])
+    assert repaired["sequence"].startswith(">s1\n")
+
+
+def test_nul_in_a_name_is_reported_and_repaired():
+    text = ">sam\x00ple\n" + "ACGT" * 20 + "\n"
+    analysis = analyze_dna_fasta(text)
+    assert not analysis["valid"]
+    issue = analysis["issues"][0]
+    assert issue["code"] == "nul_in_header"
+    assert (issue["line"], issue["column"]) == (1, 5)
+    repaired = apply_unambiguous_fasta_repairs(text)
+    assert repaired is not None
+    assert repaired["sequence"].startswith(">sample\n")
+
+
+def test_control_byte_hint_names_the_line_the_byte_is_on():
+    analysis = analyze_dna_fasta(">s1\nACGT!ACGT\nACGT\x10ACGT\n")
+    message = analysis["issues"][0]["message"]
+    assert "First at line 2" in message
+    assert "Line 3 contains characters that are not text" in message

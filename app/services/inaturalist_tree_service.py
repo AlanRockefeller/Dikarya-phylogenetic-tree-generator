@@ -274,10 +274,10 @@ OBSERVATIONS_SUBPAGES = {"identify", "upload", "export", "new", "search"}
 # project survived parsing. These search filters now travel with the scope. It
 # is an explicit allowlist, each value checked for its shape, so nothing else a
 # pasted URL carries ever reaches the iNaturalist query.
-_INAT_COORD_RE = re.compile(r"^-?\d{1,3}(?:\.\d{1,20})?$")
-_INAT_ID_LIST_RE = re.compile(r"^\d{1,10}(?:,\d{1,10}){0,19}$")
-_INAT_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-_INAT_RADIUS_RE = re.compile(r"^\d{1,5}(?:\.\d{1,6})?$")
+_INAT_COORD_RE = re.compile(r"^-?\d{1,3}(?:\.\d{1,20})?$", re.ASCII)
+_INAT_ID_LIST_RE = re.compile(r"^\d{1,10}(?:,\d{1,10}){0,19}$", re.ASCII)
+_INAT_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$", re.ASCII)
+_INAT_RADIUS_RE = re.compile(r"^\d{1,5}(?:\.\d{1,6})?$", re.ASCII)
 _INAT_QUALITY_GRADES = {"research", "needs_id", "casual"}
 
 
@@ -291,7 +291,10 @@ def _inat_int_list(low: int, high: int, max_digits: int):
     def check(value: str) -> bool:
         parts = value.split(",")
         return len(parts) <= 12 and all(
-            part.isdigit() and len(part) <= max_digits and low <= int(part) <= high
+            # isascii: str.isdigit() also accepts characters such as a
+            # superscript two, which int() then refuses with ValueError.
+            part.isascii() and part.isdigit() and len(part) <= max_digits
+            and low <= int(part) <= high
             for part in parts
         )
     return check
@@ -4488,6 +4491,10 @@ def create_job_from_inat_observation(raw_input: str, user=None,
         "input_type": "inat_tree_preparation",
         "notes": _build_inat_job_title(observation_id, initial_genus),
         "trim_terminal_overhangs": DEFAULT_TREE_PARAMS["trim_terminal_overhangs"],
+        # Top level so resolve_job_timeout() budgets the tree stage: the
+        # worker replaces this payload after preparation, but the RQ timeout
+        # is fixed when the job is queued.
+        "tree_method": one_click_tree_engine_params(thorough_tree)["tree_method"],
         "_inat_tree_preparation": {
             "observation_id": observation_id,
             "include_ncbi": bool(include_ncbi),

@@ -707,6 +707,17 @@ def analyze_dna_fasta(fasta_text: str) -> dict:
         if line.startswith(">"):
             current = {"header": line[1:].strip(), "line": line_number, "rows": []}
             records.append(current)
+            if "\x00" in line:
+                # A NUL in a sequence row is an invalid symbol; one in a name
+                # was checked by nothing once sparse NULs stopped meaning
+                # "binary", and the name was queued with it. Reported, so the
+                # automatic repairs remove it as they do from a sequence.
+                issue("nul_in_header",
+                      f"The name on line {line_number} contains a null character "
+                      "(an invisible byte left by the program that saved the "
+                      "file). Remove it, or export the sequences again as FASTA.",
+                      line=line_number, column=raw_line.index("\x00") + 1,
+                      record_name=current["header"].replace("\x00", ""))
         elif quoted_header is not None:
             # Read as the header it plainly is, so its text is not scanned as
             # DNA of the record above (which reported twenty "invalid symbols"
@@ -776,6 +787,7 @@ def analyze_dna_fasta(fasta_text: str) -> dict:
                   "after the header; the record has not been removed.", **details)
         position = 0
         first = None
+        control_line = None
         invalid = set()
         invalid_count = 0
         for line_number, row in record["rows"]:
@@ -786,6 +798,8 @@ def analyze_dna_fasta(fasta_text: str) -> dict:
                 if character.upper() not in VALID_DNA_SYMBOLS:
                     invalid.add(character)
                     invalid_count += 1
+                    if control_line is None and (ord(character) < 32 or character == "\ufffd"):
+                        control_line = line_number
                     if first is None:
                         first_row = row
                         first = {"line": line_number, "column": column,
@@ -804,7 +818,7 @@ def analyze_dna_fasta(fasta_text: str) -> dict:
             # Bytes that are not text at all (2026-12-11, "aLAIN LSU
             # 11DEC2026.fas": control characters and stray '!'/'#' inside
             # three sequences) were described as "part of a FASTA header".
-            has_control = any(ord(symbol) < 32 or symbol == "\ufffd" for symbol in invalid)
+            has_control = control_line is not None
             header_text = ("" if is_protein or has_control else
                            _header_text_in_sequence_row(first_row, first["column"]))
             # Name-like text where the sequence belongs and no real DNA beside
@@ -820,7 +834,7 @@ def analyze_dna_fasta(fasta_text: str) -> dict:
                 hint = ("This record reads as a protein (amino-acid) sequence; "
                         "Dikarya builds trees from DNA only.")
             elif has_control:
-                hint = (f"Line {first['line']} contains characters that are not text "
+                hint = (f"Line {control_line} contains characters that are not text "
                         "(invisible control bytes), which usually means the program "
                         "that saved the file mixed other data into the sequence or the "
                         "file was damaged. Export the sequences again as FASTA, or "

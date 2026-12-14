@@ -654,6 +654,9 @@ def create_tree_job(raw_input: str, sequence_id: Any, *, user=None,
         "input_type": "mo_tree_preparation",
         "notes": title,
         "trim_terminal_overhangs": DEFAULT_TREE_PARAMS["trim_terminal_overhangs"],
+        # Top level so resolve_job_timeout() budgets the tree stage (see the
+        # iNaturalist preparation payload).
+        "tree_method": one_click_tree_engine_params(thorough_tree)["tree_method"],
         "_mo_tree_preparation": preparation,
     }
     metrics = {

@@ -250,6 +250,27 @@ def write_atomically(path, text):
         raise
 
 
+# Accessions MycoMap's list dropped that NCBI has not answered for yet. The
+# removal is only visible in the run that replaces the snapshot, so without
+# this a timed-out NCBI batch (or a run of the mycomap pass alone) meant the
+# accession was never asked about again unless a recent job still held it.
+RECHECK_PENDING_NAME = "genbank_recheck_pending.json"
+
+
+def read_pending_rechecks():
+    try:
+        data = json.loads((tss.DATA_DIR / RECHECK_PENDING_NAME).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return set()
+    if not isinstance(data, list):
+        return set()
+    return {acc for acc in (tss.accession_root(str(item)) for item in data) if acc}
+
+
+def write_pending_rechecks(accessions):
+    write_atomically(tss.DATA_DIR / RECHECK_PENDING_NAME, json.dumps(sorted(accessions)))
+
+
 def run_mycomap(args):
     log("mycomap: downloading the type-specimen list")
     rows = download_mycomap()
@@ -287,8 +308,12 @@ def run_mycomap(args):
     # /type_material qualifier reads "holotype of ..." as "no_evidence", and
     # the list now returns typeStatus=type only. The genbank pass asks NCBI
     # about every accession dropped here, so one that GenBank itself calls
-    # type material stays marked whatever MycoMap's list says.
+    # type material stays marked whatever MycoMap's list says. Recorded on
+    # disk as well: the snapshot is already replaced, so a later run cannot
+    # see these removals again.
     args.mycomap_removed = [acc for acc in removed if acc not in genbank_types]
+    if args.mycomap_removed:
+        write_pending_rechecks(read_pending_rechecks() | set(args.mycomap_removed))
 
 
 def report_mycomap_changes(old_records, records, rows, genbank_types):
@@ -366,11 +391,13 @@ def run_genbank(args):
     known_genbank = tss.genbank_index()
     known_mycomap = tss.mycomap_index()
     retry_before = (datetime.now(timezone.utc) - timedelta(days=MISSING_RETRY_DAYS)).strftime("%Y-%m-%d")
-    # Dropped from MycoMap's list this run (see run_mycomap), or named with
-    # --recheck-accessions: asked first, whatever is already recorded for them,
-    # and never cut by --max-accessions.
+    # Dropped from MycoMap's list this run (see run_mycomap), left unanswered
+    # by NCBI in an earlier one, or named with --recheck-accessions: asked
+    # first, whatever is already recorded for them, and never cut by
+    # --max-accessions.
+    pending = read_pending_rechecks()
     recheck = sorted(
-        acc for acc in set(getattr(args, "mycomap_removed", None) or ()) | {
+        acc for acc in set(getattr(args, "mycomap_removed", None) or ()) | pending | {
             tss.accession_root(a.strip()) for a in (args.recheck_accessions or "").split(",")
             if a.strip()}
         if acc and acc not in known_mycomap
@@ -402,10 +429,15 @@ def run_genbank(args):
     if args.dry_run or not todo:
         event("genbank_summary", jobs=jobs, candidates=len(candidates), checked=0,
               added=0, negatives=0, missing=0, unanswered=0, deferred=deferred)
+        if pending and not args.dry_run:
+            # Nothing left to ask: every pending accession is a known type or
+            # back on MycoMap's list.
+            write_pending_rechecks(set())
         return
 
     found = written = missing = unanswered = 0
     new_types = {}
+    recheck_unanswered = set()
     for start in range(0, len(todo), GENBANK_BATCH):
         batch = todo[start:start + GENBANK_BATCH]
         unchecked = []
@@ -428,12 +460,19 @@ def run_genbank(args):
         # run rather than parked for MISSING_RETRY_DAYS as "no record".
         missing += tss.remember_missing_accessions(set(batch) - returned - set(unchecked))
         unanswered += len(set(unchecked))
+        recheck_unanswered.update(set(unchecked) & set(recheck))
         if unchecked:
             log(f"genbank: {len(unchecked)} of {len(batch)} accessions in the batch starting "
                 f"{batch[0]} were not answered; retried next run")
         log(f"genbank: {min(start + GENBANK_BATCH, len(todo))}/{len(todo)} fetched, {found} types so far")
     log(f"genbank: done, {found} type accessions found, {written} negative answers recorded, "
         f"{missing} accessions NCBI returned no record for")
+    # A dropped accession stays pending until NCBI answers for it.
+    if recheck_unanswered != pending:
+        write_pending_rechecks(recheck_unanswered)
+    if recheck_unanswered:
+        log(f"genbank: {len(recheck_unanswered)} dropped accession(s) NCBI did not answer "
+            "for stay queued for the next run")
     # Every accession asked about here was unknown to both sources, so each type
     # found is newly marked.
     event("genbank_summary", jobs=jobs, candidates=len(candidates), checked=len(todo),

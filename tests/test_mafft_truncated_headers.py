@@ -65,3 +65,27 @@ def test_majority_flip_without_anchor_uses_the_majority_frame(tmp_path):
     _invert_alignment_frame(aligned)
     assert fasta_reader(aligned.read_text()) == [
         ("x", revcomp("AC-GTN")), ("y", revcomp("ACRG-T"))]
+
+
+def test_unflipped_truncated_header_is_restored_before_the_frame_is_chosen(tmp_path):
+    # LONG stays forward and is cut at 255 characters; the other two flip.
+    input_fasta = tmp_path / "in.fasta"
+    output_fasta = tmp_path / "out.fasta"
+    input_fasta.write_text(f">{LONG}\nACGT\n>b\nACGT\n>c\nACGT\n")
+    output_fasta.write_text(
+        f">{_mafft_header(LONG, False)}\nACGT\n>_R_b\nACGT\n>_R_c\nACGT\n")
+    reversed_headers = _restore_mafft_direction_headers(input_fasta, output_fasta, LOG)
+    assert reversed_headers == {"b", "c"}
+    aligned = fasta_reader(output_fasta.read_text())
+    assert [h for h, _ in aligned] == [LONG, "b", "c"]
+    # The complement names the full input header, not MAFFT's truncation.
+    assert _prefer_forward_frame(aligned, reversed_headers, 3, LOG) == {LONG}
+
+
+def test_truncated_header_is_restored_when_nothing_flipped(tmp_path):
+    input_fasta = tmp_path / "in.fasta"
+    output_fasta = tmp_path / "out.fasta"
+    input_fasta.write_text(f">a\nACGT\n>{LONG}\nACGT\n")
+    output_fasta.write_text(f">a\nACGT\n>{_mafft_header(LONG, False)}\nACGT\n")
+    assert _restore_mafft_direction_headers(input_fasta, output_fasta, LOG) == set()
+    assert [h for h, _ in fasta_reader(output_fasta.read_text())] == ["a", LONG]

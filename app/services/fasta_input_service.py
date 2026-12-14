@@ -266,16 +266,9 @@ def _unambiguous_repairs(text, *, automatic=False):
     changes = []
     kinds = []
     candidate = text
-    if candidate.startswith("\ufeff"):
-        candidate = candidate[1:]
-        changes.append("Remove the UTF-8 byte-order mark before the first header.")
-        kinds.append("bom")
-    if "\r" in candidate:
-        candidate = candidate.replace("\r\n", "\n").replace("\r", "\n")
-        changes.append("Normalize line endings.")
-        kinds.append("line_endings")
     nul_count = candidate.count("\x00")
     if nul_count:
+        # First, so a byte-order mark behind a leading NUL is still seen below.
         # Only reaches here for sparse NULs in FASTA-shaped text; anything else
         # was refused as binary by detect_non_fasta_format(). A NUL is never a
         # base or part of a name, so removing it has exactly one reading.
@@ -284,6 +277,14 @@ def _unambiguous_repairs(text, *, automatic=False):
             f"Remove {nul_count} null character{'s' if nul_count != 1 else ''} "
             "(invisible bytes left by the program that saved the file).")
         kinds.append("nul_bytes")
+    if candidate.startswith("\ufeff"):
+        candidate = candidate[1:]
+        changes.append("Remove the UTF-8 byte-order mark before the first header.")
+        kinds.append("bom")
+    if "\r" in candidate:
+        candidate = candidate.replace("\r\n", "\n").replace("\r", "\n")
+        changes.append("Normalize line endings.")
+        kinds.append("line_endings")
     # Before the header repairs below: they read '">name' as a first header
     # missing its '>' or as stray text before one, and fixed that line alone.
     # The mark at the end of the sequence above stayed, so the proposal was
