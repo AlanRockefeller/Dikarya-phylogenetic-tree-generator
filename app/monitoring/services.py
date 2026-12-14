@@ -33,27 +33,38 @@ def _disk_growth_detail(free_bytes, now):
     return growth, exhaustion
 
 
+DU_BINARY = "/usr/bin/du"
+
+
 def _log_disk_directories():
     """Bounded, infrequent attribution; never walk job contents in a request."""
     root = Path(__file__).resolve().parents[2]
     paths = {"jobs": root / "var/jobs", "cache": root / "cache",
-             "app_logs": root / "var/logs", "system_logs": Path("/var/log"),
-             "shared_data": Path("/data")}
+             "app_logs": root / "var/logs", "system_logs": Path("/var/log")}
+    # /data is a separate filesystem (du -x stops at it, so it can never explain
+    # the / alarm) and walking it takes minutes; it used to time out every time.
     for label, path in paths.items():
         try:
-            result = subprocess.run(["du", "-sx", "-B1", "--", str(path)],
-                                    capture_output=True, text=True, timeout=2)
-            if result.returncode:
-                raise ValueError("incomplete directory measurement")
+            # Absolute path: the units run with PATH=<venv>/bin, where a bare
+            # "du" is not found, so every measurement failed with OSError
+            # (all five directories unavailable on every reminder, 2026-12-09..12).
+            result = subprocess.run([DU_BINARY, "-sx", "-B1", "--", str(path)],
+                                    capture_output=True, text=True, timeout=30)
+            # var/jobs alone takes 4-11s on this host; this runs in the metrics
+            # loop at most once per 6h reminder, never inside a request.
+            # du exits 1 when some subdirectory is unreadable (/var/log/private,
+            # a job's .tree_undo) but still prints the total of
+            # what it could read; keep that, marked partial, rather than nothing.
             size = int(result.stdout.split()[0])
         except (OSError, ValueError, IndexError, subprocess.TimeoutExpired):
             logger.warning("event=health.disk.directory directory=%s measurement=unavailable", label)
             continue
+        partial = result.returncode != 0
         previous = _DISK_DIRECTORY_SIZES.get(label)
         delta = size - previous if previous is not None else 0
         _DISK_DIRECTORY_SIZES[label] = size
-        logger.warning("event=health.disk.directory directory=%s bytes=%s delta_bytes=%s baseline=%s",
-                    label, size, delta, str(previous is None).lower())
+        logger.warning("event=health.disk.directory directory=%s bytes=%s delta_bytes=%s baseline=%s partial=%s",
+                    label, size, delta, str(previous is None).lower(), str(partial).lower())
 
 
 def _transition(name, unhealthy, detail, now=None):

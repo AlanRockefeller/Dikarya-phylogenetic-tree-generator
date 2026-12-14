@@ -568,6 +568,35 @@
         font-weight: 500;
     }
 
+    /* Thorough Tree: its own row under the Quick Tree line, button first and
+       the plain-language tagline beneath it. */
+    .thorough-tree-block {
+        border-top: 1px dashed var(--line-gold);
+        margin-top: 12px;
+        padding-top: 12px;
+    }
+
+    .thorough-tree-block .btn {
+        width: 100%;
+    }
+
+    .thorough-tree-tagline {
+        color: var(--text-mute);
+        font-size: 12px;
+        line-height: 1.45;
+        margin-top: 8px;
+    }
+
+    .thorough-tree-tagline strong {
+        color: var(--gold-soft);
+        font-weight: 600;
+    }
+
+    #thorough_tree_estimate {
+        color: var(--text);
+        white-space: nowrap;
+    }
+
     .queue-tools {
         align-items: center;
         display: flex;
@@ -873,12 +902,28 @@
                     </div>
                 </div>
 
-                <button id="inaturalist_tree_btn"
-                        class="hidden btn btn-outline-gold w-full"
-                        title="Build trees from iNaturalist Mycomap BLAST Results fields and post links back to iNaturalist when finished.">
-                    <i class="fas fa-tree mr-2"></i>
-                    One-Click Tree
-                </button>
+                <!-- Alan 12/14/26 - Thorough Tree sits beside One-Click Tree for a single
+                     observation; syncInaturalistThoroughTreeButton() keeps it in step. -->
+                <div id="inaturalist_tree_actions" class="hidden flex flex-wrap gap-3">
+                    <button id="inaturalist_tree_btn"
+                            class="hidden btn btn-outline-gold flex-1 min-w-[180px]"
+                            title="Build trees from iNaturalist Mycomap BLAST Results fields and post links back to iNaturalist when finished.">
+                        <i class="fas fa-tree mr-2"></i>
+                        One-Click Tree
+                    </button>
+                    <button id="inaturalist_thorough_tree_btn"
+                            class="hidden btn btn-outline-gold flex-1 min-w-[150px]"
+                            aria-describedby="inaturalist_thorough_tree_note"
+                            title="The same one-click tree, built with a full IQ-TREE search and ultrafast bootstrap support. Takes a few minutes longer.">
+                        <i class="fas fa-tree mr-2"></i>
+                        Thorough Tree
+                    </button>
+                </div>
+                <p id="inaturalist_thorough_tree_note" class="hidden text-xs text-gray-500 dark:text-gray-400">
+                    Thorough Tree is slower and adds <strong>bootstrap support</strong> on every branch:
+                    a full IQ-TREE search under the best-fitting model, with 1000 ultrafast bootstraps beside
+                    SH-aLRT. Building it usually takes 1–4 minutes for a typical result of about 130 sequences.
+                </p>
 
                 <!-- Results Display Area (initially hidden) -->
                 <div id="inaturalist_results" class="hidden space-y-4">
@@ -1003,18 +1048,28 @@
                 </div>
 
                 <!-- Fetch / One-Click Tree Buttons -->
-                <div class="flex gap-3">
-                    <button id="fetch_mycomap_btn" data-active-style="outline" class="btn flex-1">
+                <div class="flex flex-wrap gap-3">
+                    <button id="fetch_mycomap_btn" data-active-style="outline" class="btn flex-1 min-w-[150px]">
                         <i class="fas fa-download mr-2"></i> Fetch sequences only
                     </button>
-                    <button id="mycomap_quick_tree_btn" data-active-style="primary" class="btn flex-1">
+                    <button id="mycomap_quick_tree_btn" data-active-style="primary" class="btn flex-1 min-w-[150px]">
                         <i class="fas fa-magic mr-2"></i> One-Click Tree
+                    </button>
+                    <button id="mycomap_thorough_tree_btn" data-active-style="outline" class="btn flex-1 min-w-[150px]"
+                            aria-describedby="mycomap_thorough_tree_note"
+                            title="The same one-click tree, built with a full IQ-TREE search and ultrafast bootstrap support. Takes a few minutes longer.">
+                        <i class="fas fa-tree mr-2"></i> Thorough Tree
                     </button>
                     <button id="mycomap_refresh_stop_btn" type="button" class="btn btn-outline-gold" hidden
                             title="Stop waiting for the MycoMap BLAST refresh, so the hit counts can be changed">
                         <i class="fas fa-stop mr-2"></i> Stop
                     </button>
                 </div>
+                <p id="mycomap_thorough_tree_note" class="mt-2 text-xs text-gray-500 dark:text-gray-400">
+                    Thorough Tree is slower and adds <strong>bootstrap support</strong> on every branch:
+                    a full IQ-TREE search under the best-fitting model, with 1000 ultrafast bootstraps beside
+                    SH-aLRT. Building it usually takes 1–4 minutes for a typical result of about 130 sequences.
+                </p>
             </div>
             </div>
 
@@ -1346,7 +1401,17 @@
                                 title="Build a tree and post its public link as a Mushroom Observer comment.">
                             <i class="fas fa-tree mr-2"></i> One-Click Tree
                         </button>
+                        <button id="mushroom_observer_thorough_tree_btn" class="btn btn-outline-gold flex-1 min-w-[140px]" disabled
+                                aria-describedby="mushroom_observer_thorough_tree_note"
+                                title="The same one-click tree, built with a full IQ-TREE search and ultrafast bootstrap support. Takes a few minutes longer.">
+                            <i class="fas fa-tree mr-2"></i> Thorough Tree
+                        </button>
                     </div>
+                    <p id="mushroom_observer_thorough_tree_note" class="hidden text-xs text-gray-500 dark:text-gray-400">
+                        Thorough Tree is slower and adds <strong>bootstrap support</strong> on every branch:
+                        a full IQ-TREE search under the best-fitting model, with 1000 ultrafast bootstraps beside
+                        SH-aLRT. Building it usually takes 1–4 minutes for a typical result of about 130 sequences.
+                    </p>
                 </div>
             </div>
             </div>
@@ -1391,7 +1456,20 @@
                     </button>
                 </div>
                 <div class="pipeline-summary">
-                    Pipeline: <strong>MAFFT</strong> → <strong>IQ-TREE (5 iterations)</strong> · <strong>GTR+G</strong> · <strong>1000 SH-aLRT</strong> · <span id="quick_tree_rooting">midpoint root</span>
+                    Quick Tree: <strong>MAFFT</strong> → <strong>IQ-TREE (5 iterations)</strong> · <strong>GTR+G</strong> · <strong>1000 SH-aLRT</strong> · <span id="quick_tree_rooting">midpoint root</span>
+                </div>
+                <!-- Alan 12/14/26 - One click for what Advanced > IQ-TREE runs by default. -->
+                <div class="thorough-tree-block" id="thorough_tree_block">
+                    <button id="thorough_tree_btn" class="btn btn-outline-gold"
+                            aria-describedby="thorough_tree_tagline">
+                        Build Thorough Tree
+                    </button>
+                    <p class="thorough-tree-tagline" id="thorough_tree_tagline">
+                        Slower, with <strong>bootstrap support</strong> on every branch: a full IQ-TREE
+                        search under the best-fitting model, with 1000 ultrafast bootstraps beside
+                        SH-aLRT. Quick Tree reports SH-aLRT only.
+                        <span id="thorough_tree_estimate">Usually 1–4 minutes for a typical 130-sequence tree.</span>
+                    </p>
                 </div>
                 <div class="queue-tools">
                     <button id="clear_queue_btn" class="btn btn-small" disabled>
@@ -2673,6 +2751,7 @@
         // function out of the page on its own. After the dropdown, which can auto-select an
         // "outgroup"-labelled record, so the label never says midpoint while one is set.
         if (typeof refreshQuickTreeRooting === 'function') refreshQuickTreeRooting();
+        if (typeof refreshThoroughTreeEstimate === 'function') refreshThoroughTreeEstimate();
 
         // Alan 5/8/26 - Make the MycoMap filter discoverable by surfacing when it can be used.
         // Update the footer hint and button state so users can see how many metric-bearing hits are in the queue.
@@ -3167,6 +3246,62 @@
         const shortName = name.length > 28 ? `${name.slice(0, 27).trim()}…` : name;
         el.textContent = name ? `rooted on ${shortName}` : 'midpoint root';
         el.title = name ? `Outgroup: ${name}` : 'No outgroup ticked in the queue: the tree is midpoint-rooted';
+    }
+
+    // Alan 12/14/26 - A rough wall time for Build Thorough Tree, from the queue's size.
+    // Fitted to the 57 full IQ-TREE jobs (ModelFinder, UFBoot + --bnni, SH-aLRT) run since
+    // the current IQ-TREE build went live on 2026-10-28: alignment through finished tree
+    // took about 0.113 * n^1.43 seconds for n submitted sequences. Half of those jobs landed
+    // within 0.6x-1.4x of that curve and four in five within 0.3x-2.1x, so the range shown
+    // is 0.5x-2x and worded "usually". Refit if the IQ-TREE build or its flags change.
+    function thoroughTreeEstimateSeconds(count) {
+        return 0.113 * Math.pow(count, 1.43);
+    }
+
+    function thoroughTreeEstimateText(count) {
+        if (!(count >= 3)) return 'Usually 1–4 minutes for a typical 130-sequence tree.';
+        const seconds = thoroughTreeEstimateSeconds(count);
+        const low = seconds * 0.5;
+        const high = seconds * 2;
+        const highMinutes = Math.max(1, Math.round(high / 60));
+        let span;
+        if (high < 45) {
+            span = 'under a minute';
+        } else if (low < 45) {
+            span = highMinutes === 1 ? 'about a minute' : `up to about ${highMinutes} minutes`;
+        } else if (low >= 2700) {
+            // Far past the sizes the fit was made on; do not print a precise range.
+            span = 'an hour or more';
+        } else {
+            const lowMinutes = Math.max(1, Math.round(low / 60));
+            span = lowMinutes === highMinutes
+                ? `about ${lowMinutes} minutes`
+                : `about ${lowMinutes}–${highMinutes} minutes`;
+        }
+        return `Usually ${span} for ${count.toLocaleString()} sequences.`;
+    }
+
+    // Alan 12/14/26 - What every browser-built Thorough Tree posts for the tree step: the
+    // advanced form's values with IQ-TREE selected and nothing else touched. The server-built
+    // flows (iNaturalist, Mushroom Observer) use THOROUGH_TREE_PARAMS in
+    // inaturalist_tree_service.py; keep the two equal. The marker is its own value rather
+    // than 'advanced' so the server applies the one-click presets' per-sequence cap.
+    function thoroughTreeEnginePayload() {
+        return {
+            tree_method: 'iqtree',
+            tree_model: 'MFP',
+            bootstrap: 1000,
+            alrt_replicates: 1000,
+            submission_mode: 'thorough_tree',
+        };
+    }
+
+    function refreshThoroughTreeEstimate() {
+        const el = document.getElementById('thorough_tree_estimate');
+        if (!el) return;
+        el.textContent = thoroughTreeEstimateText(sequenceQueue.length);
+        el.title = 'A rough estimate from past jobs of this size. Long or very diverse '
+            + 'sequences, and a busy server, take longer.';
     }
 
     function setOutgroupFromQueue(index, checked) {
@@ -3844,6 +3979,57 @@
         target.blast_query = true;
     }
 
+    // Alan 12/14/26 - The iNaturalist panel's NCBI BLAST and Mycomap BLAST buttons search
+    // with one observation's sequence, so that observation is the tree's sequence of
+    // interest, as it is for the panel's One-Click Tree and for a pasted BLAST query. They
+    // used to add the hits and flag nothing (job y4z2: the tree was built and no tip was
+    // highlighted). `observation` is the analyze result the button searched from and `url`
+    // what the user entered. The record is looked for among the hits first -- by exact
+    // sequence, then by its iNat number in the label -- and fetched from iNaturalist, the
+    // way Add to Queue does, only when the hits do not include it. Best effort: if it cannot
+    // be found or fetched the queue is left as the hits made it, with no flag. The server's
+    // observation dedup carries the flag to whichever record of the observation it keeps.
+    async function flagInaturalistObservationAsBlastQuery(observation, url) {
+        const flag = (target) => {
+            sequenceQueue.forEach(seq => { if (seq !== target) delete seq.blast_query; });
+            if (target) target.blast_query = true;
+            return Boolean(target);
+        };
+        const clean = value => String(value || '').replace(/\s+/g, '').toUpperCase();
+        try {
+            const wanted = clean(observation && observation.sequence);
+            const idMatch = String((observation && observation.inat_source_url) || url || '')
+                .match(/(?:\/observations\/|^)(\d{1,12})(?:\D|$)/);
+            const label = idMatch
+                ? new RegExp(`(^|[^A-Za-z0-9])iNat${idMatch[1]}(?![0-9])`, 'i') : null;
+            const inQueue = () => (wanted && sequenceQueue.find(seq => clean(seq.sequence) === wanted))
+                || (label && sequenceQueue.find(seq => label.test(String(seq.name || ''))))
+                || null;
+            if (flag(inQueue())) return true;
+            if (!wanted || !url) return flag(null);
+
+            const csrfToken = document.querySelector('meta[name="csrf-token"]').getAttribute('content');
+            const resp = await fetch('/api/inaturalist', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json', 'X-CSRFToken': csrfToken},
+                body: JSON.stringify({url, action: 'fetch_sequences'})
+            });
+            const data = await resp.json();
+            if (!resp.ok || !Array.isArray(data.sequences) || data.sequences.length !== 1) {
+                return flag(null);
+            }
+            const sourceUrl = data.inat_source_url || observation.inat_source_url || url;
+            const record = {...data.sequences[0], inat_source_url: sourceUrl};
+            addSequences([record]);
+            const fetched = clean(record.sequence);
+            return flag(sequenceQueue.find(seq => clean(seq.sequence) === fetched)
+                || sequenceQueue.find(seq => seq.name === record.name)
+                || inQueue());
+        } catch (_) {
+            return flag(null);
+        }
+    }
+
     // Alan 12/3/26 - Collect the NCBI half of a MycoMap BLAST search that was still running
     // at MycoMap.org when its local hits were returned. Checks every 20 s for up to 10
     // minutes; each check is one cheap status read until the results exist.
@@ -4445,6 +4631,7 @@
     const mycomapAllowIdenticalLocationsOption = document.getElementById('mycomap_allow_identical_locations_option');
     const fetchMycomapBtn = document.getElementById('fetch_mycomap_btn');
     const mycomapQuickTreeBtn = document.getElementById('mycomap_quick_tree_btn');
+    const mycomapThoroughTreeBtn = document.getElementById('mycomap_thorough_tree_btn');
     const mycomapRefreshBlastCheckbox = document.getElementById('mycomap_refresh_blast');
     const mycomapRebuildNcbiCheckbox = document.getElementById('mycomap_rebuild_ncbi');
     const mycomapRefreshLocalLimitInput = document.getElementById('mycomap_refresh_local_limit');
@@ -4523,6 +4710,7 @@
         const isValid = isValidMycomapUrl(mycomapValue) || isMycomapSequenceUrl(mycomapValue);
         updateButtonVisuals(fetchMycomapBtn, isValid);
         updateButtonVisuals(mycomapQuickTreeBtn, isValid);
+        updateButtonVisuals(mycomapThoroughTreeBtn, isValid);
         const queueQuickTreeBtn = document.getElementById('quick_tree_btn');
         if (queueQuickTreeBtn) {
             queueQuickTreeBtn.classList.toggle('btn-primary', !isValid);
@@ -5239,53 +5427,61 @@
         // One import at a time: both buttons share the refresh's Stop flag.
         fetchMycomapBtn.disabled = true;
         mycomapQuickTreeBtn.disabled = true;
+        if (mycomapThoroughTreeBtn) mycomapThoroughTreeBtn.disabled = true;
         fetchMycomapBtn.innerHTML = '<i class="fas fa-spinner fa-spin mr-2"></i> Fetching...';
         mycomapBusyButton = fetchMycomapBtn;
         await doFetchMycomap();
         mycomapBusyButton = null;
         fetchMycomapBtn.disabled = false;
         mycomapQuickTreeBtn.disabled = false;
+        if (mycomapThoroughTreeBtn) mycomapThoroughTreeBtn.disabled = false;
         fetchMycomapBtn.innerHTML = '<i class="fas fa-download mr-2"></i> Fetch sequences only';
     });
 
-    mycomapQuickTreeBtn.addEventListener('click', async () => {
+    // Alan 12/14/26 - One handler for both MycoMap tree buttons: `btn` is the one clicked
+    // and `thorough` picks the engine. Everything else (fetch, checks, payload) is shared.
+    async function runMycomapOneClickTree(btn, thorough) {
+        const idleHtml = btn.innerHTML;
+        const restoreButtons = () => {
+            mycomapQuickTreeBtn.disabled = false;
+            if (mycomapThoroughTreeBtn) mycomapThoroughTreeBtn.disabled = false;
+            fetchMycomapBtn.disabled = false;
+            btn.innerHTML = idleHtml;
+        };
         mycomapQuickTreeBtn.disabled = true;
+        if (mycomapThoroughTreeBtn) mycomapThoroughTreeBtn.disabled = true;
         fetchMycomapBtn.disabled = true;
-        mycomapQuickTreeBtn.innerHTML = '<i class="fas fa-spinner fa-spin mr-2"></i> Fetching...';
+        btn.innerHTML = '<i class="fas fa-spinner fa-spin mr-2"></i> Fetching...';
 
-        mycomapBusyButton = mycomapQuickTreeBtn;
+        mycomapBusyButton = btn;
         const ok = await doFetchMycomap();
         mycomapBusyButton = null;
 
         if (!ok) {
-            mycomapQuickTreeBtn.disabled = false;
-            fetchMycomapBtn.disabled = false;
-            mycomapQuickTreeBtn.innerHTML = '<i class="fas fa-magic mr-2"></i> One-Click Tree';
+            restoreButtons();
             return;
         }
 
-        if (!treeSequenceCountCheckPasses('iqtree_fast')) {
-            mycomapQuickTreeBtn.disabled = false;
-            fetchMycomapBtn.disabled = false;
-            mycomapQuickTreeBtn.innerHTML = '<i class="fas fa-magic mr-2"></i> One-Click Tree';
+        if (!treeSequenceCountCheckPasses(thorough ? 'iqtree' : 'iqtree_fast')) {
+            restoreButtons();
             return;
         }
 
-        if (!quickTreeLengthCheckPasses()) {
-            mycomapQuickTreeBtn.disabled = false;
-            fetchMycomapBtn.disabled = false;
-            mycomapQuickTreeBtn.innerHTML = '<i class="fas fa-magic mr-2"></i> One-Click Tree';
+        if (!quickTreeLengthCheckPasses(thorough ? 'Thorough Tree' : 'Quick Tree')) {
+            restoreButtons();
             return;
         }
 
-        mycomapQuickTreeBtn.innerHTML = '<i class="fas fa-spinner fa-spin mr-2"></i> Submitting...';
-        showStatus('Building tree from Mycomap sequences...', 'info');
+        btn.innerHTML = '<i class="fas fa-spinner fa-spin mr-2"></i> Submitting...';
+        showStatus(thorough
+            ? 'Building a thorough tree from Mycomap sequences...'
+            : 'Building tree from Mycomap sequences...', 'info');
 
         const payload = {
             input_type: 'sequence',
             sequence: buildFastaFromQueue(),
             sequence_metadata: buildSequenceMetadataFromQueue(),
-            notes: 'Mycomap Quick Tree',
+            notes: thorough ? 'Mycomap Thorough Tree' : 'Mycomap Quick Tree',
             alignment_method: 'mafft',
             trimming_method: 'trimal_gappy',
             trim_terminal_overhangs: true,
@@ -5296,6 +5492,9 @@
             // an ordinary advanced choice; only the preset carries the 10 kb
             // per-sequence cap.
             submission_mode: 'quick_tree',
+            // Thorough Tree replaces the three engine values above and adds its
+            // UFBoot and SH-aLRT counts.
+            ...(thorough ? thoroughTreeEnginePayload() : {}),
             // Alan 12/10/26 - The queue's ticked outgroup; Quick Tree used to drop it.
             outgroup: outgroupForPayload(),
             // No bootstrap: the preset reports SH-aLRT branch support instead,
@@ -5328,13 +5527,15 @@
             window.location.href = '/job/' + data.job_id;
 
         } catch (e) {
-            reportWorkflowFailure('tree_builder.mycomap_quick_tree', e);
+            reportWorkflowFailure(
+                thorough ? 'tree_builder.mycomap_thorough_tree' : 'tree_builder.mycomap_quick_tree', e);
             showStatus('Submission failed: ' + submissionFailureMessage(e), 'error');
-            mycomapQuickTreeBtn.disabled = false;
-            fetchMycomapBtn.disabled = false;
-            mycomapQuickTreeBtn.innerHTML = '<i class="fas fa-magic mr-2"></i> One-Click Tree';
+            restoreButtons();
         }
-    });
+    }
+
+    mycomapQuickTreeBtn.addEventListener('click', () => runMycomapOneClickTree(mycomapQuickTreeBtn, false));
+    mycomapThoroughTreeBtn?.addEventListener('click', () => runMycomapOneClickTree(mycomapThoroughTreeBtn, true));
 
     // =========================================================================
     // iNaturalist URL Fetch
@@ -5350,6 +5551,7 @@
     const inaturalistAddBtn = document.getElementById('inaturalist_add_btn');
     // Alan 5/12/26 - Hook up the "Generate tree and add iNaturalist Phylogenetic Tree field" action.
     const inaturalistTreeBtn = document.getElementById('inaturalist_tree_btn');
+    const inaturalistThoroughTreeBtn = document.getElementById('inaturalist_thorough_tree_btn');
     // Alan 7/10/26 - Let single-observation one-click trees control the queued local MycoMap BLAST size.
     const inaturalistTreeOptions = document.getElementById('inaturalist_tree_options');
     const inaturalistRebuildNcbiCheckbox = document.getElementById('inaturalist_rebuild_ncbi');
@@ -6086,6 +6288,9 @@
             showStatus('No sequence available to BLAST.', 'error');
             return;
         }
+        // Kept for flagInaturalistObservationAsBlastQuery(): the reset below clears both.
+        const searchedObservation = currentInaturalistResult;
+        const searchedUrl = currentInaturalistUrl;
 
         let pending = false;
         inaturalistBlastBtn.disabled = true;
@@ -6112,6 +6317,7 @@
 
             const added = addSequences(data.sequences);
             showStatus(`NCBI BLAST complete! Added ${added} new sequences to queue.`, 'success');
+            await flagInaturalistObservationAsBlastQuery(searchedObservation, searchedUrl);
 
             // Save the query for later use in notes
             lastBlastQuery = 'iNaturalist';
@@ -6145,6 +6351,9 @@
             const rebuildNcbi = Boolean(inaturalistRebuildNcbiCheckbox && inaturalistRebuildNcbiCheckbox.checked);
             const localLimit = inaturalistLocalLimitInput ? inaturalistLocalLimitInput.value : undefined;
             const ncbiLimit = inaturalistNcbiLimitInput ? inaturalistNcbiLimitInput.value : undefined;
+            // Kept for flagInaturalistObservationAsBlastQuery(): the reset below clears both.
+            const searchedObservation = currentInaturalistResult;
+            const searchedUrl = currentInaturalistUrl;
 
             inaturalistMycomapBlastBtn.disabled = true;
             const originalMycomapBlastHtml = inaturalistMycomapBlastBtn.innerHTML;
@@ -6211,6 +6420,7 @@
                 if (result.warnings && result.warnings.length) {
                     showStatus(result.warnings.join(' '), 'info');
                 }
+                await flagInaturalistObservationAsBlastQuery(searchedObservation, searchedUrl);
 
                 lastBlastQuery = 'iNaturalist';
                 inaturalistUrlInput.value = '';
@@ -6286,7 +6496,29 @@
     // BLAST Results field, then post the resulting tree URL back to
     // iNaturalist when the job completes. Backed by /api/inaturalist/tree.
     if (inaturalistTreeBtn) {
-        inaturalistTreeBtn.addEventListener('click', async () => {
+        // Alan 12/14/26 - Thorough Tree mirrors One-Click Tree rather than repeating its
+        // state machine: shown beside it for a single observation (batches stay Quick Tree),
+        // disabled whenever it is, and using whatever replace/keep choice it would. The
+        // main button is hidden and disabled from many places, so watch it instead of
+        // patching each one.
+        const inaturalistTreeActions = document.getElementById('inaturalist_tree_actions');
+        const inaturalistThoroughTreeNote = document.getElementById('inaturalist_thorough_tree_note');
+        const syncInaturalistThoroughTreeButton = () => {
+            const mainHidden = inaturalistTreeBtn.classList.contains('hidden');
+            if (inaturalistTreeActions) inaturalistTreeActions.classList.toggle('hidden', mainHidden);
+            if (!inaturalistThoroughTreeBtn) return;
+            const show = !mainHidden
+                && isSingleInaturalistObservationInput(inaturalistUrlInput.value.trim());
+            inaturalistThoroughTreeBtn.classList.toggle('hidden', !show);
+            if (inaturalistThoroughTreeNote) inaturalistThoroughTreeNote.classList.toggle('hidden', !show);
+            inaturalistThoroughTreeBtn.disabled = inaturalistTreeBtn.disabled;
+        };
+        new MutationObserver(syncInaturalistThoroughTreeButton).observe(
+            inaturalistTreeBtn, {attributes: true, attributeFilter: ['class', 'disabled']});
+        inaturalistUrlInput.addEventListener('input', syncInaturalistThoroughTreeButton);
+        syncInaturalistThoroughTreeButton();
+
+        const runInaturalistOneClickTree = async (thorough = false) => {
             // A taxon page is a sequence search, not a one-click-tree scope;
             // rewriting it hides this button, and the status says to use Submit.
             if (rewriteInaturalistTaxonInput()) return;
@@ -6297,6 +6529,11 @@
             }
 
             const numericOrObservationUrl = isSingleInaturalistObservationInput(input);
+            if (thorough && !numericOrObservationUrl) {
+                syncInaturalistThoroughTreeButton();
+                showStatus('Thorough Tree builds one observation at a time. Enter a single iNaturalist observation.', 'info');
+                return;
+            }
             let preview = currentInaturalistTreePreviewInput === input
                 ? currentInaturalistTreePreview
                 : null;
@@ -6393,7 +6630,8 @@
                         recreate_existing_tree: recreateExistingTree,
                         keep_existing_tree_url: keepExistingTreeUrl,
                         mycomap_local_limit: localBlastLimit,
-                        mycomap_ncbi_limit: ncbiBlastLimit
+                        mycomap_ncbi_limit: ncbiBlastLimit,
+                        thorough_tree: Boolean(thorough)
                     };
                 if (!isBatch && preview?.needs_mycomap_org_choice && selectedInaturalistMycomapOrgSequenceId) {
                     payload.mycomap_org_sequence_id = selectedInaturalistMycomapOrgSequenceId;
@@ -6441,7 +6679,9 @@
                 inaturalistTreeBtn.disabled = false;
                 inaturalistTreeBtn.innerHTML = origHtml;
             }
-        });
+        };
+        inaturalistTreeBtn.addEventListener('click', () => runInaturalistOneClickTree(false));
+        inaturalistThoroughTreeBtn?.addEventListener('click', () => runInaturalistOneClickTree(true));
     }
 
     // =========================================================================
@@ -6472,6 +6712,7 @@
     }
     const mushroomObserverAddBtn = document.getElementById('mushroom_observer_add_btn');
     const mushroomObserverTreeBtn = document.getElementById('mushroom_observer_tree_btn');
+    const mushroomObserverThoroughTreeBtn = document.getElementById('mushroom_observer_thorough_tree_btn');
     const mushroomObserverTreeOptions = document.getElementById('mushroom_observer_tree_options');
     const mushroomObserverLocalLimit = document.getElementById('mushroom_observer_local_limit');
     const mushroomObserverNcbiLimit = document.getElementById('mushroom_observer_ncbi_limit');
@@ -6514,6 +6755,7 @@
         mushroomObserverBlastBtn.disabled = !hasSelection;
         mushroomObserverAddBtn.disabled = !hasSelection;
         mushroomObserverTreeBtn.disabled = !hasSelection;
+        if (mushroomObserverThoroughTreeBtn) mushroomObserverThoroughTreeBtn.disabled = !hasSelection;
         mushroomObserverTreeOptions.classList.toggle('hidden', !hasSelection);
     }
 
@@ -6760,16 +7002,36 @@
         }
     });
 
-    mushroomObserverTreeBtn.addEventListener('click', async () => {
+    // Alan 12/14/26 - The Thorough Tree note shows and hides with the action row.
+    {
+        const note = document.getElementById('mushroom_observer_thorough_tree_note');
+        if (note && mushroomObserverActions) {
+            const syncNote = () => note.classList.toggle(
+                'hidden', mushroomObserverActions.classList.contains('hidden'));
+            new MutationObserver(syncNote).observe(
+                mushroomObserverActions, {attributes: true, attributeFilter: ['class']});
+            syncNote();
+        }
+    }
+
+    // Alan 12/14/26 - One handler for both Mushroom Observer tree buttons; `thorough`
+    // asks the server for the full IQ-TREE engine instead of Quick Tree.
+    async function runMushroomObserverOneClickTree(btn, thorough) {
         const selected = selectedMushroomObserverSequence();
         if (!selected || !currentMushroomObserverInput) {
             showStatus('Choose an ITS sequence first.', 'error');
             return;
         }
-        const originalHtml = mushroomObserverTreeBtn.innerHTML;
-        mushroomObserverTreeBtn.disabled = true;
-        mushroomObserverTreeBtn.innerHTML = '<i class="fas fa-spinner fa-spin mr-2"></i> Queueing Tree...';
-        showStatus('Queueing the Mushroom Observer one-click tree...', 'info');
+        const originalHtml = btn.innerHTML;
+        const setTreeButtonsDisabled = (disabled) => {
+            mushroomObserverTreeBtn.disabled = disabled;
+            if (mushroomObserverThoroughTreeBtn) mushroomObserverThoroughTreeBtn.disabled = disabled;
+        };
+        setTreeButtonsDisabled(true);
+        btn.innerHTML = '<i class="fas fa-spinner fa-spin mr-2"></i> Queueing Tree...';
+        showStatus(thorough
+            ? 'Queueing the Mushroom Observer thorough tree...'
+            : 'Queueing the Mushroom Observer one-click tree...', 'info');
         try {
             const csrfToken = document.querySelector('meta[name="csrf-token"]').getAttribute('content');
             const response = await fetch('/api/mushroom-observer/tree', {
@@ -6780,7 +7042,8 @@
                     sequence_id: selected.id,
                     rebuild_ncbi_blast: Boolean(mushroomObserverRebuildNcbi.checked),
                     mycomap_local_limit: Math.max(1, Math.min(500, parseInt(mushroomObserverLocalLimit.value, 10) || 50)),
-                    mycomap_ncbi_limit: Math.max(1, Math.min(500, parseInt(mushroomObserverNcbiLimit.value, 10) || 100))
+                    mycomap_ncbi_limit: Math.max(1, Math.min(500, parseInt(mushroomObserverNcbiLimit.value, 10) || 100)),
+                    thorough_tree: Boolean(thorough)
                 })
             });
             const data = await response.json();
@@ -6790,10 +7053,15 @@
         } catch (error) {
             reportWorkflowFailure('tree_builder.mushroom_observer_tree', error);
             showStatus('Mushroom Observer tree error: ' + error.message, 'error');
-            mushroomObserverTreeBtn.disabled = false;
-            mushroomObserverTreeBtn.innerHTML = originalHtml;
+            setTreeButtonsDisabled(false);
+            btn.innerHTML = originalHtml;
         }
-    });
+    }
+
+    mushroomObserverTreeBtn.addEventListener('click',
+        () => runMushroomObserverOneClickTree(mushroomObserverTreeBtn, false));
+    mushroomObserverThoroughTreeBtn?.addEventListener('click',
+        () => runMushroomObserverOneClickTree(mushroomObserverThoroughTreeBtn, true));
 
     // =========================================================================
     // Toggle Advanced Panel
@@ -6889,6 +7157,77 @@
             showStatus('Submission Failed: ' + submissionFailureMessage(e), 'error');
             btn.disabled = false;
             btn.innerHTML = '▶ Build Quick Tree';
+        }
+    });
+
+    // =========================================================================
+    // Thorough Tree Submit
+    //
+    // Alan 12/14/26 - The same job as Advanced with IQ-TREE picked and nothing else
+    // touched: MAFFT, trimAl gap-threshold, ModelFinder, the full tree search, 1000
+    // ultrafast bootstraps (the worker adds --bnni) and 1000 SH-aLRT. Keep the values
+    // below equal to the advanced form's defaults for IQ-TREE.
+    // =========================================================================
+    document.getElementById('thorough_tree_btn')?.addEventListener('click', async () => {
+        const btn = document.getElementById('thorough_tree_btn');
+
+        if (!treeSequenceCountCheckPasses('iqtree')) return;
+        // The same barcode-length ceiling as Quick Tree: both are presets with no form.
+        if (!quickTreeLengthCheckPasses('Thorough Tree')) return;
+
+        btn.disabled = true;
+        btn.innerHTML = '<i class="fas fa-spinner fa-spin mr-2"></i> Submitting...';
+        showStatus('Submitting Thorough Tree analysis...', 'info');
+
+        let notes = document.getElementById('job_notes').value.trim();
+        if (!notes) {
+            if (lastBlastQuery && sequenceQueue.length > 0) {
+                notes = isGenBankAccession(lastBlastQuery) ? `BLAST ${lastBlastQuery}` : 'BLAST';
+            } else {
+                notes = 'Thorough Tree';
+            }
+        }
+
+        const payload = {
+            input_type: 'sequence',
+            sequence: buildFastaFromQueue(),
+            sequence_metadata: buildSequenceMetadataFromQueue(),
+            notes: notes,
+            alignment_method: 'mafft',
+            trimming_method: 'trimal_gappy',
+            trim_terminal_overhangs: true,
+            ...thoroughTreeEnginePayload(),
+            outgroup: outgroupForPayload(),
+            import_filter_details: getImportFilterDetailsForPayload(),
+            mycomap_blast_url: getMycomapBlastUrlForPayload(),
+            inat_source_url: getInaturalistSourceUrlForPayload()
+        };
+
+        try {
+            const csrfToken = document.querySelector('meta[name="csrf-token"]').getAttribute('content');
+            const resp = await fetchJobSubmission({
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'X-CSRFToken': csrfToken
+                },
+                body: JSON.stringify(payload)
+            });
+
+            const data = await resp.json();
+
+            if (!resp.ok) {
+                throw httpError(resp, data.message || data.error || 'Server error');
+            }
+
+            showStatus('Job submitted successfully! Redirecting...', 'success');
+            window.location.href = '/job/' + data.job_id;
+
+        } catch (e) {
+            reportWorkflowFailure('tree_builder.submit_thorough_tree', e);
+            showStatus('Submission Failed: ' + submissionFailureMessage(e), 'error');
+            btn.disabled = false;
+            btn.textContent = 'Build Thorough Tree';
         }
     });
 
@@ -7686,12 +8025,12 @@
 
     // Returns true when the submission may go ahead; shows the error and
     // returns false when it may not.
-    function quickTreeLengthCheckPasses() {
+    function quickTreeLengthCheckPasses(presetLabel = 'Quick Tree') {
         const oversized = quickTreeOversizedSequences();
         if (oversized.length === 0) return true;
         const longest = Math.max(...oversized.map(entry => entry.length));
         showStatus(
-            `Quick Tree is intended for barcode-length sequences and does not accept `
+            `${presetLabel} is intended for barcode-length sequences and does not accept `
             + `individual sequences over ${QUICK_TREE_MAX_SEQUENCE_BP.toLocaleString()} bp. `
             + `Use the advanced tree builder for longer loci. `
             + `${oversized.length} sequence(s) exceed the limit; the longest is `
@@ -8059,6 +8398,9 @@
         // it has been pre-filled from that job (see loadJobParamsIntoAdvanced).
         const quickTreeBtn = document.getElementById('quick_tree_btn');
         if (quickTreeBtn) quickTreeBtn.style.display = 'none';
+        // Thorough Tree would likewise submit a brand-new job.
+        const thoroughTreeBlock = document.getElementById('thorough_tree_block');
+        if (thoroughTreeBlock) thoroughTreeBlock.style.display = 'none';
 
         // --- PRE-FILL ADVANCED PANEL FROM THIS JOB'S SETTINGS ---
         (async () => {

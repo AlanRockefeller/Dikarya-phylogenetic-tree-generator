@@ -3465,6 +3465,14 @@ def inaturalist_tree():
     ncbi_limit, ncbi_limit_error = _mycomap_rerun_limit_from_request(data, "ncbi")
     if ncbi_limit_error:
         return jsonify({"status": "error", "error": ncbi_limit_error}), 422
+    # The Thorough Tree button: full IQ-TREE with bootstrap support instead of
+    # the Quick Tree engine. Single observations only.
+    thorough_tree, thorough_tree_ok = coerce_bool(data.get('thorough_tree'), default=False)
+    if not thorough_tree_ok:
+        return jsonify({
+            "status": "error",
+            "error": "thorough_tree must be a boolean.",
+        }), 422
     # The MycoMap.org sequence chosen in the preview when the observation has
     # no DNA field on iNaturalist and MycoMap.org holds several.
     org_sequence_id = data.get('mycomap_org_sequence_id')
@@ -3490,6 +3498,7 @@ def inaturalist_tree():
                 mycomap_ncbi_limit=ncbi_limit,
                 public_base_url=request.url_root,
                 mycomap_org_sequence_id=org_sequence_id,
+                thorough_tree=thorough_tree,
             )
             return jsonify(result), 202
         if rebuild_ncbi_blast or recreate_existing_tree or keep_existing_tree_url:
@@ -3498,6 +3507,14 @@ def inaturalist_tree():
                 "error": (
                     "NCBI BLAST rebuild and existing-tree options are only "
                     "supported for a single iNaturalist observation."
+                ),
+            }), 422
+        if thorough_tree:
+            return jsonify({
+                "status": "error",
+                "error": (
+                    "Thorough Tree is only supported for a single iNaturalist "
+                    "observation."
                 ),
             }), 422
         if not resolved_type:
@@ -3850,6 +3867,12 @@ def mushroom_observer_tree():
     ncbi_limit, ncbi_error = _mycomap_rerun_limit_from_request(data, "ncbi")
     if ncbi_error:
         return jsonify({"status": "error", "error": ncbi_error}), 422
+    thorough_tree, thorough_tree_ok = coerce_bool(data.get('thorough_tree'), default=False)
+    if not thorough_tree_ok:
+        return jsonify({
+            "status": "error",
+            "error": "thorough_tree must be a boolean.",
+        }), 422
     try:
         result = create_tree_job(
             raw,
@@ -3859,6 +3882,7 @@ def mushroom_observer_tree():
             mycomap_local_limit=local_limit,
             mycomap_ncbi_limit=ncbi_limit,
             public_base_url=request.url_root,
+            thorough_tree=thorough_tree,
         )
         return jsonify(result), 202
     except MushroomObserverError as exc:
@@ -4100,8 +4124,9 @@ def create_job():
     # Quick Tree's per-sequence ceiling, enforced here as well as in the
     # browser so a request built by hand cannot put a 150 kb genome through
     # MAFFT --auto on the preset that exists for barcode-length reads. Scoped to
-    # the Quick Tree preset shape (see submission_is_quick_tree): the advanced
-    # builder and the v1 API still take whatever length they are given.
+    # the two one-click presets, Quick Tree and Thorough Tree (see
+    # capped_preset_label): the advanced builder and the v1 API still take
+    # whatever length they are given.
     quick_tree_error = quick_tree_length_error(data, job_params.get("sequence", ""))
     if quick_tree_error:
         note_request_failure("quick_tree_sequence_too_long")

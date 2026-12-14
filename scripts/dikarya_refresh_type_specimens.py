@@ -47,6 +47,8 @@ API notes, including why the paging sorts by accession and sends a User-Agent,
 are in mycomap.org.type.specimen.api.txt at the repository root.
 """
 import argparse
+import contextlib
+import fcntl
 import json
 import os
 import re
@@ -142,6 +144,77 @@ def fetch_mycomap_page(page):
             time.sleep(2 * (attempt + 1))
 
 
+# Alan 12/14/26 - MycoMap.org's list now returns typeStatus=type only, and its
+# new classifier left 11 GenBank records it still flags annotatedAsType=Yes,
+# with typeMaterial such as "holotype of Trapeliopsis californica", in
+# "no_evidence" / "candidate" with no decision source at all (AF353566 and ten
+# more, dropped by the 2026-12-14 refresh). That is "not decided", not a
+# curator's "not type" (typeStatus=not_type, decided "manual"), so an accession
+# that leaves the list is looked up once in the full table and kept when
+# MycoMap still holds it annotated as type with type-material text and no
+# not_type verdict.
+MYCOMAP_UNDECIDED_STATUSES = {"no_evidence", "candidate"}
+MAX_RESCUE_LOOKUPS = 300
+
+
+def fetch_mycomap_accession(acc):
+    """MycoMap's rows for one accession across every typeStatus."""
+    query = urlencode({"includeGenbank": "true", "typeStatus": "all",
+                       "search": acc, "limit": 20})
+    request = urllib.request.Request(
+        f"{MYCOMAP_URL}?{query}",
+        headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
+    )
+    for attempt in range(3):
+        try:
+            with diagnostic_urlopen(request, timeout=60) as response:
+                rows = json.load(response).get("specimens") or []
+            return [row for row in rows
+                    if tss.accession_root(row.get("accessionNumber")) == acc]
+        except Exception as exc:
+            if attempt == 2:
+                raise RuntimeError(f"MycoMap lookup of {acc} failed: {exc}") from exc
+            time.sleep(2 * (attempt + 1))
+
+
+def rescue_undecided_types(old_records, records):
+    """Records for accessions that left the list only for want of a decision."""
+    removed = sorted(set(old_records) - set(records))
+    if not removed:
+        return {}
+    if len(removed) > MAX_RESCUE_LOOKUPS:
+        log(f"mycomap: {len(removed)} accessions left the list; too many to look up "
+            f"one by one (limit {MAX_RESCUE_LOOKUPS}), so none is re-checked")
+        return {}
+    rescued = {}
+    for acc in removed:
+        try:
+            rows = fetch_mycomap_accession(acc)
+        except RuntimeError as exc:
+            log(f"mycomap: {exc}; {acc} is dropped as the list says")
+            continue
+        if any(row.get("typeStatus") == "not_type" for row in rows):
+            continue
+        keep = [
+            row for row in rows
+            if row.get("typeStatus") in MYCOMAP_UNDECIDED_STATUSES
+            and str(row.get("annotatedAsType") or "").lower() == "yes"
+            and tss.classify_type_material(" ".join(str(row.get("typeMaterial") or "").split()))
+        ]
+        found, _ = build_snapshot(keep)
+        if acc in found:
+            rescued[acc] = found[acc]
+            event("kept", source="mycomap", accession=acc, status=found[acc].get("status"),
+                  organism=found[acc].get("organism"),
+                  mycomap_type_status=keep[0].get("typeStatus"),
+                  reason="annotated_type_without_decision")
+        time.sleep(0.2)
+    if rescued:
+        log(f"mycomap: kept {len(rescued)} of {len(removed)} accessions that left the list "
+            "while MycoMap still annotates them as type with no decision")
+    return rescued
+
+
 def download_mycomap():
     first = fetch_mycomap_page(1)
     pagination = first["pagination"]
@@ -179,6 +252,59 @@ def write_atomically(path, text):
         raise
 
 
+# Accessions MycoMap's list dropped that NCBI has not answered for yet. The
+# removal is only visible in the run that replaces the snapshot, so without
+# this a timed-out NCBI batch (or a run of the mycomap pass alone) meant the
+# accession was never asked about again unless a recent job still held it.
+RECHECK_PENDING_NAME = "genbank_recheck_pending.json"
+
+
+def read_pending_rechecks():
+    """The queued accessions; empty only when the file does not exist.
+
+    A file that is there but cannot be read or parsed raises instead: read as
+    empty, the next update would replace it and lose what it held.
+    """
+    path = tss.DATA_DIR / RECHECK_PENDING_NAME
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return set()
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"{path} cannot be read ({exc}); fix or delete it") from exc
+    if not isinstance(data, list):
+        raise RuntimeError(f"{path} does not hold a list of accessions; fix or delete it")
+    return {acc for acc in (tss.accession_root(str(item)) for item in data) if acc}
+
+
+def write_pending_rechecks(accessions):
+    write_atomically(tss.DATA_DIR / RECHECK_PENDING_NAME, json.dumps(sorted(accessions)))
+
+
+@contextlib.contextmanager
+def _pending_rechecks_locked():
+    path = tss.DATA_DIR / f"{RECHECK_PENDING_NAME}.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+
+
+def update_pending_rechecks(add=(), remove=()):
+    """Add to and remove from the queue; returns what it holds afterwards.
+
+    A read-modify-write under a lock, never a replacement: a manual refresh can
+    overlap the weekly one, and a run that wrote back the set it read at its
+    start would delete what the other queued in the meantime.
+    """
+    with _pending_rechecks_locked():
+        current = read_pending_rechecks()
+        updated = (current | set(add)) - set(remove)
+        if updated != current:
+            write_pending_rechecks(updated)
+    return updated
+
+
 def run_mycomap(args):
     log("mycomap: downloading the type-specimen list")
     rows = download_mycomap()
@@ -189,6 +315,7 @@ def run_mycomap(args):
 
     path = tss.DATA_DIR / tss.MYCOMAP_SNAPSHOT_NAME
     old_records = tss.mycomap_index()
+    records.update(rescue_undecided_types(old_records, records))
     previous = len(old_records)
     if previous and len(records) < previous * SHRINK_LIMIT and not args.force:
         raise RuntimeError(
@@ -198,7 +325,8 @@ def run_mycomap(args):
     genbank_types = {acc for acc, entry in tss.genbank_index().items() if entry.get("status")}
     if args.dry_run:
         log(f"mycomap: dry run, would write {path} (previously {previous} accessions)")
-        report_mycomap_changes(old_records, records, len(rows), genbank_types)
+        removed = report_mycomap_changes(old_records, records, len(rows), genbank_types)
+        args.mycomap_removed = [acc for acc in removed if acc not in genbank_types]
         return
     payload = {
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -206,6 +334,20 @@ def run_mycomap(args):
         "rows": len(rows),
         "records": records,
     }
+    # Alan 12/14/26 - The 2026-12-14 run dropped 11 accessions that are real
+    # types: MycoMap.org's new type classifier filed GenBank records whose
+    # /type_material qualifier reads "holotype of ..." as "no_evidence", and
+    # the list now returns typeStatus=type only. The genbank pass asks NCBI
+    # about every accession dropped here, so one that GenBank itself calls
+    # type material stays marked whatever MycoMap's list says. Queued on disk
+    # as well, and before the snapshot is replaced: once it is, no later run
+    # can see these removals again, so a failure to queue them stops the pass
+    # with the old snapshot still in place.
+    args.mycomap_removed = sorted(
+        acc for acc in set(old_records) - set(records) if acc not in genbank_types
+    )
+    if args.mycomap_removed:
+        update_pending_rechecks(add=args.mycomap_removed)
     write_atomically(path, json.dumps(payload, ensure_ascii=False, sort_keys=True))
     log(f"mycomap: wrote {path} ({len(records)} accessions, previously {previous})")
     report_mycomap_changes(old_records, records, len(rows), genbank_types)
@@ -225,7 +367,7 @@ def report_mycomap_changes(old_records, records, rows, genbank_types):
     if initial:
         # The first snapshot "adds" the whole list; naming 30,000 accessions
         # would bury every later report, so only the totals are recorded.
-        return
+        return removed
     for acc in added:
         record = records[acc]
         event("added", source="mycomap", accession=acc, status=record.get("status"),
@@ -240,6 +382,7 @@ def report_mycomap_changes(old_records, records, rows, genbank_types):
         event("reclassified", source="mycomap", accession=acc,
               previous_status=old_records[acc].get("status"), status=records[acc].get("status"),
               organism=records[acc].get("organism"))
+    return removed
 
 
 # --------------------------------------------------------------------------
@@ -285,8 +428,22 @@ def run_genbank(args):
     known_genbank = tss.genbank_index()
     known_mycomap = tss.mycomap_index()
     retry_before = (datetime.now(timezone.utc) - timedelta(days=MISSING_RETRY_DAYS)).strftime("%Y-%m-%d")
+    # Dropped from MycoMap's list this run (see run_mycomap), left unanswered
+    # by NCBI in an earlier one, or named with --recheck-accessions: asked
+    # first, whatever is already recorded for them, and never cut by
+    # --max-accessions.
+    pending = read_pending_rechecks()
+    recheck = sorted(
+        acc for acc in set(getattr(args, "mycomap_removed", None) or ()) | pending | {
+            tss.accession_root(a.strip()) for a in (args.recheck_accessions or "").split(",")
+            if a.strip()}
+        if acc and acc not in known_mycomap
+        and not (known_genbank.get(acc) or {}).get("status")
+    )
+    if recheck:
+        log(f"genbank: re-checking {len(recheck)} accession(s) MycoMap no longer lists as type")
     todo, stale_missing = [], []
-    for acc in sorted(candidates):
+    for acc in sorted(candidates - set(recheck)):
         if acc in known_mycomap:
             continue
         entry = known_genbank.get(acc)
@@ -305,13 +462,19 @@ def run_genbank(args):
         log(f"genbank: limiting this run to {args.max_accessions}; the rest are picked up next time")
         deferred = len(todo) - args.max_accessions
         todo = todo[:args.max_accessions]
+    todo = recheck + todo
     if args.dry_run or not todo:
         event("genbank_summary", jobs=jobs, candidates=len(candidates), checked=0,
               added=0, negatives=0, missing=0, unanswered=0, deferred=deferred)
+        if pending and not args.dry_run:
+            # Nothing left to ask: every pending accession is a known type or
+            # back on MycoMap's list.
+            update_pending_rechecks(remove=pending)
         return
 
     found = written = missing = unanswered = 0
     new_types = {}
+    recheck_unanswered = set()
     for start in range(0, len(todo), GENBANK_BATCH):
         batch = todo[start:start + GENBANK_BATCH]
         unchecked = []
@@ -334,12 +497,26 @@ def run_genbank(args):
         # run rather than parked for MISSING_RETRY_DAYS as "no record".
         missing += tss.remember_missing_accessions(set(batch) - returned - set(unchecked))
         unanswered += len(set(unchecked))
+        recheck_unanswered.update(set(unchecked) & set(recheck))
         if unchecked:
             log(f"genbank: {len(unchecked)} of {len(batch)} accessions in the batch starting "
                 f"{batch[0]} were not answered; retried next run")
         log(f"genbank: {min(start + GENBANK_BATCH, len(todo))}/{len(todo)} fetched, {found} types so far")
     log(f"genbank: done, {found} type accessions found, {written} negative answers recorded, "
         f"{missing} accessions NCBI returned no record for")
+    # A dropped accession stays pending until NCBI answers for it and, when the
+    # answer is "type material", until that answer is in the cache: the cache
+    # write reports a failure only in the log, and a type found here but not
+    # stored would otherwise be reported as added and never marked.
+    stored = tss.genbank_index()
+    unstored = {acc for acc in recheck
+                if acc in new_types and not (stored.get(acc) or {}).get("status")}
+    keep = recheck_unanswered | unstored
+    update_pending_rechecks(add=keep, remove=(pending | set(recheck)) - keep)
+    if keep:
+        log(f"genbank: {len(keep)} dropped accession(s) stay queued for the next run "
+            f"({len(recheck_unanswered)} NCBI did not answer for, {len(unstored)} whose "
+            "answer could not be stored)")
     # Every accession asked about here was unknown to both sources, so each type
     # found is newly marked.
     event("genbank_summary", jobs=jobs, candidates=len(candidates), checked=len(todo),
@@ -349,7 +526,8 @@ def run_genbank(args):
         entry = new_types[acc]
         event("added", source="genbank", accession=acc, status=entry.get("status"),
               organism=entry.get("organism"), voucher=entry.get("voucher"),
-              previously_marked="no")
+              previously_marked="no",
+              **({"rechecked": "dropped_by_mycomap"} if acc in recheck else {}))
 
 
 # --------------------------------------------------------------------------
@@ -508,6 +686,9 @@ def main():
                              "in this many days (0 = all)")
     parser.add_argument("--max-accessions", type=int, default=5000,
                         help="genbank pass: most accessions to fetch from NCBI in one run (0 = no limit)")
+    parser.add_argument("--recheck-accessions", default="",
+                        help="genbank pass: comma-separated accessions to ask NCBI about "
+                             "even if no job holds them (e.g. ones MycoMap stopped listing)")
     parser.add_argument("--max-curation-accessions", type=int, default=25000,
                         help="curation pass: most accessions to ask MycoMap.org about in one run "
                              "(0 = no limit; all jobs hold ~212,000)")

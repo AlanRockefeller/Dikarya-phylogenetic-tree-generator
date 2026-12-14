@@ -584,6 +584,23 @@ _MARKUP_START_RE = re.compile(r"<(\?xml|!DOCTYPE|!--|[A-Za-z][\w:.-]*[\s/>])", r
 _HEADER_LINE_RE = re.compile(r"^[ \t]*>", re.M)
 
 
+# Alan 12/14/26 - "aLAIN LSU 11DEC2026.fas" (2026-12-11) was a good six-record
+# FASTA with one run of 12 NUL bytes inside its first sequence, left there by
+# whatever saved it. Any NUL used to mean "binary", so the user was told the
+# file was a PDF, Word or zip file. A NUL is never a base or part of a name, so
+# when the text is FASTA-shaped and the NULs are scattered, they are left to
+# the ordinary checks and removed by the automatic repairs instead. A real
+# binary never starts with '>', and UTF-16 text is about half NULs.
+NUL_MAX_FRACTION = 0.1
+
+
+def _sparse_nul_fasta(sample: str, nul_count: int) -> bool:
+    """A FASTA-shaped text with a few stray NULs, as opposed to a binary file."""
+    if nul_count > NUL_MAX_FRACTION * len(sample):
+        return False
+    return sample.replace("\x00", "").lstrip("\ufeff \t\r\n").startswith(">")
+
+
 def detect_non_fasta_format(text: str):
     """Name the format of input that is plainly not FASTA, else None.
 
@@ -602,8 +619,11 @@ def detect_non_fasta_format(text: str):
     if head.startswith("{\\rtf"):
         return found("rtf")
     sample = text[:8192]
-    if "\x00" in sample or sum(
-            1 for c in sample if c == "�" or (ord(c) < 32 and c not in "\t\r\n\f")
+    nul_count = sample.count("\x00")
+    if nul_count and not _sparse_nul_fasta(sample, nul_count):
+        return found("binary")
+    if sum(
+            1 for c in sample if c == "�" or (ord(c) < 32 and c not in "\t\r\n\f\x00")
     ) > 0.05 * len(sample):
         return found("binary")
     lowered = head.lower()
@@ -687,6 +707,17 @@ def analyze_dna_fasta(fasta_text: str) -> dict:
         if line.startswith(">"):
             current = {"header": line[1:].strip(), "line": line_number, "rows": []}
             records.append(current)
+            if "\x00" in line:
+                # A NUL in a sequence row is an invalid symbol; one in a name
+                # was checked by nothing once sparse NULs stopped meaning
+                # "binary", and the name was queued with it. Reported, so the
+                # automatic repairs remove it as they do from a sequence.
+                issue("nul_in_header",
+                      f"The name on line {line_number} contains a null character "
+                      "(an invisible byte left by the program that saved the "
+                      "file). Remove it, or export the sequences again as FASTA.",
+                      line=line_number, column=raw_line.index("\x00") + 1,
+                      record_name=current["header"].replace("\x00", ""))
         elif quoted_header is not None:
             # Read as the header it plainly is, so its text is not scanned as
             # DNA of the record above (which reported twenty "invalid symbols"
@@ -756,6 +787,7 @@ def analyze_dna_fasta(fasta_text: str) -> dict:
                   "after the header; the record has not been removed.", **details)
         position = 0
         first = None
+        control_line = None
         invalid = set()
         invalid_count = 0
         for line_number, row in record["rows"]:
@@ -766,6 +798,8 @@ def analyze_dna_fasta(fasta_text: str) -> dict:
                 if character.upper() not in VALID_DNA_SYMBOLS:
                     invalid.add(character)
                     invalid_count += 1
+                    if control_line is None and (ord(character) < 32 or character == "\ufffd"):
+                        control_line = line_number
                     if first is None:
                         first_row = row
                         first = {"line": line_number, "column": column,
@@ -781,7 +815,11 @@ def analyze_dna_fasta(fasta_text: str) -> dict:
             is_protein = _reads_as_protein([row for _, row in record["rows"]])
             if is_protein:
                 protein_records += 1
-            header_text = ("" if is_protein else
+            # Bytes that are not text at all (2026-12-11, "aLAIN LSU
+            # 11DEC2026.fas": control characters and stray '!'/'#' inside
+            # three sequences) were described as "part of a FASTA header".
+            has_control = control_line is not None
+            header_text = ("" if is_protein or has_control else
                            _header_text_in_sequence_row(first_row, first["column"]))
             # Name-like text where the sequence belongs and no real DNA beside
             # it. A short sequence with a typo ('AC!') is not this: its row does
@@ -795,6 +833,12 @@ def analyze_dna_fasta(fasta_text: str) -> dict:
             if is_protein:
                 hint = ("This record reads as a protein (amino-acid) sequence; "
                         "Dikarya builds trees from DNA only.")
+            elif has_control:
+                hint = (f"Line {control_line} contains characters that are not text "
+                        "(invisible control bytes), which usually means the program "
+                        "that saved the file mixed other data into the sequence or the "
+                        "file was damaged. Export the sequences again as FASTA, or "
+                        "check this record against the original trace.")
             elif header_text:
                 hint = (f"Line {first['line']} looks like part of a FASTA header, not "
                         f"DNA: '{header_text}'. A header must start with '>' on its own "

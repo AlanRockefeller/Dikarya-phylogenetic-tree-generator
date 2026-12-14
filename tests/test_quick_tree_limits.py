@@ -28,6 +28,8 @@ from app.services.tree_parameter_validation import (
     ADVANCED_TREE_BUILDER_FIELDS,
     QUICK_TREE_MAX_SEQUENCE_BP,
     QUICK_TREE_SUBMISSION_MODE,
+    THOROUGH_TREE_SUBMISSION_MODE,
+    capped_preset_label,
     oversized_quick_tree_records,
     quick_tree_length_error,
     submission_is_quick_tree,
@@ -243,6 +245,76 @@ class QuickTreeLengthTests(unittest.TestCase):
         error = quick_tree_length_error(QUICK_TREE_BODY, _fasta(12_000, 90_000, 600))
         self.assertIn("2 sequence(s)", error)
         self.assertIn("90,000", error)
+
+
+class ThoroughTreeTests(unittest.TestCase):
+    """Build Thorough Tree is a one-click preset too, and carries the same cap.
+
+    Its parameters are the advanced form's IQ-TREE defaults, so only the marker
+    can tell it from an advanced submission.
+    """
+
+    BODY = {
+        "input_type": "sequence",
+        "alignment_method": "mafft",
+        "trimming_method": "trimal_gappy",
+        "trim_terminal_overhangs": True,
+        "tree_method": "iqtree",
+        "tree_model": "MFP",
+        "bootstrap": 1000,
+        "alrt_replicates": 1000,
+        "submission_mode": THOROUGH_TREE_SUBMISSION_MODE,
+    }
+
+    def test_it_is_capped_and_named_in_the_message(self):
+        error = quick_tree_length_error(self.BODY, _fasta(10_001, 600))
+        self.assertIsNotNone(error)
+        self.assertTrue(error.startswith("Thorough Tree is intended"), error)
+        self.assertNotIn("Quick Tree", error)
+        self.assertIsNone(quick_tree_length_error(self.BODY, _fasta(10_000, 600)))
+
+    def test_it_is_not_quick_tree(self):
+        self.assertFalse(submission_is_quick_tree(self.BODY))
+        self.assertEqual(capped_preset_label(self.BODY), "Thorough Tree")
+        self.assertEqual(capped_preset_label(QUICK_TREE_BODY), "Quick Tree")
+
+    def test_the_same_parameters_from_the_advanced_form_are_not_capped(self):
+        advanced = dict(self.BODY, submission_mode=ADVANCED_SUBMISSION_MODE)
+        self.assertIsNone(capped_preset_label(advanced))
+        self.assertIsNone(quick_tree_length_error(advanced, _fasta(150_000, 600)))
+
+    def test_the_button_posts_the_marker_the_server_reads(self):
+        html = TEMPLATE.read_text(encoding="utf-8")
+        start = html.index("    function thoroughTreeEnginePayload() {")
+        engine = html[start:html.index("    function refreshThoroughTreeEstimate() {", start)]
+        self.assertIn(f"submission_mode: '{THOROUGH_TREE_SUBMISSION_MODE}'", engine)
+        # The browser-built payload and the server-built one are the same engine.
+        from app.services.inaturalist_tree_service import THOROUGH_TREE_PARAMS
+        for key, value in THOROUGH_TREE_PARAMS.items():
+            literal = f"'{value}'" if isinstance(value, str) else str(value)
+            self.assertIn(f"{key}: {literal},", engine)
+
+        start = html.index("document.getElementById('thorough_tree_btn')?.addEventListener")
+        handler = html[start:start + 3500]
+        self.assertIn("...thoroughTreeEnginePayload(),", handler)
+        self.assertIn("quickTreeLengthCheckPasses('Thorough Tree')", handler)
+
+        start = html.index("    async function runMycomapOneClickTree(btn, thorough) {")
+        handler = html[start:start + 4500]
+        self.assertIn("...(thorough ? thoroughTreeEnginePayload() : {}),", handler)
+        self.assertIn("quickTreeLengthCheckPasses(thorough ? 'Thorough Tree' : 'Quick Tree')", handler)
+
+    def test_the_server_built_flows_switch_engine_on_the_flag(self):
+        from app.services.inaturalist_tree_service import (
+            DEFAULT_TREE_PARAMS,
+            THOROUGH_TREE_PARAMS,
+            one_click_tree_engine_params,
+        )
+        quick = one_click_tree_engine_params(False)
+        self.assertEqual(quick["tree_method"], DEFAULT_TREE_PARAMS["tree_method"])
+        self.assertNotIn("bootstrap", quick)  # Quick Tree never claimed one
+        self.assertEqual(one_click_tree_engine_params(True), THOROUGH_TREE_PARAMS)
+        self.assertEqual(THOROUGH_TREE_PARAMS["tree_method"], "iqtree")
 
 
 class ServerEnforcementTests(unittest.TestCase):

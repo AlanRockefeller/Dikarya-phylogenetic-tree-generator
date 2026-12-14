@@ -721,6 +721,49 @@ When a new CLI version is published:
   cost would have to be tied to the work itself (total bases x sequence count
   against the aligner that will run), not to which button was pressed. The v1
   API is untouched.
+- **Build Thorough Tree is the advanced form's IQ-TREE defaults behind one
+  click** (added 2026-12-14, queue footer of the Tree Builder): MAFFT, trimAl
+  gap-threshold, `-m MFP`, the full search, `-B 1000 --bnni` and `--alrt 1000`.
+  It adds no pipeline code; keep its payload equal to what Advanced sends with
+  IQ-TREE selected and nothing else touched. It posts `submission_mode:
+  "thorough_tree"`, which is not Quick Tree (`submission_is_quick_tree()` is
+  false) but carries the same 10 kb per-sequence cap through
+  `capped_preset_label()`. The time shown under the button is
+  `thoroughTreeEstimateSeconds()` in `sequence_entry.html`, `0.113 * n^1.43`
+  seconds for n queued sequences, fitted to the 57 full IQ-TREE jobs run on the
+  build live since 2026-10-28 and displayed as 0.5x-2x; refit it when the
+  IQ-TREE build or those flags change. What the button buys is mainly support
+  (UFBoot beside SH-aLRT, under a fitted model): in 91 full runs under 200
+  sequences the long search beat its own first five iterations by more than 2
+  log-likelihood units 22 times, so do not word it as a better topology.
+
+  **Every one-click tree button has a Thorough Tree twin, four in all**: the
+  queue footer, and the MycoMap, iNaturalist and Mushroom Observer panels. Each
+  pair shares one handler that takes a `thorough` flag
+  (`runMycomapOneClickTree`, `runInaturalistOneClickTree`,
+  `runMushroomObserverOneClickTree`); do not fork a second copy. The two
+  browser-built payloads take the engine from `thoroughTreeEnginePayload()`;
+  the two server-built flows post `thorough_tree: true`, which is stored in the
+  job's `_inat_tree_preparation` / `_mo_tree_preparation` block and read back by
+  the worker, and take it from `THOROUGH_TREE_PARAMS` /
+  `one_click_tree_engine_params()` in `inaturalist_tree_service.py`. A test
+  asserts the browser and server engines are equal. The iNaturalist twin is
+  for a single observation only: a username or project batch stays Quick Tree
+  (the route answers 422), and the button follows One-Click Tree's hidden and
+  disabled state through a MutationObserver rather than repeating its state
+  machine. The time estimate is live only in the queue footer; the three
+  panels show a fixed "usually 1-4 minutes" because the sequence count is not
+  known before the fetch.
+- **Every path that searches with one sequence must flag it as the BLAST
+  query.** `blast_query: true` on a queue record is what makes the worker set
+  the tree's sequence of interest (`apply_blast_query_sequence_of_interest()`),
+  and the observation dedup carries the flag to the record it keeps. The Tree
+  Builder's BLAST panels set it with `markBlastQueryInQueue()`; the iNaturalist
+  panel's NCBI BLAST and Mycomap BLAST buttons set it with
+  `flagInaturalistObservationAsBlastQuery()`, which looks for the observation
+  among the hits (exact sequence, then its `iNat<id>` label) and fetches its
+  record only when the hits lack it. Before 2026-12-14 those two buttons
+  flagged nothing, so their trees had no highlighted tip (job y4z2).
 - **Quick Tree runs `iqtree_fast`, not FastTree.** Since 2026-09-17 the preset
   is IQ-TREE 3 `-n 5 --alrt 1000` under a fixed GTR+G, run by `_run_iqtree(…,
   fast=True)` — on real job alignments it finds trees 10 to 200 log-likelihood
@@ -907,7 +950,12 @@ When a new CLI version is published:
   `cache/blast`). If the processed snapshot is absent on a fresh deployment,
   the app reads and normalizes the committed raw API dump
   (`mycomap-type-specimens.json`) as a fallback; the weekly refresh replaces
-  it with the current processed snapshot. Neither
+  it with the current processed snapshot. MycoMap's list returns
+  `typeStatus=type` only, so an accession that leaves it is looked up once in
+  the full table (`rescue_undecided_types()`) and kept when MycoMap still
+  annotates it as type, with type-material text, in `no_evidence`/`candidate`
+  -- "undecided", which dropped 11 real holotypes on 2026-12-14. A
+  `not_type` row anywhere is a curator's verdict and is always honoured. Neither
   source contains the other: the MycoMap list holds no
   RefSeq `NR_` records, and 93% of the `NR_` accessions in existing jobs are
   types. Never match on organism name -- that marks every sequence of a species

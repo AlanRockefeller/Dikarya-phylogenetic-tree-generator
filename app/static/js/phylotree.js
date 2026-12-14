@@ -1,9 +1,25 @@
 // Alan 7/18/26 - Record the vendored phylotree source, version, license, and local-modification policy.
+// Alan 12/14/26 - Record that upstream was reviewed through 2.7.0 and what was ported from it.
 /*!
  * phylotree.js 2.2.1, with Dikarya changes marked by dated inline comments.
  * Source: https://cdn.jsdelivr.net/npm/phylotree@2.2.1/dist/phylotree.js
  * License: MIT; see ../vendor/licenses/phylotree-LICENSE.txt and
  * ../vendor/THIRD_PARTY_NOTICES.md.
+ *
+ * Upstream reviewed through 2.7.0 (2026-11-18) on 2026-12-14. Ported from it,
+ * each marked "From phylotree <version> (#PR)" where it lands:
+ *   - 2.7.0 #552: collapsed clades in the radial layout (NaN outline, tips
+ *     vanished), nested collapsed clades (stray second shape; toggling inside
+ *     one threw), and a collapsed shape that never moved without transitions.
+ *   - 2.6.1 #533 (hiding only): "Hide this subtree" hides the whole subtree,
+ *     and layout, visibility and clade drawing skip a hidden node's
+ *     descendants instead of drawing them at stale, growing coordinates.
+ * Deliberately not taken: the rest of 2.3.0-2.7.0. Our zoom/camera, branch
+ * width, scale bar and node-menu changes replace the code upstream rewrote
+ * there; the Newick, reroot/delete and zero-length-tree fixes were already
+ * made here independently (8/24/26, 12/13/26); 2.6.1's node CSS classes would
+ * restyle selection; the unrooted layout was declined (unreadable at our
+ * typical 130 tips with ~90-character labels). Start the next review at 2.7.0.
  */
 (function (global, factory) {
   typeof exports === 'object' && typeof module !== 'undefined' ? factory(exports, require('underscore'), require('lodash')) :
@@ -10365,12 +10381,38 @@
     return class_var;
   }
 
+  // Alan 12/14/26 - From phylotree 2.6.1 (#533): a hidden (notshown) node's
+  // descendants are hidden too. tree_layout() stops at a notshown node, so its
+  // descendants were never laid out yet stayed visible, drawn at stale
+  // coordinates that placenodes() rescaled again on every update.
   function nodeVisible(node) {
-    return !(node.hidden || node.notshown || false);
+    return !(node.hidden || nodeOrAncestorNotshown(node));
   }
 
   function nodeNotshown(node) {
     return node.notshown;
+  }
+
+  // Alan 12/14/26 - From phylotree 2.6.1 (#533): true if the node or any
+  // ancestor is notshown. Reads the flag markNotshownSubtrees() caches during
+  // placenodes(), so the check stays O(1) on deep trees; walks the ancestors
+  // when it has not been set yet.
+  function nodeOrAncestorNotshown(node) {
+    if (node.notshown) return true;
+    if (node.notshown_ancestor !== undefined) return node.notshown_ancestor;
+    for (let n = node.parent; n; n = n.parent) {
+      if (n.notshown) return true;
+    }
+    return false;
+  }
+
+  // Alan 12/14/26 - From phylotree 2.6.1 (#533): cache, on every node, whether
+  // one of its ancestors is notshown.
+  function markNotshownSubtrees(root) {
+    root.eachBefore(d => {
+      d.notshown_ancestor =
+        !!d.parent && (!!d.parent.notshown || d.parent.notshown_ancestor);
+    });
   }
 
   function hasHiddenNodes(node) {
@@ -10455,6 +10497,9 @@
     reclassNode: reclassNode,
     nodeVisible: nodeVisible,
     nodeNotshown: nodeNotshown,
+    // Alan 12/14/26 - Exported with the other node helpers, as upstream does.
+    nodeOrAncestorNotshown: nodeOrAncestorNotshown,
+    markNotshownSubtrees: markNotshownSubtrees,
     hasHiddenNodes: hasHiddenNodes,
     isNodeCollapsed: isNodeCollapsed,
     nodeCssSelectors: nodeCssSelectors,
@@ -10477,7 +10522,20 @@
     let collapsed_clades = enclosure
       .selectAll(cladeCssSelectors(this.css_classes))
       .data(
-        this.phylotree.nodes.descendants().filter(isNodeCollapsed),
+        // Alan 12/14/26 - From phylotree 2.7.0 (#552) and 2.6.1 (#533): draw only
+        // clades that were laid out this pass. A clade nested in a collapsed
+        // clade (hidden) or inside a hidden subtree keeps a stale outline, and
+        // drawing it left a second shape on screen.
+        this.phylotree.nodes
+          .descendants()
+          .filter(
+            d =>
+              isNodeCollapsed(d) &&
+              Array.isArray(d.collapsed) &&
+              d.collapsed.length > 0 &&
+              !d.hidden &&
+              !nodeOrAncestorNotshown(d)
+          ),
         function(d) {
           return d.id || (d.id = ++node_id);
         }
@@ -10569,7 +10627,11 @@
         .attr("class", this.css_classes["clade"])
         .merge(collapsed_clades)
         .attr("d", function(d) {
-          return (d.collapsed_clade ? d.collapsed_clade : d.collapsed_clade = spline(d.collapsed));
+          // Alan 12/14/26 - From phylotree 2.7.0 (#552): always draw from the
+          // current layout. The cached outline was never redrawn without
+          // transitions (Dikarya turns them off), so a collapsed clade's shape
+          // stayed put when a width change or another collapse moved its node.
+          return (d.collapsed_clade = spline(d.collapsed));
         });
     }
   }
@@ -10706,7 +10768,8 @@
   }
 
   function edgeVisible(edge) {
-    return !(edge.target.hidden || edge.target.notshown || false);
+    // Alan 12/14/26 - From phylotree 2.6.1 (#533): a branch inside a hidden subtree is hidden.
+    return !(edge.target.hidden || nodeOrAncestorNotshown(edge.target));
   }
 
   function edgeCssSelectors(css_classes) {
@@ -11501,7 +11564,16 @@
             .text("Hide this " + (isLeafNode(node) ? "node" : "subtree"))
             .on("click", d => {
               menu_object.style("display", "none");
-              this.modifySelection([node], "notshown", true, true)
+              // Alan 12/14/26 - From phylotree 2.6.1 (#533): hide the whole subtree,
+              // mirroring "Show all descendant nodes". Toggling only the clicked
+              // node left every descendant drawn.
+              this.modifySelection(
+                [node].concat(selectAllDescendants(node, true, true)),
+                "notshown",
+                true,
+                true,
+                "true"
+              )
                 .updateHasHiddenNodes()
                 .update();
             });
@@ -13060,6 +13132,10 @@
      * @returns The current ``phylotree``.
      */
     placenodes() {
+      // Alan 12/14/26 - From phylotree 2.6.1 (#533): refresh the hidden-ancestor
+      // flags nodeVisible()/edgeVisible() read before anything is placed.
+      markNotshownSubtrees(this.phylotree.nodes);
+
       this._extents = [
         [0, 0],
         [0, 0]
@@ -13103,6 +13179,10 @@
       // Alan 12/13/26 - A zero-depth tree has nothing to measure, so it draws no axis.
       this.draw_scale_bar = this.options["show-scale"] && this.do_scaling && this._extents[1][1] > 0;
 
+      // Alan 12/14/26 - Pixels per unit of branch length in the radial layout, set where the
+      // nodes are placed so the radial scale bar below is built from the same number.
+      let radial_px_per_unit = null;
+
       // this is a hack so that phylotree.pad_height would return ruler spacing
       this.offsets[1] = Math.max(
         this.font_size,
@@ -13143,7 +13223,14 @@
 
         let max_r = 0;
 
+        // Alan 12/14/26 - From phylotree 2.6.1 (#533): hidden (notshown) nodes and
+        // their descendants are not laid out and keep stale coordinates; leave
+        // them out of the transforms and extents.
+        const shown = d => !nodeOrAncestorNotshown(d);
+
         this.phylotree.nodes.each(d => {
+          // Alan 12/14/26 - Skip hidden subtrees (#533).
+          if (!shown(d)) return;
           let my_circ_position = d.x * this.scales[0];
           d.angle = (2 * Math.PI * my_circ_position) / effective_span;
           d.text_angle = d.angle - Math.PI / 2;
@@ -13155,6 +13242,8 @@
         this.do_lr(at_least_one_dimension_fixed);
 
         this.phylotree.nodes.each(d => {
+          // Alan 12/14/26 - Skip hidden subtrees (#533).
+          if (!shown(d)) return;
           d.radius = (d.y * this.scales[1]) / this.size[1];
           max_r = Math.max(d.radius, max_r);
         });
@@ -13162,7 +13251,8 @@
         let annular_shift = 0;
 
         this.phylotree.nodes.each(d => {
-          if (!d.children) {
+          // Alan 12/14/26 - Skip hidden subtrees (#533).
+          if (!d.children && shown(d)) {
             let my_circ_position = d.x * this.scales[0];
             if (last_child_angle !== null) {
               let required_spacing = my_circ_position - last_circ_position,
@@ -13233,7 +13323,13 @@
           this.radius *= scaler;
         }
 
+        // Alan 12/14/26 - d.radius is d.y * scales[1] / size[1] (above) and cartesianToPolar
+        // multiplies it by this.radius. Read size[1] here: it is replaced after the loop.
+        radial_px_per_unit = (this.radius * this.scales[1]) / this.size[1];
+
         this.phylotree.nodes.each(d => {
+          // Alan 12/14/26 - Skip hidden subtrees (#533).
+          if (!shown(d)) return;
           cartesianToPolar(
             d,
             this.radius,
@@ -13257,11 +13353,19 @@
             );
           }
 
-          if (d.collapsed) {
+          // Alan 12/14/26 - From phylotree 2.7.0 (#552): a clade nested in a
+          // collapsed clade is not laid out; its flag is `true` (which threw on
+          // .map) or an outline left over from an earlier layout.
+          if (Array.isArray(d.collapsed) && !d.hidden) {
             d.collapsed = d.collapsed.map(p => {
               let z = {};
               z.x = p[0];
               z.y = p[1];
+              // Alan 12/14/26 - From phylotree 2.7.0 (#552): give each outline
+              // point the radius the nodes get above (d.y * scales[1] / size[1]).
+              // Without it cartesianToPolar returned NaN, so a collapsed clade
+              // in the radial layout drew nothing and its tips vanished.
+              z.radius = (p[1] * this.scales[1]) / this.size[1];
               z = cartesianToPolar(
                 z,
                 this.radius,
@@ -13301,6 +13405,9 @@
         this.right_most_leaf = 0;
 
         this.phylotree.nodes.each(d => {
+          // Alan 12/14/26 - From phylotree 2.6.1 (#533): hidden nodes (and their
+          // descendants) are not laid out; do not rescale their stale coordinates.
+          if (nodeOrAncestorNotshown(d)) return;
 
           d.x *= this.scales[0];
           d.y *= this.scales[1]*.8;
@@ -13317,7 +13424,9 @@
             );
           }
 
-          if (d.collapsed) {
+          // Alan 12/14/26 - From phylotree 2.7.0 (#552): same nested-clade guard as
+          // the radial branch (`true.forEach` threw).
+          if (Array.isArray(d.collapsed) && !d.hidden) {
             d.collapsed.forEach(p => {
               p[0] *= this.scales[0];
               p[1] *= this.scales[1]*.8;
@@ -13341,17 +13450,21 @@
         let domain_limit, range_limit;
 
         if (this.radial()) {
+          // Alan 12/14/26 - The radial bar assumed radius / extent pixels per unit, but the
+          // branches are drawn at radius * scales[1] / size[1] (label width and offsets come
+          // out of scales[1]), so the bar read 4-16% long. Use the drawn scale; keep the old
+          // expression only if that is not a usable number.
+          if (!(radial_px_per_unit > 0 && Number.isFinite(radial_px_per_unit))) {
+            radial_px_per_unit = this.radius / this._extents[1][1];
+          }
+
           range_limit = Math.min(this.radius / 5, 50);
           domain_limit = Math.pow(
             10,
-            Math.ceil(
-              Math.log((this._extents[1][1] * range_limit) / this.radius) /
-                Math.log(10)
-            )
+            Math.ceil(Math.log(range_limit / radial_px_per_unit) / Math.log(10))
           );
-          
 
-          range_limit = domain_limit * (this.radius / this._extents[1][1]);
+          range_limit = domain_limit * radial_px_per_unit;
 
           if (range_limit < 30) {
             let stretch = Math.ceil(30 / range_limit);

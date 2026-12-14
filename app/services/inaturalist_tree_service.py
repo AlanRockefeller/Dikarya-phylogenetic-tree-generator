@@ -269,6 +269,138 @@ PLAIN_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_. -]{0,198}[A-Za-z0-9]$")
 # observation list.
 OBSERVATIONS_SUBPAGES = {"identify", "upload", "export", "new", "search"}
 
+# Alan 12/14/26 - An /observations?project_id=...&nelat=... URL (the project
+# narrowed to a map area) was queued as the whole statewide project: only the
+# project survived parsing. These search filters now travel with the scope. It
+# is an explicit allowlist, each value checked for its shape, so nothing else a
+# pasted URL carries ever reaches the iNaturalist query.
+_INAT_COORD_RE = re.compile(r"^-?\d{1,3}(?:\.\d{1,20})?$", re.ASCII)
+_INAT_ID_LIST_RE = re.compile(r"^\d{1,10}(?:,\d{1,10}){0,19}$", re.ASCII)
+_INAT_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$", re.ASCII)
+_INAT_RADIUS_RE = re.compile(r"^\d{1,5}(?:\.\d{1,6})?$", re.ASCII)
+_INAT_QUALITY_GRADES = {"research", "needs_id", "casual"}
+
+
+def _inat_coord(limit: float):
+    def check(value: str) -> bool:
+        return bool(_INAT_COORD_RE.match(value)) and abs(float(value)) <= limit
+    return check
+
+
+def _inat_int_list(low: int, high: int, max_digits: int):
+    def check(value: str) -> bool:
+        parts = value.split(",")
+        return len(parts) <= 12 and all(
+            # isascii: str.isdigit() also accepts characters such as a
+            # superscript two, which int() then refuses with ValueError.
+            part.isascii() and part.isdigit() and len(part) <= max_digits
+            and low <= int(part) <= high
+            for part in parts
+        )
+    return check
+
+
+def _inat_date(value: str) -> bool:
+    if not _INAT_DATE_RE.match(value):
+        return False
+    try:
+        datetime.strptime(value, "%Y-%m-%d")
+    except ValueError:
+        return False
+    return True
+
+
+# name -> (value check, short label used to describe the filtered scope)
+OBSERVATION_SEARCH_FILTERS = {
+    "nelat": (_inat_coord(90), "map area"),
+    "nelng": (_inat_coord(180), "map area"),
+    "swlat": (_inat_coord(90), "map area"),
+    "swlng": (_inat_coord(180), "map area"),
+    "lat": (_inat_coord(90), "map circle"),
+    "lng": (_inat_coord(180), "map circle"),
+    "radius": (lambda v: bool(_INAT_RADIUS_RE.match(v)) and float(v) > 0, "map circle"),
+    "place_id": (lambda v: bool(_INAT_ID_LIST_RE.match(v)), "place"),
+    "taxon_id": (lambda v: bool(_INAT_ID_LIST_RE.match(v)), "taxon"),
+    "d1": (_inat_date, "date"),
+    "d2": (_inat_date, "date"),
+    "month": (_inat_int_list(1, 12, 2), "month"),
+    "year": (_inat_int_list(1700, 2200, 4), "year"),
+    "quality_grade": (
+        lambda v: len(v) <= 40 and set(v.split(",")) <= _INAT_QUALITY_GRADES,
+        "quality grade",
+    ),
+    "verifiable": (lambda v: v in {"true", "false"}, "verifiable"),
+    "captive": (lambda v: v in {"true", "false"}, "captive"),
+}
+# Values iNaturalist's own filter UI writes to mean "no filter".
+_NO_FILTER_VALUES = {"", "any"}
+# Query parameters that change how iNaturalist's page looks, not which
+# observations it shows. Dropped without comment.
+_OBSERVATION_VIEW_PARAMS = {
+    "subview", "view", "page", "per_page", "order", "order_by", "locale",
+    "preferred_place_id", "utf8", "ttl", "layout",
+}
+
+
+def _observation_search_filters(query_params: Dict[str, List[str]],
+                                scope_key: str) -> Tuple[Dict[str, str], List[str]]:
+    """Return (filters to forward, names of filters that were not forwarded).
+
+    ``scope_key`` (project_id / user_id) is the scope itself, not a filter.
+    A recognised filter with a malformed value is refused rather than dropped:
+    dropping it would silently search more than the user asked for.
+    """
+    filters: Dict[str, str] = {}
+    ignored: List[str] = []
+    for name, values in query_params.items():
+        key = str(name).strip()
+        if key == scope_key or key in _OBSERVATION_VIEW_PARAMS:
+            continue
+        value = str(values[-1] if values else "").strip()
+        if value.lower() in _NO_FILTER_VALUES:
+            continue
+        spec = OBSERVATION_SEARCH_FILTERS.get(key)
+        if spec is None:
+            if len(ignored) < 10:
+                ignored.append(re.sub(r"[^A-Za-z0-9_:\[\] -]", "", key)[:40])
+            continue
+        check, _label = spec
+        if len(value) > 200 or not check(value):
+            raise InatTreeError(
+                f"The iNaturalist URL's {key} filter ({value[:40]!r}) is not "
+                "a value One-Click Tree understands. Copy the URL again from "
+                "iNaturalist's address bar.",
+                failure_code="inat_tree_url_filter_invalid",
+            )
+        filters[key] = value
+    bbox = [k for k in ("nelat", "nelng", "swlat", "swlng") if k in filters]
+    if bbox and len(bbox) != 4:
+        raise InatTreeError(
+            "The iNaturalist URL has only part of a map area (it needs nelat, "
+            "nelng, swlat and swlng). Copy the URL again from iNaturalist's "
+            "address bar.",
+            failure_code="inat_tree_url_filter_invalid",
+        )
+    if ("lat" in filters) != ("lng" in filters) or (
+            "radius" in filters and "lat" not in filters):
+        raise InatTreeError(
+            "The iNaturalist URL has only part of a map circle (it needs lat "
+            "and lng). Copy the URL again from iNaturalist's address bar.",
+            failure_code="inat_tree_url_filter_invalid",
+        )
+    return filters, [name for name in ignored if name]
+
+
+def _describe_observation_filters(filters: Dict[str, str]) -> str:
+    labels: List[str] = []
+    for key in filters:
+        spec = OBSERVATION_SEARCH_FILTERS.get(key)
+        if spec and spec[1] not in labels:
+            labels.append(spec[1])
+    if not labels:
+        return ""
+    return f"{', '.join(labels)} filter{'s' if len(labels) > 1 else ''}"
+
 # iNaturalist observation fields occasionally contain several MycoMap searches
 # for different barcode loci. URL slugs and MycoMap page titles usually name
 # LSU/SSU explicitly, while older ITS searches often have only a specimen name.
@@ -461,6 +593,18 @@ def parse_single_observation_input(raw: str) -> int:
     return int(parsed["observation_id"])
 
 
+def _with_search_filters(candidate: Dict[str, Any],
+                        query_params: Dict[str, List[str]],
+                        scope_key: str) -> Dict[str, Any]:
+    """Attach an /observations URL's search filters to a scope candidate."""
+    filters, ignored = _observation_search_filters(query_params, scope_key)
+    if filters:
+        candidate["filters"] = filters
+    if ignored:
+        candidate["ignored_filters"] = ignored
+    return candidate
+
+
 def parse_inaturalist_tree_input(raw_input: str) -> Dict[str, Any]:
     """Classify Tree Builder iNaturalist one-click input without API calls."""
     if raw_input is None:
@@ -533,24 +677,24 @@ def parse_inaturalist_tree_input(raw_input: str) -> Dict[str, Any]:
             # string. Reading the sub-page name as a login sent the whole URL
             # off to look up a user called "identify".
             if token.lower() not in OBSERVATIONS_SUBPAGES:
-                return {
+                return _with_search_filters({
                     "type": "user_candidate",
                     "value": token,
                     "raw": raw,
                     "normalized": token,
                     "source": "observations_path",
-                }
+                }, query_params, "user_id")
         if path_parts and path_parts[0].lower() == "observations":
             project_values = query_params.get("project_id") or []
             project_value = _clean_candidate(project_values[0]) if project_values else ""
             if project_value:
-                return {
+                return _with_search_filters({
                     "type": "project_candidate",
                     "value": project_value,
                     "raw": raw,
                     "normalized": project_value,
                     "source": "observations_project_id",
-                }
+                }, query_params, "project_id")
             # The shape iNaturalist's own filter UI produces, and the one the
             # Analyze flow beside this has always accepted (see
             # inaturalist_service.validate_inaturalist_url). Rejecting it here
@@ -559,14 +703,14 @@ def parse_inaturalist_tree_input(raw_input: str) -> Dict[str, Any]:
             user_values = query_params.get("user_id") or []
             user_value = _clean_candidate(user_values[0]) if user_values else ""
             if user_value:
-                return {
+                return _with_search_filters({
                     "type": "user_candidate",
                     "value": user_value,
                     "raw": raw,
                     "normalized": user_value,
                     "source": "observations_user_id",
                     "value_kind": "id" if user_value.isdigit() else "login",
-                }
+                }, query_params, "user_id")
         if len(path_parts) >= 2 and path_parts[0].lower() == "people":
             return {
                 "type": "user_candidate",
@@ -1064,28 +1208,49 @@ def _taxon_hint_message(raw: str, hint: Dict[str, Any]) -> str:
             "observation here.")
 
 
-def _scope_from_user(user_info: Dict[str, Any]) -> Dict[str, Any]:
+def _apply_scope_filters(scope: Dict[str, Any],
+                        parsed: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Narrow a scope by the search filters its pasted URL carried."""
+    parsed = parsed or {}
+    filters = {
+        key: value for key, value in (parsed.get("filters") or {}).items()
+        if key in OBSERVATION_SEARCH_FILTERS
+    }
+    if filters:
+        scope["query_params"].update(filters)
+        scope["filters"] = filters
+        scope["display_name"] = (
+            f"{scope['display_name']} ({_describe_observation_filters(filters)})"
+        )
+    if parsed.get("ignored_filters"):
+        scope["ignored_filters"] = list(parsed["ignored_filters"])
+    return scope
+
+
+def _scope_from_user(user_info: Dict[str, Any],
+                     parsed: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     login = _clean_candidate(user_info.get("login"))
-    return {
+    return _apply_scope_filters({
         "type": "user",
         "value": login,
         "display_name": login,
         "query_params": {"user_login": login},
         "user": user_info,
-    }
+    }, parsed)
 
 
-def _scope_from_project(project_info: Dict[str, Any]) -> Dict[str, Any]:
+def _scope_from_project(project_info: Dict[str, Any],
+                        parsed: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     project_id = project_info.get("id")
     if not project_id:
         raise InatTreeError("The matching iNaturalist project did not include an ID.", status=502)
-    return {
+    return _apply_scope_filters({
         "type": "project",
         "value": _clean_candidate(project_info.get("slug")) or str(project_id),
         "display_name": _clean_candidate(project_info.get("display_name")) or str(project_id),
         "query_params": {"project_id": int(project_id)},
         "project": project_info,
-    }
+    }, parsed)
 
 
 def resolve_inaturalist_user_or_project(parsed: Dict[str, Any],
@@ -1118,14 +1283,14 @@ def resolve_inaturalist_user_or_project(parsed: Dict[str, Any],
 
     if preferred_type == "user":
         if user_match:
-            return {"type": "user", "scope": _scope_from_user(user_match)}
+            return {"type": "user", "scope": _scope_from_user(user_match, parsed)}
         return {
             "type": "not_found",
             "message": f"No iNaturalist user or project was found for '{parsed.get('raw') or value}'.",
         }
     if preferred_type == "project":
         if project_match:
-            return {"type": "project", "scope": _scope_from_project(project_match)}
+            return {"type": "project", "scope": _scope_from_project(project_match, parsed)}
         return {
             "type": "not_found",
             "message": f"No iNaturalist user or project was found for '{parsed.get('raw') or value}'.",
@@ -1146,9 +1311,9 @@ def resolve_inaturalist_user_or_project(parsed: Dict[str, Any],
             },
         }
     if user_match:
-        return {"type": "user", "scope": _scope_from_user(user_match)}
+        return {"type": "user", "scope": _scope_from_user(user_match, parsed)}
     if project_match:
-        return {"type": "project", "scope": _scope_from_project(project_match)}
+        return {"type": "project", "scope": _scope_from_project(project_match, parsed)}
     if kind == "plain_candidate":
         hint = lookup_taxon_hint(value)
         if hint:
@@ -1173,61 +1338,106 @@ def resolve_inaturalist_user_or_project(parsed: Dict[str, Any],
     }
 
 
-def _fetch_scope_observation_page(scope: Dict[str, Any], page: int,
-                                  *, required_field: Optional[str] = None,
+def _fetch_scope_observation_page(scope: Dict[str, Any],
+                                  *, id_above: Optional[int] = None,
+                                  required_field: Optional[str] = None,
                                   per_page: int = MAX_PER_PAGE) -> Dict[str, Any]:
     params = dict(scope.get("query_params") or {})
     params.update({
-        "page": int(page),
         "per_page": int(per_page),
         "order_by": "id",
         "order": "asc",
     })
+    if id_above is not None:
+        params["id_above"] = int(id_above)
     if required_field:
         params[f"field:{required_field}"] = ""
     query = urllib.parse.urlencode(params, doseq=True)
     return _http_request(f"{INAT_API_BASE}/observations?{query}")
 
 
-def _scope_total_observations(scope: Dict[str, Any]) -> int:
-    payload = _fetch_scope_observation_page(scope, 1, per_page=1)
+def _scope_total_observations(scope: Dict[str, Any],
+                              required_field: Optional[str] = None) -> int:
+    payload = _fetch_scope_observation_page(
+        scope, per_page=1, required_field=required_field
+    )
     return int(payload.get("total_results") or 0)
 
 
 def _collect_scope_observations_with_field(scope: Dict[str, Any],
                                            field_name: str) -> Dict[int, Dict[str, Any]]:
-    """Return scope observations with one non-empty tree-input field."""
+    """Return scope observations with one non-empty tree-input field.
+
+    Alan 12/14/26 - Pages by id (``id_above`` the last id seen), not by page
+    number: iNaturalist refuses page x per_page past 10,000 with a 403, which
+    failed a CA FunDiS preview after four minutes of paging.
+    """
     observations: Dict[int, Dict[str, Any]] = {}
-    page = 1
-    total_results = 0
+    id_above: Optional[int] = None
     while True:
         payload = _fetch_scope_observation_page(
-            scope, page, required_field=field_name
+            scope, id_above=id_above, required_field=field_name
         )
         results = payload.get("results") or []
-        if page == 1:
-            total_results = int(payload.get("total_results") or 0)
         if not results:
             break
+        last_id = id_above
         for observation in results:
-            if not _has_nonempty_field(observation, field_name):
-                continue
             try:
                 observation_id = int(observation.get("id"))
             except (TypeError, ValueError):
                 continue
+            if last_id is None or observation_id > last_id:
+                last_id = observation_id
+            if not _has_nonempty_field(observation, field_name):
+                continue
             observations[observation_id] = observation
-        if len(results) < MAX_PER_PAGE or (page * MAX_PER_PAGE) >= total_results:
+        # A short page is the last one. A page whose ids did not advance would
+        # ask for the same page again forever, so it ends the walk too.
+        if len(results) < MAX_PER_PAGE or last_id is None or last_id == id_above:
             break
-        page += 1
+        id_above = last_id
         # No sleep here any more: _http_request paces every call through the
         # shared reservation, so an extra one-second sleep would double the
         # gap between pages without making anything safer.
     return observations
 
 
+# Alan 12/14/26 - Each page is one paced request (about a second), so checking
+# a scope costs a second per 200 observations carrying each field. Past this
+# many the preview would page for minutes and the synchronous batch request
+# would outrun nginx. It is the same 10,000 iNaturalist's page-number window
+# allowed before keyset paging, so no scope that used to work is refused; it
+# is refused up front now, with a way forward, instead of after four minutes.
+MAX_SCOPE_FIELD_OBSERVATIONS = 10000
+
+
+def _scope_too_large_error(scope: Dict[str, Any], field_name: str,
+                           total: int) -> InatTreeError:
+    return InatTreeError(
+        f"The {_scope_found_label(scope)} has {total:,} observations "
+        f"with a {field_name} field, more than One-Click Tree can check at "
+        f"once ({MAX_SCOPE_FIELD_OBSERVATIONS:,}). Narrow it on iNaturalist "
+        "(zoom the map in, or filter by place, taxon or date), then paste "
+        "the observation search page's URL here.",
+        status=422,
+        failure_code="inat_tree_scope_too_large",
+        details={
+            "scope_field": field_name,
+            "scope_field_count": total,
+            "scope_field_limit": MAX_SCOPE_FIELD_OBSERVATIONS,
+        },
+    )
+
+
 def _collect_tree_eligible_observations(scope: Dict[str, Any]) -> Dict[str, Any]:
     total_matching = _scope_total_observations(scope)
+    # Two cheap per_page=1 counts first, so a scope too large to page through
+    # fails in seconds rather than after its first field has been walked.
+    for field_name in (MYCOMAP_BLAST_FIELD_NAME, DNA_BARCODE_ITS_FIELD_NAME):
+        field_total = _scope_total_observations(scope, required_field=field_name)
+        if field_total > MAX_SCOPE_FIELD_OBSERVATIONS:
+            raise _scope_too_large_error(scope, field_name, field_total)
     with_mycomap = _collect_scope_observations_with_field(
         scope, MYCOMAP_BLAST_FIELD_NAME
     )
@@ -1597,6 +1807,15 @@ def preview_inaturalist_tree_input(raw_input: str,
     message = _message_for_scope_counts(scope, counts)
     eligible = int(counts.get("eligible_tree_count") or 0)
     login_required = anonymous_batch_limit_exceeded(user, eligible)
+    ignored_filters = scope.get("ignored_filters") or []
+    if ignored_filters:
+        message = (
+            f"{message} The URL's {', '.join(ignored_filters)} "
+            f"filter{'s were' if len(ignored_filters) > 1 else ' was'} not "
+            "applied; One-Click Tree narrows a search by map area, place, "
+            "taxon, date, month, year, quality grade, verifiable and captive "
+            "only."
+        )
     if login_required:
         message = f"{message} {anonymous_batch_limit_message(eligible)}"
     return {
@@ -1604,6 +1823,8 @@ def preview_inaturalist_tree_input(raw_input: str,
         "type": scope["type"],
         "scope_value": scope.get("value"),
         "display_name": scope.get("display_name"),
+        "filters": scope.get("filters") or {},
+        "ignored_filters": ignored_filters,
         **counts,
         "login_required": login_required,
         "anonymous_batch_limit": ANONYMOUS_BATCH_TREE_LIMIT,
@@ -1784,6 +2005,34 @@ def default_bootstrap_params() -> Dict[str, Any]:
     if DEFAULT_TREE_PARAMS["tree_method"] in ("fasttree", "iqtree_fast"):
         return {}
     return {"bootstrap": DEFAULT_TREE_PARAMS["bootstrap"]}
+
+
+# Alan 12/14/26 - The engine behind every "Thorough Tree" button: what the
+# advanced form sends with IQ-TREE selected and nothing else touched. MAFFT and
+# trimAl are DEFAULT_TREE_PARAMS' either way; only the tree step differs. The
+# worker adds --bnni to the UFBoot run. Keep in step with the browser's Thorough
+# Tree payloads in sequence_entry.html.
+THOROUGH_TREE_PARAMS = {
+    "tree_method": "iqtree",
+    "tree_model": "MFP",
+    "bootstrap": 1000,
+    "alrt_replicates": 1000,
+}
+
+
+def one_click_tree_engine_params(thorough_tree: bool = False) -> Dict[str, Any]:
+    """The tree method, model and support keys for a one-click job.
+
+    Quick Tree unless ``thorough_tree``. The iNaturalist and Mushroom Observer
+    flows both build their worker payload from this, so the two cannot drift.
+    """
+    if thorough_tree:
+        return dict(THOROUGH_TREE_PARAMS)
+    return {
+        "tree_method": DEFAULT_TREE_PARAMS["tree_method"],
+        "tree_model": DEFAULT_TREE_PARAMS["tree_model"],
+        **default_bootstrap_params(),
+    }
 
 
 def _report_progress(progress, message: str, icon: str = "running") -> None:
@@ -2593,7 +2842,8 @@ def _build_sequence_metadata(sequences: List[Dict[str, Any]]) -> List[Dict[str, 
 def _build_inat_tree_job_params(observation_id: int, mycomap_url: str,
                                 payload: Dict[str, Any],
                                 sequences: List[Dict[str, Any]],
-                                genus: Optional[str] = None) -> Dict[str, Any]:
+                                genus: Optional[str] = None,
+                                thorough_tree: bool = False) -> Dict[str, Any]:
     """Build the normal phylogeny-worker payload from imported MycoMap data."""
     return {
         "input_type": "pasted_sequence",
@@ -2605,9 +2855,7 @@ def _build_inat_tree_job_params(observation_id: int, mycomap_url: str,
         "trimming_method": DEFAULT_TREE_PARAMS["trimming_method"],
         "trim_terminal_overhangs": DEFAULT_TREE_PARAMS["trim_terminal_overhangs"],
         "alignment_options": {},
-        "tree_method": DEFAULT_TREE_PARAMS["tree_method"],
-        "tree_model": DEFAULT_TREE_PARAMS["tree_model"],
-        **default_bootstrap_params(),
+        **one_click_tree_engine_params(thorough_tree),
         "mcmc_generations": DEFAULT_TREE_PARAMS["mcmc_generations"],
         "mcmc_nruns": 2,
         "mcmc_nchains": 4,
@@ -2623,12 +2871,13 @@ def _build_inat_tree_metrics(observation_id: int, *, queue_class: str,
                              recreate_existing_tree: bool = False,
                              keep_existing_tree_url: bool = False,
                              genus: Optional[str] = None,
-                             extra_metrics: Optional[Dict[str, Any]] = None
+                             extra_metrics: Optional[Dict[str, Any]] = None,
+                             thorough_tree: bool = False,
                              ) -> Dict[str, Any]:
     """Build the metrics stored before the iNaturalist input is imported."""
     metrics = {
         "via": "inat_phylogenetic_tree",
-        "tree_method": DEFAULT_TREE_PARAMS["tree_method"],
+        "tree_method": one_click_tree_engine_params(thorough_tree)["tree_method"],
         "alignment_method": DEFAULT_TREE_PARAMS["alignment_method"],
         "trimming_method": DEFAULT_TREE_PARAMS["trimming_method"],
         "trim_terminal_overhangs": DEFAULT_TREE_PARAMS["trim_terminal_overhangs"],
@@ -3674,6 +3923,7 @@ def prepare_inat_tree_job(observation_id: int, *, include_ncbi: bool = True,
                           throttle_mycomap_creation: bool = False,
                           observation_reuse_owner: Optional[str] = None,
                           mycomap_org_sequence_id: Optional[str] = None,
+                          thorough_tree: bool = False,
                           ) -> Dict[str, Any]:
     """Fetch, refresh, and import an iNaturalist observation's MycoMap input.
 
@@ -4121,7 +4371,8 @@ def prepare_inat_tree_job(observation_id: int, *, include_ncbi: bool = True,
             source_tip_name=matched_inat_its_tip,
         )
     job_params = _build_inat_tree_job_params(
-        observation_id, mycomap_url, payload or {}, sequences, genus=genus
+        observation_id, mycomap_url, payload or {}, sequences, genus=genus,
+        thorough_tree=thorough_tree,
     )
     metrics = {
         "notes": _build_inat_job_title(observation_id, genus),
@@ -4181,6 +4432,7 @@ def create_job_from_inat_observation(raw_input: str, user=None,
                                       extra_metrics: Optional[Dict[str, Any]] = None,
                                       observation_data: Optional[Dict[str, Any]] = None,
                                       mycomap_org_sequence_id: Optional[str] = None,
+                                      thorough_tree: bool = False,
                                       ) -> Dict[str, Any]:
     """Validate the iNat input and queue preparation for a one-click tree job.
 
@@ -4239,6 +4491,10 @@ def create_job_from_inat_observation(raw_input: str, user=None,
         "input_type": "inat_tree_preparation",
         "notes": _build_inat_job_title(observation_id, initial_genus),
         "trim_terminal_overhangs": DEFAULT_TREE_PARAMS["trim_terminal_overhangs"],
+        # Top level so resolve_job_timeout() budgets the tree stage: the
+        # worker replaces this payload after preparation, but the RQ timeout
+        # is fixed when the job is queued.
+        "tree_method": one_click_tree_engine_params(thorough_tree)["tree_method"],
         "_inat_tree_preparation": {
             "observation_id": observation_id,
             "include_ncbi": bool(include_ncbi),
@@ -4251,6 +4507,8 @@ def create_job_from_inat_observation(raw_input: str, user=None,
             "mycomap_org_sequence_id": (
                 str(mycomap_org_sequence_id) if mycomap_org_sequence_id else None
             ),
+            # Read back by the worker when it builds the real payload.
+            "thorough_tree": bool(thorough_tree),
         },
     }
     metrics = _build_inat_tree_metrics(
@@ -4263,6 +4521,7 @@ def create_job_from_inat_observation(raw_input: str, user=None,
         keep_existing_tree_url=keep_existing_tree_url,
         genus=initial_genus,
         extra_metrics=extra_metrics,
+        thorough_tree=bool(thorough_tree),
     )
     metrics["mycomap_preparation_status"] = "queued"
     job_record = Job(
@@ -4401,6 +4660,7 @@ def create_jobs_from_inat_scope(raw_input: str, resolved_type: str, user=None,
                     "batch_id": batch_id,
                     "batch_scope_type": scope["type"],
                     "batch_scope_value": scope.get("value"),
+                    "batch_scope_filters": scope.get("filters") or {},
                     "inat_genus": _extract_inat_genus(observation),
                 },
                 observation_data=observation,

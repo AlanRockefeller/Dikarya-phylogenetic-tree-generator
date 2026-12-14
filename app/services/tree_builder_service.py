@@ -1474,6 +1474,11 @@ def _run_iqtree(
     cmd = [
         config.IQTREE_BINARY,
         "-s", str(sanitized_fasta),
+        # Always state the data type, as RAxML-NG gets --data-type. IQ-TREE's
+        # own guess refuses an alignment that is ~12% N ("cannot confidently
+        # detect the sequence data type"; jobs 5kux and 1jpq), and when it can
+        # guess it reaches the same answer, so this changes no other run.
+        "-st", "DNA" if _detect_alignment_type(alignment_fasta) == "DNA" else "AA",
         "-m", _validate_iqtree_model(params.model),
         "-T", str(threads),
         "--prefix", prefix,
