@@ -274,6 +274,16 @@ def _unambiguous_repairs(text, *, automatic=False):
         candidate = candidate.replace("\r\n", "\n").replace("\r", "\n")
         changes.append("Normalize line endings.")
         kinds.append("line_endings")
+    nul_count = candidate.count("\x00")
+    if nul_count:
+        # Only reaches here for sparse NULs in FASTA-shaped text; anything else
+        # was refused as binary by detect_non_fasta_format(). A NUL is never a
+        # base or part of a name, so removing it has exactly one reading.
+        candidate = candidate.replace("\x00", "")
+        changes.append(
+            f"Remove {nul_count} null character{'s' if nul_count != 1 else ''} "
+            "(invisible bytes left by the program that saved the file).")
+        kinds.append("nul_bytes")
     # Before the header repairs below: they read '">name' as a first header
     # missing its '>' or as stray text before one, and fixed that line alone.
     # The mark at the end of the sequence above stayed, so the proposal was
@@ -433,6 +443,7 @@ def _name_lone_bare_sequence(text):
 _AUTO_REPAIR_SUMMARY = {
     "bom": "removed a byte-order mark",
     "line_endings": "normalized line endings",
+    "nul_bytes": "removed invisible null characters left by the program that saved the file",
     "spreadsheet_quotes": "removed the quotation marks a spreadsheet added around copied cells",
     "first_header_marker": "added the missing '>' before the first header",
     "lone_sequence_header": (f"the sequence had no header line, so it was named "
