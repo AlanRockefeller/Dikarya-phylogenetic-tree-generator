@@ -187,11 +187,22 @@ def rescue_undecided_types(old_records, records):
             f"one by one (limit {MAX_RESCUE_LOOKUPS}), so none is re-checked")
         return {}
     rescued = {}
+    unanswered = 0
     for acc in removed:
         try:
             rows = fetch_mycomap_accession(acc)
         except RuntimeError as exc:
-            log(f"mycomap: {exc}; {acc} is dropped as the list says")
+            # No answer is not a "not type" answer. Once the snapshot is
+            # replaced without this accession no later run sees it leave the
+            # list, so it is carried forward as it was and looked up again
+            # next run.
+            rescued[acc] = old_records[acc]
+            unanswered += 1
+            log(f"mycomap: {exc}; {acc} stays marked until MycoMap answers")
+            event("kept", source="mycomap", accession=acc,
+                  status=old_records[acc].get("status"),
+                  organism=old_records[acc].get("organism"),
+                  reason="mycomap_lookup_failed")
             continue
         if any(row.get("typeStatus") == "not_type" for row in rows):
             continue
@@ -209,9 +220,9 @@ def rescue_undecided_types(old_records, records):
                   mycomap_type_status=keep[0].get("typeStatus"),
                   reason="annotated_type_without_decision")
         time.sleep(0.2)
-    if rescued:
-        log(f"mycomap: kept {len(rescued)} of {len(removed)} accessions that left the list "
-            "while MycoMap still annotates them as type with no decision")
+    if len(rescued) > unanswered:
+        log(f"mycomap: kept {len(rescued) - unanswered} of {len(removed)} accessions that "
+            "left the list while MycoMap still annotates them as type with no decision")
     return rescued
 
 
@@ -480,8 +491,11 @@ def run_genbank(args):
         unchecked = []
         documents = _fetch_genbank_xml_batch(batch, unchecked=unchecked)
         returned = set()
+        unreadable = False
         for document in documents:
-            parsed = _parse_genbank_xml(document)["by_acc"]
+            result = _parse_genbank_xml(document)
+            unreadable = unreadable or bool(result.get("parse_error"))
+            parsed = result["by_acc"]
             returned.update(tss.accession_root(record.get("accession")) for record in parsed.values())
             for record in parsed.values():
                 entry = tss.genbank_type_entry(record)
@@ -494,7 +508,12 @@ def run_genbank(args):
         # Only an accession NCBI actually answered for can be recorded as gone.
         # A failed fetch, or a rejected batch whose one-by-one isolation timed
         # out or ran out of budget, leaves ids unasked; those are retried next
-        # run rather than parked for MISSING_RETRY_DAYS as "no record".
+        # run rather than parked for MISSING_RETRY_DAYS as "no record". The
+        # same goes for an answer that could not be parsed (HTTP 200 with
+        # truncated XML): it does not say which accessions it covered, so
+        # every one it did not name counts as unasked.
+        if unreadable:
+            unchecked = sorted(set(unchecked) | (set(batch) - returned))
         missing += tss.remember_missing_accessions(set(batch) - returned - set(unchecked))
         unanswered += len(set(unchecked))
         recheck_unanswered.update(set(unchecked) & set(recheck))

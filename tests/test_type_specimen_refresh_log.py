@@ -262,6 +262,37 @@ class RemovalRecheckIsDurable(unittest.TestCase):
             self.assertEqual(args.mycomap_removed, ["AF353566"])
             self.assertEqual(refresh.read_pending_rechecks(), {"AF353566"})
 
+    def test_an_unparseable_ncbi_answer_is_not_a_missing_record(self):
+        from unittest import mock
+        from app.services import blast_service
+        from app.services import type_specimen_service as tss
+        args = type("Args", (), {"since_days": 0, "max_accessions": 0, "dry_run": False,
+                                 "recheck_accessions": ""})()
+        with TemporaryDirectory() as d, mock.patch.object(tss, "DATA_DIR", Path(d)), \
+                mock.patch.object(refresh, "candidate_accessions", lambda since_days: (set(), 0)), \
+                mock.patch.object(blast_service, "_fetch_genbank_xml_batch",
+                                  lambda batch, unchecked=None: ["<GBSet>"]), \
+                mock.patch.object(blast_service, "_parse_genbank_xml", lambda document: {
+                    "by_acc": {}, "by_ver": {}, "parse_error": True}), \
+                contextlib.redirect_stdout(io.StringIO()):
+            refresh.write_pending_rechecks({"AF353566"})
+            refresh.run_genbank(args)
+            self.assertEqual(refresh.read_pending_rechecks(), {"AF353566"})
+            self.assertNotIn("AF353566", tss.genbank_index())
+
+    def test_a_failed_mycomap_lookup_keeps_the_accession_for_the_next_run(self):
+        from unittest import mock
+        old = {"AF353566": {"status": "holotype", "organism": "Trapeliopsis californica"},
+               "MK0000001": {"status": "holotype"}}
+
+        def lookup(acc):
+            raise RuntimeError(f"MycoMap lookup of {acc} failed: timed out")
+
+        with mock.patch.object(refresh, "fetch_mycomap_accession", lookup), \
+                contextlib.redirect_stdout(io.StringIO()):
+            rescued = refresh.rescue_undecided_types(old, {"MK0000001": old["MK0000001"]})
+        self.assertEqual(rescued, {"AF353566": old["AF353566"]})
+
 
 if __name__ == "__main__":
     unittest.main()
