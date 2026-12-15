@@ -393,17 +393,26 @@ def lookup_locations(accessions: List[str], deadline: Optional[float] = None
 
     locations: Dict[str, str] = {}
     to_fetch = []
+    # Accessions with an exact answer, located or not -- fetched now or cached
+    # from an earlier call: the bare-accession fallback below must not give
+    # one of them another version's location.
+    answered_versions = set()
     for accession in requested:
         cached = _cache_get(accession)
         if cached is None:
             to_fetch.append(accession)
-        elif cached:
+            continue
+        answered_versions.add(accession)
+        if cached:
             locations[accession] = cached
 
     unavailable_set = set()
-    # Versions NCBI answered for, located or not: the bare-accession fallback
-    # below must not give one of them another version's location.
-    answered_versions = set()
+    # bare accession -> (version number, location) of the newest version seen.
+    # A bare accession means the current version at NCBI, so that is the one
+    # whose answer it gets -- once, for both the result and the cache. Letting
+    # each record write the bare key in turn gave "USA" from .1 to this call
+    # and the "" .2 cached afterwards to the next identical one.
+    bare_answers: Dict[str, Tuple[int, str]] = {}
     for batch, records in fetch_annotation_records(to_fetch, deadline=deadline):
         if records is None:
             # The request failed, or the budget ran out before it was sent;
@@ -413,17 +422,25 @@ def lookup_locations(accessions: List[str], deadline: Optional[float] = None
 
         for record in records.values():
             location = _location_from_record(record)
-            keys = [
-                str(record.get("accession") or "").upper(),
-                str(record.get("version") or "").upper(),
-            ]
-            _cache_put(keys, location)
-            if keys[1]:
-                answered_versions.add(keys[1])
-            if location:
-                for key in keys:
-                    if key:
-                        locations[key] = location
+            bare = str(record.get("accession") or "").upper()
+            version = str(record.get("version") or "").upper()
+            if version:
+                _cache_put([version], location)
+                answered_versions.add(version)
+                if location:
+                    locations[version] = location
+            if bare:
+                suffix = version.rpartition(".")[2] if "." in version else ""
+                number = int(suffix) if suffix.isdigit() else 0
+                if bare not in bare_answers or number >= bare_answers[bare][0]:
+                    bare_answers[bare] = (number, location)
+
+    for bare, (_number, location) in bare_answers.items():
+        _cache_put([bare], location)
+        if location:
+            locations[bare] = location
+        else:
+            locations.pop(bare, None)
 
     # A header may cite "MJ505555" while NCBI answers with "MJ505555.1" (or cite
     # a version NCBI has since superseded), so resolve each requested accession

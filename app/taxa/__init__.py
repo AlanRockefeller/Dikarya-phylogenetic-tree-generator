@@ -72,7 +72,14 @@ _PHRASING = frozenset({
     "del", "dfn", "em", "font", "i", "ins", "kbd", "label", "mark", "nobr",
     "output", "q", "rp", "rt", "ruby", "s", "samp", "select", "small", "span",
     "strike", "strong", "sub", "sup", "textarea", "time", "tt", "u", "var",
+    # Embedded and void phrasing content.
+    "area", "audio", "br", "canvas", "embed", "iframe", "img", "input", "map",
+    "math", "meter", "noscript", "object", "picture", "progress", "source",
+    "svg", "track", "video", "wbr",
 })
+# Inline SVG/MathML: their child elements (path, g, title, text...) are not
+# HTML, so they neither end the paragraph nor contribute text to it.
+_FOREIGN = frozenset({"svg", "math"})
 
 
 class _PageReader(HTMLParser):
@@ -88,10 +95,28 @@ class _PageReader(HTMLParser):
         self._h1_done = False
         self._p_done = False
         self._skip = 0        # inside <script>/<style>
+        self._foreign = 0     # inside <svg>/<math>
+
+    def handle_startendtag(self, tag, attrs):
+        # HTMLParser's default runs the start and then the end handler, and an
+        # end tag is what closes the first paragraph: <br/> or an <img/> in it
+        # used to cut the summary short. A self-closed element has no content,
+        # so only its start matters -- except that <script/> and <style/> must
+        # not open a skip that no end tag will close.
+        if tag in ("script", "style") or tag in _FOREIGN:
+            return
+        self.handle_starttag(tag, attrs)
+        if tag in ("i", "em") and self._in == "h1":
+            self.h1.append(("/i", ""))
 
     def handle_starttag(self, tag, attrs):
         if tag in ("script", "style"):
             self._skip += 1
+            return
+        if tag in _FOREIGN:
+            self._foreign += 1
+            return
+        if self._foreign:
             return
         attrs = dict(attrs)
         if self._in == "p" and tag in _P_CLOSING_START:
@@ -112,10 +137,16 @@ class _PageReader(HTMLParser):
         elif tag == "br" and self._in == "h1":
             # A line break in a heading separates words.
             self.h1.append(("text", " "))
+        elif tag == "br" and self._in == "p":
+            self.paragraph.append(" ")
 
     def handle_endtag(self, tag):
         if tag in ("script", "style"):
             self._skip = max(0, self._skip - 1)
+        elif tag in _FOREIGN:
+            self._foreign = max(0, self._foreign - 1)
+        elif self._foreign:
+            return
         elif tag in ("i", "em") and self._in == "h1":
             self.h1.append(("/i", ""))
         elif tag == "title" and self._in == "title":
@@ -128,7 +159,7 @@ class _PageReader(HTMLParser):
             self._p_done = True
 
     def handle_data(self, data):
-        if self._skip:
+        if self._skip or self._foreign:
             return
         if self._in == "title":
             self.title.append(data)
