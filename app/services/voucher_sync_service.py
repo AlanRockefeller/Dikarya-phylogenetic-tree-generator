@@ -637,13 +637,17 @@ def build_row(client: INatClient, obs: Dict[str, Any], field_id: int, voucher_re
     for qr_text in cache.get("qr_texts") or [text]:
         found = extract_voucher(qr_text, voucher_re)
         if found and found.upper() not in {v.upper() for v in qr_vouchers}:
+            if not qr_vouchers:
+                row["raw_qr"] = qr_text
             qr_vouchers.append(found)
     if len(qr_vouchers) > 1:
         row["action"] = FLAG
         row["reason"] = "multiple_vouchers: " + ", ".join(qr_vouchers)
         row["detected_voucher"] = None
         return row
-    voucher = extract_voucher(text, voucher_re)
+    # The one voucher found, whichever QR it was in: the first decoded text
+    # may be some other code on the label (a URL, a herbarium barcode).
+    voucher = qr_vouchers[0] if qr_vouchers else None
     if not voucher:
         row["action"], row["reason"] = FLAG, "unexpected_qr_data"
         return row

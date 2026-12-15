@@ -39,6 +39,11 @@ const document = {
 let sequenceQueue = [];
 let selectedQueueOutgroup = '';
 function getSelectedOutgroupName() { return selectedQueueOutgroup; }
+function resolveOutgroupQueueName(value) {
+    const item = sequenceQueue.find(seq => seq.name === value)
+        || sequenceQueue.find(seq => buildFastaHeaderFromQueueItem(seq).trim() === value);
+    return item ? item.name : '';
+}
 function hasFilterableSequences() { return false; }
 function updateFilterButtonVisuals() {}
 function populateOutgroupDropdown() {}

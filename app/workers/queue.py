@@ -198,7 +198,8 @@ def apply_input_warnings(job_params: Dict[str, Any]) -> List[str]:
     """Recompute ``job_params['input_warnings']`` from the current sequences.
 
     Flags input that cannot produce an informative tree (two sequences, or a
-    set that is all one sequence). Advisory only: it never blocks a job.
+    set that is all one sequence), and a MrBayes run too short to converge for
+    its number of sequences. Advisory only: it never blocks a job.
 
     **Must be recomputed after anything that removes records.** The warning
     text quotes the count ("All 3 submitted sequences are identical"), and the
@@ -218,6 +219,22 @@ def apply_input_warnings(job_params: Dict[str, Any]) -> List[str]:
         accession_count=len(job_params.get("accessions") or []),
         blast_mode=job_params.get("blast_mode"),
     )
+    if job_params.get("tree_method") == "mrbayes":
+        # A run too short for its size ends unconverged hours later; say so
+        # while the user can still change it. Counted here, after dedup, for
+        # the same reason as the warnings above.
+        from app.services.fasta_utils import parse_fasta_records
+        from app.services.tree_parameter_validation import mrbayes_submission_warnings
+
+        sequence = job_params.get("sequence")
+        count = (len(parse_fasta_records(sequence)) if isinstance(sequence, str) else 0)
+        count += len(job_params.get("accessions") or [])
+        input_warnings = list(input_warnings) + mrbayes_submission_warnings(
+            count,
+            job_params.get("mcmc_generations"),
+            nruns=job_params.get("mcmc_nruns", 2),
+            stop_early=job_params.get("mcmc_stop_early", True),
+        )
     if input_warnings:
         job_params["input_warnings"] = input_warnings
     else:

@@ -875,8 +875,8 @@ class TestMycomapBlastCreation(unittest.TestCase):
                 return_value=("a" * 32, {"source": "test", "length": 32, "sha256": "safe"}),
             ),
             patch.object(
-                mycomap_service.urllib.request,
-                "urlopen",
+                mycomap_service,
+                "_credentialed_open",
                 return_value=FakeResponse(),
             ) as urlopen,
         ):
@@ -924,8 +924,8 @@ class TestMycomapBlastCreation(unittest.TestCase):
                 return_value=("a" * 32, {"source": "test", "length": 32, "sha256": "safe"}),
             ),
             patch.object(
-                mycomap_service.urllib.request,
-                "urlopen",
+                mycomap_service,
+                "_credentialed_open",
                 return_value=FakeResponse(),
             ),
             patch.object(

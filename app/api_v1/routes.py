@@ -663,6 +663,18 @@ def create_job():
             details={"fields": ["sequence", "accessions"],
                      "input_type": input_type},
         )
+    if input_type == "accession_list" and sequence_text:
+        return error_response(
+            code="validation_failed",
+            message=(
+                "`sequence` cannot be combined with an accession_list job: "
+                "the pipeline would ignore it. Send the FASTA as a "
+                "pasted_sequence job, or send only `accessions`."
+            ),
+            status=422,
+            details={"fields": ["sequence", "accessions"],
+                     "input_type": input_type},
+        )
     if input_type == "accession_list" and len(accessions or []) != 1:
         return error_response(
             code="validation_failed",
@@ -735,12 +747,21 @@ def create_job():
             "api_token_id": g.api_token.id,
         },
     )
+    # The INSERT is flushed on its own first, as in the browser's create_job:
+    # a failure there provably stored nothing (database_unavailable, safe to
+    # retry), while a failure in COMMIT may have stored the row
+    # (submission_uncertain, a retry could duplicate the job).
     try:
         db.session.add(job_record)
+        db.session.flush()
+    except Exception as e:
+        db.session.rollback()
+        return server_error(e, where="create_job.persist")
+    try:
         db.session.commit()
     except Exception as e:
         db.session.rollback()
-        return server_error(e, where="create_job")
+        return server_error(e, where="create_job.commit", write_may_have_committed=True)
 
     try:
         enqueue_job(job_params, job_id=job_id, prepare=False)
@@ -769,7 +790,7 @@ def create_job():
                 "event=api_v1.enqueue_failure_unrecorded job=%s could not be "
                 "marked failed after a queueing failure", job_id,
             )
-        return server_error(e, where="create_job")
+        return server_error(e, where="create_job.enqueue", write_may_have_committed=True)
 
     return ok(serialize_job(job_record), status=202)
 
@@ -1080,6 +1101,9 @@ def recompute_job(job_id):
     if not job:
         return error_response(code="not_found", message="Job not found.", status=404)
     job_dir = Config.JOB_DIR / job_id
+    # Once the recompute is on the queue it will run, so a database outage in
+    # the commit that follows must not be answered as "nothing happened".
+    enqueued = False
     try:
         # Start from stored params and merge in *only* allowlisted overrides
         # from the request body. Unknown keys are rejected so the caller
@@ -1237,6 +1261,7 @@ def recompute_job(job_id):
         rq_job_id, created = enqueue_recompute_job(
             job_id, params, return_created=True,
         )
+        enqueued = True
         if not created and overrides:
             return error_response(
                 code="recompute_in_progress",
@@ -1270,8 +1295,14 @@ def recompute_job(job_id):
                         job_id, write_err,
                     )
             job.status = "queued"
-            metrics = job.metrics or {}
+            metrics = dict(job.metrics or {})
             metrics["recompute_requested_at"] = datetime.utcnow().isoformat()
+            # The job row keeps its own copy of these (the status page and the
+            # metrics block of GET /jobs/<id> read it); keep it in step with
+            # the overrides just persisted to input_info.json.
+            for key in ("notes", "tree_method", "alignment_method", "trimming_method"):
+                if key in overrides:
+                    metrics[key] = overrides[key]
             job.metrics = metrics
             db.session.commit()
         return ok({
@@ -1285,7 +1316,8 @@ def recompute_job(job_id):
         }, status=202)
     except Exception as e:
         db.session.rollback()
-        return server_error(e, where="recompute_job")
+        return server_error(e, where="recompute_job",
+                            write_may_have_committed=enqueued)
 
 
 # ============================================================================

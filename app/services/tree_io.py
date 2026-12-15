@@ -33,6 +33,7 @@ A third Biopython default is corrected here for the same reason as the first:
 """
 
 import logging
+import math
 import re
 from io import StringIO
 from pathlib import Path
@@ -168,14 +169,39 @@ def _split_key(clade, all_ids: frozenset, anchor) -> Optional[frozenset]:
 
 
 def _numeric_label_parts(name):
-    """``"82.7/87"`` -> [82.7, 87.0]; None when any part is not a number."""
+    """``"82.7/87"`` -> [82.7, 87.0]; None when any part is not a finite number.
+
+    ``float()`` accepts "nan" and "inf", which are not support values: NaN
+    compares false both ways, so a merge involving one picked a side by child
+    order.
+    """
     if not isinstance(name, str) or not name.strip():
         return None
     parts = name.split("/")
     try:
-        return [float(p) for p in parts]
+        values = [float(p) for p in parts]
     except ValueError:
         return None
+    return values if all(math.isfinite(v) for v in values) else None
+
+
+def label_support_parts(label):
+    """Numeric support carried by a ``(confidence, name)`` label, else None.
+
+    One finite number for a confidence, the parts of a numeric name (a quoted
+    ``'80'`` or a dual ``'82.7/87'`` parses into ``clade.name``). A label with
+    both a confidence and a name is not plain support.
+    """
+    conf, name = label
+    if conf is not None:
+        if name is not None:
+            return None
+        try:
+            value = float(conf)
+        except (TypeError, ValueError):
+            return None
+        return [value] if math.isfinite(value) else None
+    return _numeric_label_parts(name)
 
 
 def merge_support_labels(kept, other):
@@ -196,18 +222,18 @@ def merge_support_labels(kept, other):
     o_conf, o_name = other
     if k_conf is None and k_name is None:
         return (o_conf, o_name) if o_conf is None or o_name is None else (o_conf, None)
-    if k_conf is not None and o_conf is not None and o_name is None:
-        try:
-            return (k_conf if float(k_conf) >= float(o_conf) else o_conf), None
-        except (TypeError, ValueError):
-            return k_conf, None
-    if k_conf is None and o_conf is None and k_name is not None and o_name is not None:
-        k_parts, o_parts = _numeric_label_parts(k_name), _numeric_label_parts(o_name)
-        if k_parts and o_parts and len(k_parts) == len(o_parts) and len(k_parts) > 1:
-            k_text, o_text = k_name.split("/"), o_name.split("/")
-            merged = [kt if kv >= ov else ot
-                      for kv, ov, kt, ot in zip(k_parts, o_parts, k_text, o_text)]
-            return None, "/".join(merged)
+    # A single number counts the same whether it parsed as a confidence or as
+    # a quoted name ('80'); _remove_clades already treats both as support, and
+    # "kept wins" for the name form made the result depend on child order.
+    k_parts, o_parts = label_support_parts(kept), label_support_parts(other)
+    if k_parts and o_parts and len(k_parts) == len(o_parts):
+        if len(k_parts) == 1:
+            return kept if k_parts[0] >= o_parts[0] else other
+        # More than one part only ever comes from a name.
+        k_text, o_text = k_name.split("/"), o_name.split("/")
+        merged = [kt if kv >= ov else ot
+                  for kv, ov, kt, ot in zip(k_parts, o_parts, k_text, o_text)]
+        return None, "/".join(merged)
     return (k_conf, None) if k_conf is not None else (None, k_name)
 
 
@@ -669,14 +695,15 @@ def validate_nexus_file(path) -> tuple:
     return True, "structurally_valid"
 
 
-def newick_file_to_nexus(newick_path, nexus_path, comment: Optional[str] = None) -> bool:
+def newick_file_to_nexus(newick_path, nexus_path, comment: Optional[str] = None,
+                         rooted=None) -> bool:
     """Convert a Newick file to a valid NEXUS file. Returns True on success.
 
     Reading through Biopython un-quotes the labels and `write_nexus_tree` then
     re-quotes them under the stricter rule, so this is also what repairs a
     Newick that was quoted for Newick only.
     """
-    text = newick_file_to_nexus_text(newick_path, comment=comment)
+    text = newick_file_to_nexus_text(newick_path, comment=comment, rooted=rooted)
     if text is None:
         return False
     Path(nexus_path).write_text(text, encoding="utf-8")
@@ -717,7 +744,19 @@ def job_tree_is_rooted(tree, state: Optional[dict] = None) -> bool:
     mode = str(state.get("root_mode") or "").lower()
     if mode == "unrooted":
         return False
-    if mode in ROOTED_TREE_STATE_MODES or state.get("is_midpoint_rooted") is True:
+    if state.get("is_midpoint_rooted") is True:
+        return True
+    # Auto rooting records root_mode "auto" even when it rooted nothing: while
+    # it waits for a sequence of interest, or when its midpoint fallback
+    # failed. Mirrors tree_analysis_service._rooting_state(): such a mode says
+    # nothing about the tree, so the topology decides.
+    rooting_info = state.get("rooting_info")
+    chosen_by = rooting_info.get("chosen_by") if isinstance(rooting_info, dict) else None
+    if mode in ("auto", "most_divergent_hit") and chosen_by in (
+        "midpoint_fallback", "user_prompt_required"
+    ):
+        return len(tree.root.clades) == 2
+    if mode in ROOTED_TREE_STATE_MODES:
         return True
     return len(tree.root.clades) == 2
 
@@ -740,6 +779,17 @@ def newick_file_to_nexus_text(newick_path, comment: Optional[str] = None,
     except Exception as exc:
         logger.error("Failed to convert %s to NEXUS: %s", newick_path, exc)
         return None
+
+
+_NEXUS_ROOTED_FLAG_RE = re.compile(r"^\s*TREE\s+[^=]*=\s*\[&([RU])\]", re.IGNORECASE | re.MULTILINE)
+
+
+def _nexus_rooted_flag(text) -> Optional[str]:
+    """``"R"``/``"U"`` from a NEXUS file's first TREE line, or None."""
+    if isinstance(text, bytes):
+        text = text.decode("utf-8", errors="replace")
+    match = _NEXUS_ROOTED_FLAG_RE.search(text)
+    return match.group(1).upper() if match else None
 
 
 def build_nexus_download(job_dir) -> Optional[tuple]:
@@ -810,10 +860,23 @@ def build_nexus_download(job_dir) -> Optional[tuple]:
                 nexus_path.stat().st_mtime >= newick_path.stat().st_mtime
             )
             if fresh:
-                return nexus_path.read_bytes(), nexus_name
+                stored = nexus_path.read_bytes()
+                # Alan 12/15/26 - The builder wrote tree_original.nexus from a
+                # Newick parse, which always reads as unrooted, so an
+                # outgroup- or midpoint-rooted tree was served as [&U]. Keep the
+                # stored file only when it carries MrBayes' posterior
+                # annotations or already has the flag the job's state implies.
+                if pruned or not has_newick or b"[&prob=" in stored:
+                    return stored, nexus_name
+                text = newick_file_to_nexus_text(
+                    newick_path, rooted=lambda tree: job_tree_is_rooted(tree, state))
+                if text is None or _nexus_rooted_flag(stored) == _nexus_rooted_flag(text):
+                    return stored, nexus_name
+                return text.encode("utf-8"), newick_name
 
         if has_newick and not pruned:
-            text = newick_file_to_nexus_text(newick_path, rooted=job_tree_is_rooted)
+            text = newick_file_to_nexus_text(
+                newick_path, rooted=lambda tree: job_tree_is_rooted(tree, state))
             if text is not None:
                 return text.encode("utf-8"), newick_name
 

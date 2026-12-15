@@ -131,6 +131,7 @@ def _serialized_search(function):
         limit = args[1] if len(args) > 1 else kwargs.get("max_sequences", 50)
         text = ",".join(sorted(query)) if isinstance(query, list) else query
         # Alan 12/10/26 - A type-material search is a different search: its own lock and RID.
+        # Keyword-only on both wrapped functions, so kwargs is the only place it can be.
         key = _hash_query(text, identity, limit,
                           type_material_only=bool(kwargs.get("type_material_only")))
         directory = Path(directory)
@@ -218,6 +219,11 @@ class BudgetExhausted(TimeoutError):
     re-raise it: swallowed, a 429 near the deadline returned a partial FASTA
     while budget technically remained, and that partial set was cached.
     """
+
+
+class BudgetExhaustedBeforeSend(BudgetExhausted):
+    """BudgetExhausted raised before the first attempt was sent: NCBI was never
+    asked, so the caller must not record the ids as failed (tip records)."""
 
 
 class BlastSearchUnavailable(ValueError):
@@ -335,12 +341,14 @@ def _ncbi_request(method: str, url: str, max_retries: int = 5, deadline=None, **
                 effective = time.monotonic() + ncbi_pacing.MAX_COOLDOWN_SECONDS + 60
             ncbi_pacing.wait_for_slot(url, deadline=effective)
         except TimeoutError as exc:
-            raise BudgetExhausted(str(exc)) from exc
+            unsent = BudgetExhaustedBeforeSend if attempt == 0 else BudgetExhausted
+            raise unsent(str(exc)) from exc
         remaining = _remaining_budget()
         if deadline is not None:
             remaining = min(remaining, deadline - time.monotonic()) if remaining is not None else deadline - time.monotonic()
             if remaining <= 0:
-                raise BudgetExhausted("NCBI request budget exhausted")
+                unsent = BudgetExhaustedBeforeSend if attempt == 0 else BudgetExhausted
+                raise unsent("NCBI request budget exhausted")
         if remaining is not None:
             kwargs["timeout"] = _clamp_timeout(kwargs.get("timeout"), remaining)
         try:
@@ -417,7 +425,7 @@ def _poll_budget() -> float:
 def blast_from_sequence(seq: str, config: Config, min_identity: float = 90.0,
                         max_sequences: int = DEFAULT_MAX_SEQUENCES, logger=logger,
                         max_wait: Optional[float] = None,
-                        type_material_only: bool = False) -> Dict:
+                        *, type_material_only: bool = False) -> Dict:
     """
     Perform remote BLAST using the given nucleotide sequence.
     Use caching if available.
@@ -476,7 +484,7 @@ def blast_from_sequence(seq: str, config: Config, min_identity: float = 90.0,
 def blast_from_accessions(accessions: List[str], config: Config, min_identity: float = 90.0,
                           max_sequences: int = DEFAULT_MAX_SEQUENCES, logger=logger,
                           max_wait: Optional[float] = None,
-                          type_material_only: bool = False) -> Dict:
+                          *, type_material_only: bool = False) -> Dict:
     """
     Retrieve sequences for the provided accessions.
     Then run remote BLAST using the combined sequence.
@@ -1093,7 +1101,12 @@ def _fetch_blast_results(rid: str, max_sequences: int = DEFAULT_MAX_SEQUENCES) -
     
     try:
         data = json.loads(content)
-        
+        if not isinstance(data, dict):
+            # A JSON array (or scalar) is not a BLAST result; treated below as
+            # carrying no BlastOutput2 rather than raising AttributeError with
+            # the READY RID still pinned.
+            data = {}
+
         # Log top-level keys for debugging
         logger.info(f"BLAST JSON top-level keys: {list(data.keys())}")
         
@@ -1118,7 +1131,8 @@ def _fetch_blast_results(rid: str, max_sequences: int = DEFAULT_MAX_SEQUENCES) -
         if isinstance(blast_output, dict):
             # Direct structure: BlastOutput2 -> report -> results -> search -> hits
             report = blast_output.get("report", {})
-        elif isinstance(blast_output, list) and len(blast_output) > 0:
+        elif isinstance(blast_output, list) and len(blast_output) > 0 \
+                and isinstance(blast_output[0], dict):
             # List structure: BlastOutput2[0] -> report -> results -> search -> hits
             report = blast_output[0].get("report", {})
         else:
@@ -1173,7 +1187,11 @@ def _fetch_blast_results(rid: str, max_sequences: int = DEFAULT_MAX_SEQUENCES) -
             "response_bytes=%s response_fingerprint=%s",
             type(e).__name__, len(content), stable_fingerprint(content),
         )
-        raise ValueError(f"Failed to parse BLAST JSON response: {e}")
+        # Alan 12/15/26 - Like every other unreadable answer: a READY RID is
+        # exempt from the stale check, so leaving it saved pinned every retry
+        # to this broken result for hours.
+        _forget_pending()
+        raise BlastSearchUnavailable(_UNREADABLE_BLAST_RESULT) from e
 
 def _fetch_genbank_xml_batch(accessions: List[str],
                              unchecked: Optional[List[str]] = None) -> List[str]:
@@ -1611,6 +1629,11 @@ def _build_header(record: Dict, display_organism: Optional[str] = None) -> str:
         # 1) Structured
         t_val = rec.get("type_material")
         if t_val:
+            # "not a holotype" / "non-type specimen": classify_type_material()
+            # refuses it, and the keyword scan below must not then find
+            # "holotype" in the same words.
+            if _NEGATED_TYPE_RE.search(" ".join(str(t_val).split()).lower()):
+                return []
             # A specific status ("holotype", "ex-holotype", "isotype"...) is
             # what the qualifier means; reducing "culture from holotype of X"
             # to the bare keyword labelled an ex-type culture "holotype".

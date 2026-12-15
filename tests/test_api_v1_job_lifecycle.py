@@ -47,7 +47,7 @@ class _RecordingDb:
         self.session = SimpleNamespace(
             add=self._add, delete=self._delete,
             commit=self._commit, rollback=self._rollback,
-            expire_all=lambda: None, remove=lambda: None,
+            flush=lambda: None, expire_all=lambda: None, remove=lambda: None,
         )
 
     def _add(self, obj):

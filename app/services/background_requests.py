@@ -21,6 +21,15 @@ A web restart kills a running thread. Its task then disappears when the
 "running" record ages out, and the page reports that rather than polling
 forever; a BLAST rerun is cheap because blast_service caches finished searches.
 
+Alan 12/15/26 - ...and "ages out" was up to RUNNING_TTL_SECONDS (5.5 min) of
+the page polling a task nobody was running. A worker now deletes its own
+unfinished records as it exits (abandon_unfinished(), from gunicorn.conf.py's
+worker_exit hook), so the next poll answers 410 at once. The page resends an
+NCBI BLAST or iNat preview by itself on that 410, and blast_service resumes the
+RID it saved, so the search NCBI was already running is not lost (2026-12-14
+09:53, RID HZF4J6PY014: the user had to click BLAST again after a restart).
+A worker killed outright (past graceful_timeout) still falls back to the TTL.
+
 A task belongs to the browser session that started it: the record carries a
 random owner token kept in that session, and a poll from any other session is
 answered as if the task did not exist. The task id alone is not enough, because
@@ -55,6 +64,20 @@ MAX_CONCURRENT_PER_PROCESS = 8
 _TASK_ID_RE = re.compile(r"^[A-Za-z0-9_-]{20,40}$")
 _OWNER_SESSION_KEY = "bgreq_owner"
 _slots = threading.BoundedSemaphore(MAX_CONCURRENT_PER_PROCESS)
+# Alan 12/15/26 - task_id -> (redis connection, key, kind) for every task this
+# process is still running, so abandon_unfinished() can clear them on exit.
+# The connection is kept because the exit hook has no app context to make one.
+_live_tasks = {}
+_live_lock = threading.Lock()
+# Delete the record only while it still says running: a task that finished
+# during the shutdown drain keeps its stored answer.
+_DELETE_IF_RUNNING = """
+local raw = redis.call('GET', KEYS[1])
+if raw and string.find(raw, '"state": "running"', 1, true) then
+    return redis.call('DEL', KEYS[1])
+end
+return 0
+"""
 
 
 def wants_background(req) -> bool:
@@ -150,11 +173,17 @@ def start(kind, handler, *args):
             logger.exception("event=background_request.store_failed kind=%s task_id=%s origin_request_id=%s",
                              kind, task_id, request_id or "-")
         finally:
+            with _live_lock:
+                _live_tasks.pop(task_id, None)
             _slots.release()
 
+    with _live_lock:
+        _live_tasks[task_id] = (conn, key, kind)
     try:
         threading.Thread(target=run, name=f"bgreq-{kind}", daemon=True).start()
     except Exception:
+        with _live_lock:
+            _live_tasks.pop(task_id, None)
         _slots.release()
         try:
             conn.delete(key)
@@ -164,6 +193,28 @@ def start(kind, handler, *args):
                          kind, task_id, request_id or "-")
         return None
     return task_id
+
+
+def abandon_unfinished():
+    """Delete the records of tasks this process will not finish; return how many.
+
+    Called as the worker exits, when its daemon threads are about to die with
+    it. Never raises: it runs inside Gunicorn's shutdown.
+    """
+    with _live_lock:
+        tasks = list(_live_tasks.items())
+        _live_tasks.clear()
+    abandoned = 0
+    for task_id, (conn, key, kind) in tasks:
+        try:
+            if conn.eval(_DELETE_IF_RUNNING, 1, key):
+                abandoned += 1
+                logger.info("event=background_request.abandoned task_id=%s kind=%s "
+                            "reason=worker_exit", task_id, kind)
+        except Exception as exc:
+            logger.warning("event=background_request.abandon_failed task_id=%s kind=%s error=%s",
+                           task_id, kind, type(exc).__name__)
+    return abandoned
 
 
 def fetch(task_id):

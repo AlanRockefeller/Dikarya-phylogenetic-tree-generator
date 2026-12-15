@@ -315,7 +315,7 @@ def test_genbank_batch_that_times_out_is_backed_off(monkeypatch):
     clock = {"now": 100.0}
     monkeypatch.setattr(trs.time, "monotonic", lambda: clock["now"])
 
-    def fake_records(accessions, deadline=None):
+    def fake_records(accessions, deadline=None, unasked=None):
         clock["now"] = deadline + 1  # the request ran out the clock
         yield accessions, None
 
@@ -329,7 +329,7 @@ def test_genbank_batch_never_sent_is_not_backed_off(monkeypatch):
 
     monkeypatch.setattr(trs.time, "monotonic", lambda: 200.0)
 
-    def fake_records(accessions, deadline=None):
+    def fake_records(accessions, deadline=None, unasked=None):
         yield accessions, None
 
     monkeypatch.setattr(gls, "fetch_annotation_records", fake_records)

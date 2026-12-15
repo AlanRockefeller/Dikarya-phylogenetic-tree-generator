@@ -2084,20 +2084,25 @@ def _annotate_blast_type_hits(sequences, dedupe=False):
     mycomap_types = types.mycomap_index()
     curation_types = types.curation_index()
     kept, seen, dropped = [], {}, 0
-    insdc_counts = {}
-    if dedupe:
-        for seq in sequences:
-            accession = (seq.get('name') or '').split()[0] if seq.get('name') else ''
-            if not accession.upper().startswith('NR_'):
-                key = _dedupe_key(seq)
-                insdc_counts[key] = insdc_counts.get(key, 0) + 1
+    # Annotate (and backfill organisms) first: the INSDC counts below are keyed
+    # on the organism, so counting before the backfill filed two unnamed INSDC
+    # copies under ('', seq) and the NR_ record that copies one of them won.
+    accessions = []
     for seq in sequences:
         accession = (seq.get('name') or '').split()[0] if seq.get('name') else ''
+        accessions.append(accession)
         info = types.lookup(accession, genbank_types, mycomap_types, curation_types) if accession else None
         if info:
             seq['type_status'] = info.get('status') or 'type'
             if info.get('organism') and not seq.get('organism'):
                 seq['organism'] = info['organism']
+    insdc_counts = {}
+    if dedupe:
+        for seq, accession in zip(sequences, accessions):
+            if not accession.upper().startswith('NR_'):
+                key = _dedupe_key(seq)
+                insdc_counts[key] = insdc_counts.get(key, 0) + 1
+    for seq, accession in zip(sequences, accessions):
         if dedupe:
             key = _dedupe_key(seq)
             is_refseq = accession.upper().startswith('NR_')

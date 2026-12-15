@@ -331,8 +331,11 @@ def run_tree_builder(
         # method used to ignore it: the tree kept the builder's arbitrary root while the
         # viewer said "Outgroup root" (11 jobs, e.g. m93g). Done after the identical
         # sequences are restored, so every tip is present.
-        if params.outgroup and method != "raxml":
-            _root_on_requested_outgroup(output_newick, output_nexus, params.outgroup,
+        # A blank or whitespace-only outgroup is no request at all, not one that
+        # failed to match a tip (which would log a false DEGRADED).
+        requested_outgroup = str(params.outgroup or "").strip()
+        if requested_outgroup and method != "raxml":
+            _root_on_requested_outgroup(output_newick, output_nexus, requested_outgroup,
                                         metadata, task_logger)
         # Every method records the outgroup the finished tree is actually rooted
         # on (None when none was applied); RAxML keeps it in parameters_applied.
@@ -407,7 +410,10 @@ def _restore_identical_sequences(
     tbe_name = metadata.get("tbe_tree")
     if tbe_name:
         restore_identical_tips(output_newick.parent / tbe_name, collapse)
-    _convert_newick_to_nexus(output_newick, output_nexus)
+    # RAxML-NG has already rooted on the outgroup by now; keep that in the flag.
+    rooted_on = (metadata.get("parameters_applied") or {}).get("outgroup")
+    _convert_newick_to_nexus(output_newick, output_nexus,
+                             rooted=True if rooted_on else None)
     metadata["identical_sequences"] = collapse.metadata()
     message = (
         f"Added the {collapse.removed_count} sequences identical over the trimmed "
@@ -1049,7 +1055,7 @@ def _root_on_requested_outgroup(output_newick: Path, output_nexus: Path, outgrou
             return False
         if not _reroot_tree_file_on_tip(output_newick, tip):
             return False
-        _convert_newick_to_nexus(output_newick, output_nexus)
+        _convert_newick_to_nexus(output_newick, output_nexus, rooted=True)
     except Exception as exc:
         log_degradation(task_logger, "outgroup_reroot_failed",
                         "Could not root the tree on the requested outgroup; kept the builder's root",
@@ -1363,7 +1369,8 @@ def _run_raxml(
 
     # 8. Final Name Restoration & Nexus Conversion
     restore_tree_names(output_newick, name_mapping)
-    _convert_newick_to_nexus(output_newick, output_nexus)
+    _convert_newick_to_nexus(output_newick, output_nexus,
+                             rooted=True if applied_outgroup else None)
     if tbe_tree_path is not None:
         restore_tree_names(tbe_tree_path, name_mapping)
 
@@ -2397,8 +2404,12 @@ def _run_mrbayes(
     return metadata
 
 
-def _convert_newick_to_nexus(newick_path: Path, nexus_path: Path):
+def _convert_newick_to_nexus(newick_path: Path, nexus_path: Path, rooted=None):
     """Convert Newick tree to NEXUS format.
+
+    ``rooted`` sets the ``[&R]``/``[&U]`` flag. Leave it None only for a tree
+    nothing has rooted: a Newick parse always reads as unrooted, so a tree
+    rooted on an outgroup must pass True or its NEXUS says ``[&U]``.
 
     Goes through tree_io rather than Biopython's NEXUS writer, which emitted
     TAXLABELS unquoted and space-separated and so produced a file that no
@@ -2407,7 +2418,7 @@ def _convert_newick_to_nexus(newick_path: Path, nexus_path: Path):
     """
     if not HAS_BIOPYTHON:
         return
-    if not newick_file_to_nexus(newick_path, nexus_path):
+    if not newick_file_to_nexus(newick_path, nexus_path, rooted=rooted):
         # The Newick is the authoritative artifact and already exists; a failed
         # NEXUS conversion is a degraded result, not a failed job.
         from app.services.log_context import log_degradation

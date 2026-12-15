@@ -91,7 +91,13 @@ _OBSERVATION_SOURCES = frozenset({
 # "MO123456.1" -- a version suffix is a GenBank thing. Mushroom Observer labels
 # have never carried one, so this shape settles the ambiguity on its own even
 # when the record has no provenance metadata at all.
-_VERSIONED_COMPACT_MO_RE = re.compile(r"^MO\d{5,12}\.\d+$", re.IGNORECASE)
+# Alan 12/15/26 - "MP" too: MycoMap labels its local hits from MycoPortal with
+# the catalogue number ("MP343708 Galerina PNW12 Washington US", 2,532 records
+# on disk at 6 or 8 digits), which is accession-shaped and, at 6 digits, often
+# a real INSDC record -- MP343708 is "Sequence 165 from Patent WO2019195491".
+# Read as accessions they gave a Galerina tip a patent construct's GenBank card
+# and sent MP11278980 to efetch (400, job cwzm).
+_VERSIONED_COMPACT_MO_RE = re.compile(r"^M[OP]\d{5,12}\.\d+$", re.IGNORECASE)
 
 
 def record_provenance(header: str, metadata: Optional[Dict[str, Any]] = None) -> str:
@@ -266,7 +272,8 @@ def _metadata_lookup(
     return positional, by_header
 
 
-_COMPACT_MO_RE = re.compile(r"^MO\d{5,12}(?:\.\d+)?$", re.IGNORECASE)
+# Alan 12/15/26 - Includes MycoPortal "MP" catalogue numbers; see above.
+_COMPACT_MO_RE = re.compile(r"^M[OP]\d{5,12}(?:\.\d+)?$", re.IGNORECASE)
 
 
 def record_accession(header: str, metadata: Optional[Dict[str, Any]] = None) -> str:
@@ -554,7 +561,10 @@ def dedupe_by_observation(
     """
     # Copy each row: the pass edits rows in place (query flag, merged labels,
     # accession carry-over), and a failure part way through must leave the
-    # caller's metadata exactly as it was.
+    # caller's metadata exactly as it was. The failure path returns the
+    # caller's own rows, never the half-edited copies, so the metadata always
+    # matches the untouched sequence_text returned beside it.
+    original_metadata = list(sequence_metadata or [])
     sequence_metadata = [
         dict(item) if isinstance(item, dict) else item
         for item in (sequence_metadata or [])
@@ -596,8 +606,26 @@ def dedupe_by_observation(
                     "observation numbers already in the input."
                 )
 
+        # Alan 12/15/26 - A GenBank record that carries (or resolved to) an
+        # observation number is grouped under that observation, while its
+        # MycoMap local copy -- same accession, no observation number of its
+        # own -- would be grouped under the accession, and the two were never
+        # compared. A record without an observation number therefore joins
+        # the observation its accession belongs to, when every record of that
+        # accession agrees on exactly one.
+        accession_observations: Dict[str, set] = {}
+        for index, reference in enumerate(references):
+            if reference and accessions[index]:
+                base = accessions[index].split(".", 1)[0].upper()
+                accession_observations.setdefault(base, set()).add(reference)
+
         groups: Dict[str, List[int]] = {}
         for index, reference in enumerate(references):
+            if not reference and (accessions[index] or label_accessions[index]):
+                base = (accessions[index] or label_accessions[index]).split(".", 1)[0].upper()
+                joined = accession_observations.get(base, set())
+                if len(joined) == 1:
+                    reference = next(iter(joined))
             if reference:
                 groups.setdefault(reference, []).append(index)
             elif accessions[index] or label_accessions[index]:
@@ -681,6 +709,14 @@ def dedupe_by_observation(
                     merged_names.get(kept_index, records[kept_index].get("name", "")),
                     identifier,
                 )
+                # A survivor that joined this observation group through its
+                # accession has no observation number of its own: give it the
+                # one the collapsed record carried, as well as the accession.
+                if (not references[kept_index]
+                        and not reference.startswith(ACCESSION_GROUP_PREFIX)):
+                    merged_names[kept_index] = _merge_identifier_into_name(
+                        merged_names[kept_index], _identifier_label(reference),
+                    )
 
         if not dropped:
             return sequence_text, sequence_metadata, []
@@ -728,9 +764,14 @@ def dedupe_by_observation(
                 removed_metadata.pop("blast_query", None)
             if not removed_metadata or not kept_metadata:
                 continue
-            if not dropped[index]["reference"].startswith(ACCESSION_GROUP_PREFIX):
-                continue
             if accessions[kept_index] or not accessions[index]:
+                continue
+            # In an observation group the survivor's own label must name this
+            # same accession (a local copy joined to it above); otherwise the
+            # group may hold several GenBank records and picking one is a guess.
+            if (not dropped[index]["reference"].startswith(ACCESSION_GROUP_PREFIX)
+                    and label_accessions[kept_index].split(".", 1)[0].upper()
+                    != accessions[index].split(".", 1)[0].upper()):
                 continue
             if not kept_metadata.get("genbank_accession"):
                 kept_metadata["genbank_accession"] = accessions[index]
@@ -827,7 +868,7 @@ def dedupe_by_observation(
 
     except Exception:
         logger.exception("Observation dedup failed; leaving sequences untouched.")
-        return sequence_text, sequence_metadata, []
+        return sequence_text, original_metadata, []
 
 
 def record_dedup_details(job_params: Dict[str, Any], removed: List[Dict[str, Any]]) -> None:

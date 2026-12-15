@@ -1904,6 +1904,15 @@
             <p class="text-xs text-gray-500 dark:text-gray-400 mt-2">
                 Relative burn-in is discarded from MrBayes convergence diagnostics and from the <code>sump</code>/<code>sumt</code> summaries. The default is 25%.
             </p>
+            <!-- Alan 12/14/26 - Live advice when the run is too short for the queue's size. -->
+            <div id="mb_convergence_warning" role="status" aria-live="polite"
+                 class="hidden mt-4 p-4 rounded-lg border-l-4 border-amber-400 dark:border-amber-500 bg-amber-50 dark:bg-amber-900/30 text-sm text-amber-900 dark:text-amber-100">
+                <div class="font-semibold mb-1 flex items-center gap-2">
+                    <i class="fas fa-exclamation-triangle text-amber-500 dark:text-amber-400"></i>
+                    This MrBayes run may not converge
+                </div>
+                <ul id="mb_convergence_warning_list" class="space-y-1 list-disc ml-5"></ul>
+            </div>
         </div>
 
         <!-- RAxML Advanced (Hidden by default) -->
@@ -2569,53 +2578,85 @@
         });
     }
 
+    // Alan 12/15/26 - A web restart kills the server thread running the
+    // lookup. The poll that lands in the restart gap gets nginx's 502/503/504
+    // page (no X-Background-Task-Id header), which used to be returned as the
+    // answer, so the user saw an error and had to BLAST again (2026-12-14 09:53).
+    // Those are now polled through. Once the restarted site says the task is
+    // gone (410 background_missing), lookups safe to repeat are sent once
+    // more: /api/blast resumes the NCBI search it saved, so nothing already
+    // done at NCBI is lost. MycoMap BLAST is left out because each send starts
+    // a new search on MycoMap.org.
+    const BACKGROUND_RESUBMIT_SAFE = new Set(['/api/blast', '/api/inaturalist/tree/preview']);
+
+    function isRestartGapResponse(resp) {
+        return [502, 503, 504].includes(resp.status)
+            && !resp.headers.get('X-Background-Task-Id');
+    }
+
+    async function isLostBackgroundTask(resp) {
+        if (resp.status !== 410) return false;
+        try { return Boolean((await resp.clone().json())?.background_missing); } catch (_) { return false; }
+    }
+
     async function fetchInBackground(url, options = {}) {
         const headers = Object.assign({}, options.headers, {
             'X-Dikarya-Background': '1', 'X-Dikarya-BLAST-Pending': '1'
         });
-        const first = await fetch(url, Object.assign({}, options, {headers}));
-        if (first.status !== 202) return first;
-        let started = null;
-        try { started = await first.clone().json(); } catch (_) { return first; }
-        if (!started || !started.task_id) return first;
-
-        const pollUrl = `/api/background/${encodeURIComponent(started.task_id)}`;
-        const deadline = Date.now() + BACKGROUND_MAX_WAIT_MS;
-        let pollDelay = BACKGROUND_POLL_MS;
-        let throttled = false;
+        let resubmitsLeft = BACKGROUND_RESUBMIT_SAFE.has(url) ? 1 : 0;
         for (;;) {
-            await waitForBackgroundPoll(pollDelay, !throttled);
-            let resp = null;
-            try {
-                resp = await fetch(pollUrl, {credentials: 'same-origin', cache: 'no-store'});
-            } catch (_) {
-                // Suspended tab or a network blip; the server is still working.
+            const first = await fetch(url, Object.assign({}, options, {headers}));
+            if (first.status !== 202) return first;
+            let started = null;
+            try { started = await first.clone().json(); } catch (_) { return first; }
+            if (!started || !started.task_id) return first;
+
+            const pollUrl = `/api/background/${encodeURIComponent(started.task_id)}`;
+            const deadline = Date.now() + BACKGROUND_MAX_WAIT_MS;
+            let pollDelay = BACKGROUND_POLL_MS;
+            let throttled = false;
+            for (;;) {
+                await waitForBackgroundPoll(pollDelay, !throttled);
+                let resp = null;
+                try {
+                    resp = await fetch(pollUrl, {credentials: 'same-origin', cache: 'no-store'});
+                } catch (_) {
+                    // Suspended tab or a network blip; the server is still working.
+                }
+                // Alan 12/15/26 - The site is restarting; ask again once it is back.
+                if (resp && isRestartGapResponse(resp)) resp = null;
+                if (resp && resubmitsLeft > 0 && await isLostBackgroundTask(resp)) {
+                    resubmitsLeft -= 1;
+                    break;
+                }
+                if (resp && resp.status !== 202 && resp.status !== 429) return resp;
+                if (resp?.status === 202) {
+                    // This task finished its bounded check; NCBI still owns the
+                    // saved search. Return control so the user can continue it.
+                    let data = null;
+                    try { data = await resp.clone().json(); } catch (_) { /* Poll again. */ }
+                    if (data?.status === 'pending' && data.can_resume) return resp;
+                }
+                throttled = resp?.status === 429;
+                if (throttled) {
+                    const retryAfter = resp.headers.get('Retry-After');
+                    const seconds = retryAfter ? Number(retryAfter) : NaN;
+                    const retryMs = Number.isFinite(seconds)
+                        ? seconds * 1000 : Date.parse(retryAfter || '') - Date.now();
+                    pollDelay = Number.isFinite(retryMs) && retryMs > 0
+                        ? Math.max(BACKGROUND_POLL_MS, retryMs)
+                        : Math.min(30000, pollDelay * 2);
+                } else {
+                    pollDelay = BACKGROUND_POLL_MS;
+                }
+                // Checked after the poll, so a tab that slept past the deadline
+                // still collects a result that finished while it was away.
+                if (Date.now() > deadline) {
+                    throw new Error('The server is taking unusually long to answer. Please try again.');
+                }
             }
-            if (resp && resp.status !== 202 && resp.status !== 429) return resp;
-            if (resp?.status === 202) {
-                // This task finished its bounded check; NCBI still owns the
-                // saved search. Return control so the user can continue it.
-                let data = null;
-                try { data = await resp.clone().json(); } catch (_) { /* Poll again. */ }
-                if (data?.status === 'pending' && data.can_resume) return resp;
-            }
-            throttled = resp?.status === 429;
-            if (throttled) {
-                const retryAfter = resp.headers.get('Retry-After');
-                const seconds = retryAfter ? Number(retryAfter) : NaN;
-                const retryMs = Number.isFinite(seconds)
-                    ? seconds * 1000 : Date.parse(retryAfter || '') - Date.now();
-                pollDelay = Number.isFinite(retryMs) && retryMs > 0
-                    ? Math.max(BACKGROUND_POLL_MS, retryMs)
-                    : Math.min(30000, pollDelay * 2);
-            } else {
-                pollDelay = BACKGROUND_POLL_MS;
-            }
-            // Checked after the poll, so a tab that slept past the deadline
-            // still collects a result that finished while it was away.
-            if (Date.now() > deadline) {
-                throw new Error('The server is taking unusually long to answer. Please try again.');
-            }
+            // Alan 12/15/26 - The site restarted mid-lookup; send it again.
+            showStatus('The site restarted while this was running. Picking it up again…', 'info', 5000);
         }
     }
 
@@ -2679,6 +2720,7 @@
         const metricCount = sequenceQueue.filter(s => s.blast_metrics_available === true).length;
 
         countEl.textContent = sequenceQueue.length;
+        globalThis.dikaryaUpdateMrBayesWarning?.();
         if (countBlockEl) {
             countBlockEl.classList.toggle('hidden', sequenceQueue.length === 0);
         }
@@ -2700,12 +2742,22 @@
                 removeHintEl.classList.remove('hidden');
             }
 
-            let selectedOutgroup = getSelectedOutgroupName();
-            if (selectedOutgroup && !sequenceQueue.some(seq => seq.name === selectedOutgroup)) {
-                selectedQueueOutgroup = '';
+            const requestedOutgroup = getSelectedOutgroupName();
+            let selectedOutgroup = resolveOutgroupQueueName(requestedOutgroup);
+            if (requestedOutgroup && selectedOutgroup !== requestedOutgroup) {
+                // Either nothing queued matches, or the selection was a saved full
+                // header; fall back to the queue name (or clear) in both places.
+                selectedQueueOutgroup = selectedOutgroup;
                 const select = document.getElementById('outgroup_select');
-                if (select) select.value = '';
-                selectedOutgroup = '';
+                if (select) {
+                    if (selectedOutgroup && ![...select.options].some(o => o.value === selectedOutgroup)) {
+                        const opt = document.createElement('option');
+                        opt.value = selectedOutgroup;
+                        opt.text = selectedOutgroup;
+                        select.add(opt);
+                    }
+                    select.value = selectedOutgroup;
+                }
             }
             listEl.innerHTML = sequenceQueue.map((seq, idx) => {
                 const name = seq.name || '';
@@ -2791,11 +2843,14 @@
         }
     }
 
+    // Alan 12/15/26 - Escape quotes too: the queue rows interpolate this into
+    // double-quoted attributes (aria-label, title, href), and textContent ->
+    // innerHTML leaves " and ' alone, so a FASTA header could break out.
     function escapeHtml(text) {
         if (!text) return '';
-        const div = document.createElement('div');
-        div.textContent = text;
-        return div.innerHTML;
+        return String(text)
+            .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
     }
 
     const US_STATE_TO_ABBR = {
@@ -3226,6 +3281,18 @@
     function getSelectedOutgroupName() {
         const select = document.getElementById('outgroup_select');
         return (select && select.value) || selectedQueueOutgroup || '';
+    }
+
+    // Alan 12/15/26 - A saved outgroup is the full FASTA header ("JQ123456 Amanita
+    // muscaria", see outgroupForPayload), but a job's FASTA reloaded into the queue is
+    // split into name + organism. Map either form back to the queue item's name, or ''
+    // when nothing queued matches, so reopening a job keeps its outgroup ticked.
+    function resolveOutgroupQueueName(value) {
+        const wanted = String(value || '').trim();
+        if (!wanted) return '';
+        const item = sequenceQueue.find(seq => seq.name === wanted)
+            || sequenceQueue.find(seq => buildFastaHeaderFromQueueItem(seq).trim() === wanted);
+        return item ? item.name : '';
     }
 
     // Alan 12/10/26 - The outgroup as the exact FASTA header the server will see. The
@@ -7295,6 +7362,68 @@
         return !!(mbStopEarly && mbStopEarly.checked && !mbStopEarly.disabled);
     }
 
+    // Alan 12/14/26 - Mirrors MRBAYES_GENERATION_GUIDE and
+    // MRBAYES_LARGE_SEQUENCE_COUNT in app/services/tree_parameter_validation.py
+    // (tests/test_mrbayes_submission_warnings.py keeps them equal): per tier,
+    // [largest sequence count or null, recommended ceiling, what past runs needed].
+    const MB_GENERATION_GUIDE = [
+        [40, 1000000, '0.4 to 0.9 million'],
+        [55, 5000000, '3 to 4 million'],
+        [null, 20000000, '5 to 15 million'],
+    ];
+    const MB_LARGE_SEQUENCE_COUNT = 150;
+    const MB_MIN_SEQUENCES = 4;
+
+    /** The same advice the job page will show, while it can still be acted on. */
+    function mrbayesConvergenceWarnings(count, generations, runs, stopEarly) {
+        if (!(count >= MB_MIN_SEQUENCES)) return [];
+        const warnings = [];
+        if (runs < 2) {
+            warnings.push('MrBayes is set to a single run, so convergence cannot be checked: '
+                + 'the standard test compares independent runs. Set Runs to 2 or more.');
+        }
+        const tier = MB_GENERATION_GUIDE.find(([limit]) => limit === null || count <= limit);
+        const [, recommended, typical] = tier;
+        if (generations > 0 && generations < recommended) {
+            const ceiling = stopEarly && runs >= 2;
+            warnings.push(`MrBayes is set to ${generations.toLocaleString('en-US')} generations for `
+                + `${count} sequences. Past Dikarya runs of this size needed about ${typical} `
+                + 'generations to converge, and shorter runs ended unconverged. Consider '
+                + (ceiling
+                    ? `a maximum of at least ${recommended.toLocaleString('en-US')}. It stops early once `
+                        + 'the runs agree, so a higher maximum costs nothing when it is not needed.'
+                    : `at least ${recommended.toLocaleString('en-US')}.`));
+        }
+        if (count > MB_LARGE_SEQUENCE_COUNT) {
+            warnings.push(`MrBayes with ${count} sequences can take many hours, and one of three past `
+                + 'Dikarya runs this large had not converged after 20 million generations. RAxML-NG '
+                + 'or IQ-TREE give a supported tree for this many sequences much faster.');
+        }
+        return warnings;
+    }
+
+    function updateMrBayesConvergenceWarning() {
+        const box = document.getElementById('mb_convergence_warning');
+        const list = document.getElementById('mb_convergence_warning_list');
+        if (!box || !list) return;
+        const warnings = treeMethodSelect?.value === 'mrbayes'
+            ? mrbayesConvergenceWarnings(
+                sequenceQueue.length,
+                parseInt(document.getElementById('mb_gen')?.value, 10) || 0,
+                parseInt(document.getElementById('mb_runs')?.value, 10) || 0,
+                mbStopEarlyValue())
+            : [];
+        list.replaceChildren(...warnings.map(text => {
+            const item = document.createElement('li');
+            item.textContent = text;
+            return item;
+        }));
+        box.classList.toggle('hidden', warnings.length === 0);
+    }
+    // updateQueueDisplay() can run before the constants above are initialised,
+    // so it calls through this hook, which does not exist until they are.
+    globalThis.dikaryaUpdateMrBayesWarning = updateMrBayesConvergenceWarning;
+
     // RAxML Specifics
     const raxmlPresetContainer = document.getElementById('raxml_preset_container');
     const raxmlModelSelect = document.getElementById('raxml_model_select');
@@ -7366,6 +7495,7 @@
         } else {
             advancedCurrentSummary.textContent = `Currently: ${alignment} + ${treeMethod}, ${terminalTrim}, ${rooting}, ${bootstrap} bootstrap.`;
         }
+        updateMrBayesConvergenceWarning();
     }
 
     // The orientation fix is available for every aligner, but it is delivered
@@ -7686,7 +7816,8 @@
     // Outgroup Population
     function populateOutgroupDropdown() {
         const select = document.getElementById('outgroup_select');
-        const currentSelection = selectedQueueOutgroup || select.value;
+        const rawSelection = selectedQueueOutgroup || select.value;
+        const currentSelection = resolveOutgroupQueueName(rawSelection) || rawSelection;
 
         // Clear except first
         while (select.options.length > 1) {
@@ -8283,14 +8414,21 @@
         if (p.seed) setFieldValue('raxml_seed', p.seed);
 
         if (p.outgroup) {
+            // The queue may already hold this job's sequences under their short
+            // name; if not yet, populateOutgroupDropdown() resolves it once it does.
+            const outgroup = resolveOutgroupQueueName(p.outgroup) || p.outgroup;
             const outgroupSelect = document.getElementById('outgroup_select');
-            if (outgroupSelect && !Array.from(outgroupSelect.options).some(o => o.value === p.outgroup)) {
+            if (outgroupSelect && !Array.from(outgroupSelect.options).some(o => o.value === outgroup)) {
                 const opt = document.createElement('option');
-                opt.value = p.outgroup;
-                opt.text = p.outgroup;
+                opt.value = outgroup;
+                opt.text = outgroup;
                 outgroupSelect.add(opt);
             }
-            setFieldValue('outgroup_select', p.outgroup);
+            setFieldValue('outgroup_select', outgroup);
+            if (outgroup !== p.outgroup) {
+                selectedQueueOutgroup = outgroup;
+                updateQueueDisplay();
+            }
         }
 
         refreshAdvancedSummary();

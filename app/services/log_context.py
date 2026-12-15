@@ -617,7 +617,14 @@ _CREDENTIAL_KEYS = (
     r"api[_-]?token|auth[_-]?token|bearer[_-]?token|"
     r"auth|authorization|api[_-]?key|apikey|x[_-]api[_-]key|access[_-]?key|"
     r"private[_-]?key|client[_-]?secret|secret|"
-    r"password|passwd|pwd|session|sessionid|sid|signature|sig"
+    r"password|passwd|pwd|session|sessionid|sid|signature|sig|"
+    # Any name ending in _token/_key/_secret/_password ("mycomap_api_key",
+    # "upload-token"), searched for in free text too. It may start only where
+    # no name character precedes it (or right after a percent-escape): with a
+    # plain "\b", every "-" restarted the scan and "a-a-a-..." went quadratic.
+    # A bare "key" stays out of free text; see _CREDENTIAL_NAME_ONLY_RE.
+    r"(?:(?<![A-Za-z0-9_-])|(?<=%[0-9A-Fa-f]{2}))"
+    r"(?:[a-z0-9]+[_-])+(?:token|key|secret|password|passwd)"
 )
 _CREDENTIAL_KEY_RE = re.compile(rf"(?i)(?:{_CREDENTIAL_KEYS})")
 # Names only ever judged as a whole parameter name, never searched for in free

@@ -2343,17 +2343,23 @@ def _dna_matches_with_terminal_overhangs(first: str, second: str) -> bool:
     return first_norm in second_norm or second_norm in first_norm
 
 
-def _other_observation_references(name: str, observation_id: int) -> List[str]:
+def _other_observation_references(name: str, observation_id: int,
+                                  record: Optional[Dict[str, Any]] = None) -> List[str]:
     """Observation references in ``name`` that are not this iNat observation.
 
-    The compact ``MO123456`` form is ignored: it is shape-identical to a
-    GenBank accession, and an accession is not a competing observation.
+    The compact ``MO123456`` form is shape-identical to a GenBank accession,
+    and an accession is not a competing observation, so it is ignored -- unless
+    ``record`` (the hit's own fields) shows an observation source, such as a
+    MycoMap local hit, whose ``MO123456`` is a Mushroom Observer number.
     """
     from app.services.mycomap_service import extract_mycomap_observation_references
+    from app.services.sequence_dedup_service import record_provenance
     own = f"inat:{int(observation_id)}"
+    allow_compact_mo = (record is not None
+                        and record_provenance(str(name or ""), record) == "observation")
     return [
         ref for ref in extract_mycomap_observation_references(
-            str(name or ""), allow_compact_mo=False)
+            str(name or ""), allow_compact_mo=allow_compact_mo)
         if ref != own
     ]
 
@@ -2517,7 +2523,7 @@ def _maybe_add_inat_its_sequence(observation: Dict[str, Any], observation_id: in
             # Identical DNA is not shared provenance: a record that names a
             # different observation is another collection, so it keeps its
             # label and the source is added as its own record below.
-            if _other_observation_references(s.get("name") or "", observation_id):
+            if _other_observation_references(s.get("name") or "", observation_id, s):
                 continue
             # Rename the matching tip so the iNaturalist observation # is
             # visible directly in the tree label. The first token (usually
