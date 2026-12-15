@@ -103,7 +103,7 @@ class _PageReader(HTMLParser):
         # used to cut the summary short. A self-closed element has no content,
         # so only its start matters -- except that <script/> and <style/> must
         # not open a skip that no end tag will close.
-        if tag in ("script", "style") or tag in _FOREIGN:
+        if tag in ("script", "style") or tag in _FOREIGN or self._foreign:
             return
         self.handle_starttag(tag, attrs)
         if tag in ("i", "em") and self._in == "h1":

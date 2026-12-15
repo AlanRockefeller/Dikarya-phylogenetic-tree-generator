@@ -3586,7 +3586,8 @@
         let applied = 0;
         sequences.forEach((seq, index) => {
             for (const accession of perSequence[index]) {
-                const location = locations[accession] || locations[accession.split('.')[0]] || '';
+                // The server already falls back to the bare accession where that is right.
+                const location = locations[accession] || '';
                 if (location && appendLocationToSequence(seq, location)) {
                     applied++;
                     break;

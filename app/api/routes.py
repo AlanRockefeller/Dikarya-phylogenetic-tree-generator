@@ -2433,7 +2433,10 @@ def _fill_missing_genbank_locations(sequences, deadline=None):
 
     filled = 0
     for seq, accession in targets:
-        raw = locations.get(accession) or locations.get(accession.split('.')[0]) or ''
+        # lookup_locations() already falls back to the bare accession for a
+        # version it got no exact answer for; doing it again here gave a
+        # version NCBI answered without a location another version's site.
+        raw = locations.get(accession) or ''
         location = shorten_location(raw)
         if not location:
             continue

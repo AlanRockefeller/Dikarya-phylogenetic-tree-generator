@@ -397,6 +397,22 @@ def lookup_locations(accessions: List[str], deadline: Optional[float] = None
     # from an earlier call: the bare-accession fallback below must not give
     # one of them another version's location.
     answered_versions = set()
+    # bare accession -> (version number, location) of the newest version seen,
+    # cached or fetched. A bare accession means the current version at NCBI,
+    # so that is the one whose answer it gets -- once, for both the result and
+    # the cache. Letting each record write the bare key in turn gave "USA"
+    # from .1 to this call and the "" .2 cached afterwards to the next
+    # identical one; leaving cached versions out let a freshly fetched older
+    # version displace a newer one answered earlier.
+    bare_answers: Dict[str, Tuple[int, str]] = {}
+
+    def _consider(bare, version, location):
+        suffix = version.rpartition(".")[2] if "." in version else ""
+        number = int(suffix) if suffix.isdigit() else 0
+        if bare not in bare_answers or number >= bare_answers[bare][0]:
+            bare_answers[bare] = (number, location)
+
+    cached_versions = []
     for accession in requested:
         cached = _cache_get(accession)
         if cached is None:
@@ -405,14 +421,11 @@ def lookup_locations(accessions: List[str], deadline: Optional[float] = None
         answered_versions.add(accession)
         if cached:
             locations[accession] = cached
+        if "." in accession:
+            cached_versions.append((accession, cached))
 
     unavailable_set = set()
-    # bare accession -> (version number, location) of the newest version seen.
-    # A bare accession means the current version at NCBI, so that is the one
-    # whose answer it gets -- once, for both the result and the cache. Letting
-    # each record write the bare key in turn gave "USA" from .1 to this call
-    # and the "" .2 cached afterwards to the next identical one.
-    bare_answers: Dict[str, Tuple[int, str]] = {}
+    fetched_bares = set()
     for batch, records in fetch_annotation_records(to_fetch, deadline=deadline):
         if records is None:
             # The request failed, or the budget ran out before it was sent;
@@ -430,12 +443,19 @@ def lookup_locations(accessions: List[str], deadline: Optional[float] = None
                 if location:
                     locations[version] = location
             if bare:
-                suffix = version.rpartition(".")[2] if "." in version else ""
-                number = int(suffix) if suffix.isdigit() else 0
-                if bare not in bare_answers or number >= bare_answers[bare][0]:
-                    bare_answers[bare] = (number, location)
+                fetched_bares.add(bare)
+                _consider(bare, version, location)
 
+    # Only a bare accession this call learned something new about is
+    # re-resolved. One already cached came from NCBI's own answer for it (its
+    # current version) or from an earlier resolution, and stays as it was.
+    for accession, cached in cached_versions:
+        bare = accession.split(".")[0]
+        if bare in fetched_bares:
+            _consider(bare, accession, cached)
     for bare, (_number, location) in bare_answers.items():
+        if bare not in to_fetch and _cache_get(bare) is not None:
+            continue
         _cache_put([bare], location)
         if location:
             locations[bare] = location
