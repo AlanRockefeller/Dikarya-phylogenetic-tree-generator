@@ -32,7 +32,7 @@ SECTIONS = (
 JOURNAL_NAV = (
     {'label': 'Current Issue', 'endpoint': 'journal.current_issue'},
     {'label': 'Archive', 'endpoint': 'journal.archive'},
-    {'label': 'Taxonomy', 'endpoint': 'journal.taxonomy'},
+    {'label': 'Taxonomy', 'endpoint': 'journal.taxonomy', 'also': ('taxa.index',)},
     {'label': 'Submit', 'endpoint': 'journal.submit_manuscript'},
     {'label': 'For Authors', 'endpoint': 'journal.authors', 'fallback': 'journal.resources',
      'also': ('journal.resources', 'journal.ai_policy')},
@@ -79,6 +79,7 @@ FOOTER_COLUMNS = (
         {'label': 'Current Issue', 'endpoint': 'journal.current_issue'},
         {'label': 'Archive', 'endpoint': 'journal.archive'},
         {'label': 'Taxonomy', 'endpoint': 'journal.taxonomy'},
+        {'label': 'Taxon Pages', 'endpoint': 'taxa.index'},
     )},
     {'heading': 'Authors', 'links': (
         {'label': 'Submit Manuscript', 'endpoint': 'journal.submit_manuscript'},
@@ -145,8 +146,12 @@ def _current(item, resolved_endpoint, endpoint):
     return None
 
 
+# The /taxa index renders in the journal layout, so it belongs to that section.
+JOURNAL_BLUEPRINTS = ('journal', 'taxa')
+
+
 def active_section():
-    return 'journal' if request.blueprint == 'journal' else 'workbench'
+    return 'journal' if request.blueprint in JOURNAL_BLUEPRINTS else 'workbench'
 
 
 def _links(items, endpoint=None):
