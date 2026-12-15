@@ -332,6 +332,26 @@ def sitemap_xml():
             f'<changefreq>{changefreq}</changefreq>'
             f'<priority>{priority}</priority></url>'
         )
+    # Taxon pages are files dropped into taxa/, so they are listed from disk
+    # rather than from SITEMAP_ENDPOINTS. A failure here must not cost the
+    # rest of the sitemap.
+    try:
+        from app.taxa import list_taxon_pages
+        pages = list_taxon_pages()
+        lines.append(
+            f'  <url><loc>{escape(url_for("taxa.index", _external=True))}</loc>'
+            + (f'<lastmod>{max(p.updated for p in pages).date().isoformat()}</lastmod>' if pages else '')
+            + '<changefreq>weekly</changefreq><priority>0.8</priority></url>'
+        )
+        for page in pages:
+            loc = url_for('taxa.page', name=page.name, _external=True)
+            lines.append(
+                f'  <url><loc>{escape(loc)}</loc>'
+                f'<lastmod>{page.updated.date().isoformat()}</lastmod>'
+                '<changefreq>monthly</changefreq><priority>0.7</priority></url>'
+            )
+    except Exception:
+        current_app.logger.exception("Sitemap: could not list taxon pages")
     lines.append('</urlset>')
     return Response("\n".join(lines) + "\n", mimetype='application/xml')
 

@@ -63,3 +63,16 @@ def post_worker_init(worker):
 
     signal.signal(signal.SIGTERM, handle_term)
     signal.siginterrupt(signal.SIGTERM, False)
+
+
+# Alan 12/15/26 - A background BLAST/iNat preview runs on a daemon thread that
+# dies with this worker. Clear its "running" record so the page's next poll
+# gets 410 now (and resends, resuming the saved NCBI RID) instead of polling a
+# dead task for RUNNING_TTL_SECONDS. Runs in the worker process, after the
+# graceful drain, so a task that finished during the drain keeps its answer.
+def worker_exit(server, worker):
+    try:
+        from app.services import background_requests
+        background_requests.abandon_unfinished()
+    except Exception:
+        pass

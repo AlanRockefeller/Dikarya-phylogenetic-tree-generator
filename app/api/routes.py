@@ -2084,20 +2084,25 @@ def _annotate_blast_type_hits(sequences, dedupe=False):
     mycomap_types = types.mycomap_index()
     curation_types = types.curation_index()
     kept, seen, dropped = [], {}, 0
-    insdc_counts = {}
-    if dedupe:
-        for seq in sequences:
-            accession = (seq.get('name') or '').split()[0] if seq.get('name') else ''
-            if not accession.upper().startswith('NR_'):
-                key = _dedupe_key(seq)
-                insdc_counts[key] = insdc_counts.get(key, 0) + 1
+    # Annotate (and backfill organisms) first: the INSDC counts below are keyed
+    # on the organism, so counting before the backfill filed two unnamed INSDC
+    # copies under ('', seq) and the NR_ record that copies one of them won.
+    accessions = []
     for seq in sequences:
         accession = (seq.get('name') or '').split()[0] if seq.get('name') else ''
+        accessions.append(accession)
         info = types.lookup(accession, genbank_types, mycomap_types, curation_types) if accession else None
         if info:
             seq['type_status'] = info.get('status') or 'type'
             if info.get('organism') and not seq.get('organism'):
                 seq['organism'] = info['organism']
+    insdc_counts = {}
+    if dedupe:
+        for seq, accession in zip(sequences, accessions):
+            if not accession.upper().startswith('NR_'):
+                key = _dedupe_key(seq)
+                insdc_counts[key] = insdc_counts.get(key, 0) + 1
+    for seq, accession in zip(sequences, accessions):
         if dedupe:
             key = _dedupe_key(seq)
             is_refseq = accession.upper().startswith('NR_')
@@ -2428,7 +2433,10 @@ def _fill_missing_genbank_locations(sequences, deadline=None):
 
     filled = 0
     for seq, accession in targets:
-        raw = locations.get(accession) or locations.get(accession.split('.')[0]) or ''
+        # lookup_locations() already falls back to the bare accession for a
+        # version it got no exact answer for; doing it again here gave a
+        # version NCBI answered without a location another version's site.
+        raw = locations.get(accession) or ''
         location = shorten_location(raw)
         if not location:
             continue
@@ -3608,6 +3616,14 @@ def inaturalist_tree_batch():
             "status": "error",
             "error": "keep_existing_tree_url must be a boolean.",
         }), 422
+    # As in inaturalist_tree(): a batch is always Quick Tree, so a caller asking
+    # for Thorough Tree is refused rather than silently given Quick Tree jobs.
+    thorough_tree, thorough_tree_ok = coerce_bool(data.get('thorough_tree'), default=False)
+    if not thorough_tree_ok:
+        return jsonify({
+            "status": "error",
+            "error": "thorough_tree must be a boolean.",
+        }), 422
     local_limit, local_limit_error = _mycomap_rerun_limit_from_request(data, "local")
     if local_limit_error:
         return jsonify({"status": "error", "error": local_limit_error}), 422
@@ -3621,6 +3637,11 @@ def inaturalist_tree_batch():
                 "NCBI BLAST rebuild and existing-tree options are only "
                 "supported for a single iNaturalist observation."
             ),
+        }), 422
+    if thorough_tree:
+        return jsonify({
+            "status": "error",
+            "error": "Thorough Tree is only supported for a single iNaturalist observation.",
         }), 422
     try:
         result = create_jobs_from_inat_scope(

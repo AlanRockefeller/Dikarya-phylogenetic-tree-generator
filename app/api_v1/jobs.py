@@ -93,7 +93,10 @@ def serialize_job(job):
         "created_at": job.created_at.isoformat() if job.created_at else None,
         "updated_at": job.updated_at.isoformat() if job.updated_at else None,
         "input_type": job.input_type,
-        "notes": (job.metrics or {}).get("notes", ""),
+        # input_info.json first, like params: a v1 recompute may override
+        # notes there, and older jobs recomputed that way never updated metrics.
+        "notes": (info.get("notes") if isinstance(info.get("notes"), str)
+                  else (job.metrics or {}).get("notes", "")),
         "params": {
             "alignment_method": info.get("alignment_method") or (job.metrics or {}).get("alignment_method"),
             "trimming_method":  info.get("trimming_method")  or (job.metrics or {}).get("trimming_method"),

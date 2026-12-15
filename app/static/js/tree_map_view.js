@@ -49,7 +49,9 @@
         featureByKey: new Map(),
         nodeByKey: new Map(),
         cladeKeys: null,
-        cladeLabel: '',
+        // Alan 12/15/26 - What the clade filter is ("of the selected clade"); the chip's tip
+        // count is computed when it is drawn, so a prune inside the clade updates it.
+        cladeWhat: '',
         hoverId: null,
         hoverFromTree: null,
         styleUrl: '',
@@ -168,10 +170,17 @@
 
     // ---- data -----------------------------------------------------------
 
+    // Alan 12/15/26 - A tip hidden by the BLAST coverage/identity sliders (notshown) is out of
+    // the view, so it is off the map and out of the export too. A tip inside a collapsed clade
+    // (hidden) stays: collapsing is display-only, and its pin leads to the collapsed clade.
+    function isFilteredOut(node) {
+        return Boolean(node && node.notshown);
+    }
+
     function leafNodes() {
         const viewer = state.viewer;
         const nodes = (viewer && Array.isArray(viewer.allNodes)) ? viewer.allNodes : [];
-        return nodes.filter(node => records().isLeaf(node));
+        return nodes.filter(node => records().isLeaf(node) && !isFilteredOut(node));
     }
 
     // Alan 12/12/26 - Returns { color, source, group } so the legend can say what each colour means.
@@ -375,11 +384,27 @@
 
     // ---- tree <-> map linking ------------------------------------------
 
+    // Alan 12/15/26 - A tip inside a collapsed clade has no element of its own (phylotree does
+    // not draw it), so link it to the drawn collapsed ancestor instead.
+    function treeElementFor(node) {
+        if (!node) return null;
+        const own = records().elementForNode(node);
+        if (own || !node.hidden) return own;
+        const container = document.getElementById('tree-container');
+        if (!container) return null;
+        let ancestor = node.parent;
+        while (ancestor && ancestor.hidden) ancestor = ancestor.parent;
+        if (!ancestor) return null;
+        return Array.from(container.querySelectorAll('svg g.internal-node'))
+            .find(g => g.__data__ === ancestor) || null;
+    }
+
     function highlightTreeTip(key) {
         if (state.treeHighlight) state.treeHighlight.classList.remove('tip-map-hover');
         state.treeHighlight = null;
         const node = key ? state.nodeByKey.get(key) : null;
-        const element = node ? records().elementForNode(node) : null;
+        // Alan 12/15/26 - Falls back to the collapsed clade holding the tip.
+        const element = treeElementFor(node);
         if (element) {
             element.classList.add('tip-map-hover');
             state.treeHighlight = element;
@@ -388,7 +413,8 @@
 
     function scrollToTip(key) {
         const node = state.nodeByKey.get(key);
-        const element = node ? records().elementForNode(node) : null;
+        // Alan 12/15/26 - Falls back to the collapsed clade holding the tip.
+        const element = treeElementFor(node);
         if (!element) return false;
         element.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'smooth' });
         element.classList.remove('tip-flash');
@@ -537,7 +563,18 @@
             state.mapReady = true;
             addLayers();
             wireMapEvents();
-            refresh(true);
+            // Alan 12/15/26 - A tip "Show on map" asked for while MapLibre or the style was still
+            // loading pans to that pin now, rather than being replaced by the full fit.
+            const focus = state.pendingFocus;
+            refresh(!focus);
+            if (focus) {
+                if (focusKey(focus)) {
+                    state.pendingFocus = null;
+                } else if (!(records().loadStatus().pending > 0)) {
+                    state.pendingFocus = null;
+                    fitToFeatures();
+                }
+            }
         });
         // A theme switch replaces the style, which drops our sources and layers.
         map.on('style.load', () => {
@@ -617,7 +654,16 @@
         if (clade) {
             clade.hidden = !state.cladeKeys;
             const label = document.getElementById('tree-map-clade-label');
-            if (label) label.textContent = state.cladeKeys ? state.cladeLabel : '';
+            // Alan 12/15/26 - Counted now, from the tips still in the tree, so pruning inside
+            // the filtered clade does not leave the chip showing the old count.
+            let count = 0;
+            if (state.cladeKeys) {
+                for (const key of state.cladeKeys) if (state.nodeByKey.has(key)) count += 1;
+            }
+            if (label) {
+                label.textContent = state.cladeKeys
+                    ? `Showing ${count} tip${count === 1 ? '' : 's'} ${state.cladeWhat}` : '';
+            }
         }
         const empty = document.getElementById('tree-map-empty');
         if (empty) {
@@ -670,6 +716,21 @@
     // recolour), so open pins and the legend follow the groups without a reopen.
     function groupsChanged() {
         if (state.open) refresh(false);
+    }
+
+    // Alan 12/15/26 - Called by the viewer when the BLAST coverage/identity sliders change which
+    // tips are shown. Debounced: the sliders fire on every input event while dragged.
+    let visibilityTimer = null;
+    function visibilityChanged() {
+        if (!state.open) return;
+        clearTimeout(visibilityTimer);
+        visibilityTimer = setTimeout(() => {
+            visibilityTimer = null;
+            if (!state.open) return;
+            // Clear a stale tree highlight; the tip it pointed at may have just been hidden.
+            highlightTreeTip(null);
+            refresh(false);
+        }, 150);
     }
 
     function downloadGeoJSON() {
@@ -784,22 +845,30 @@
             const current = stack.pop();
             const kids = current.children || [];
             if (kids.length) stack.push(...kids);
+            // Alan 12/15/26 - Every member, slider-hidden tips included: buildFeatures() and the
+            // chip count go through leafNodes(), which leaves hidden tips out, so moving a slider
+            // back shows them again without the clade being picked again.
             else leaves.push(current);
         }
         const keys = new Set(leaves.filter(leaf => api.refsForNode(leaf).length).map(leaf => api.originalName(leaf)));
         if (!keys.size) return;
-        const single = leaves.length === 1;
+        // Single-tip mode follows what was asked for, not how many tips the sliders leave.
+        const single = roots.length === 1 && !(node.children && node.children.length);
+        if (single && isFilteredOut(node)) return;
         state.cladeKeys = single ? null : keys;
-        const what = label || 'of the selected clade';
-        state.cladeLabel = single ? '' : `Showing ${keys.size} tip${keys.size === 1 ? '' : 's'} ${what}`;
+        // Alan 12/15/26 - The count is filled in by renderFooter (see cladeWhat).
+        state.cladeWhat = single ? '' : (label || 'of the selected clade');
         // Alan 12/12/26 - A tip whose record has not arrived yet stays the requested focus
         // (onRecordsChanged pans to it) instead of being dropped for the full fit.
         state.pendingFocus = null;
         const after = () => {
             refresh(!single);
-            if (single && state.map) {
+            if (single) {
                 const key = api.originalName(node);
-                if (!focusKey(key) && records().loadStatus().pending > 0) state.pendingFocus = key;
+                // Alan 12/15/26 - The map may be open but not loaded yet (library or style still
+                // loading); keep the focus for the 'load' handler instead of dropping it.
+                if (!state.mapReady) state.pendingFocus = key;
+                else if (!focusKey(key) && records().loadStatus().pending > 0) state.pendingFocus = key;
             }
         };
         if (!state.open) {
@@ -820,7 +889,8 @@
             const current = stack.pop();
             const kids = current.children || [];
             if (kids.length) stack.push(...kids);
-            else if (api.refsForNode(current).length) count += 1;
+            // Alan 12/15/26 - Same visibility rule as the map itself.
+            else if (!isFilteredOut(current) && api.refsForNode(current).length) count += 1;
         }
         return count;
     }
@@ -879,6 +949,7 @@
         showNodes,
         treeRendered,
         groupsChanged,
+        visibilityChanged,
         countLinkedLeaves,
         isAvailable: () => Boolean(records() && records().hasAnyRefs() && splitEl()),
         isOpen: () => state.open,

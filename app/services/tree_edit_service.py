@@ -88,7 +88,7 @@ _TIP_NAME_WHITESPACE_CONTROLS = frozenset("\t\n\r\v\f")
 from app.services.tree_io import (  # noqa: E402,F401
     NEWICK_BRANCH_LENGTH_FORMAT,
     quote_tree_label,
-    _numeric_label_parts,
+    label_support_parts,
     merge_support_labels,
     reroot_preserving_support,
     root_at_midpoint_preserving_lengths,
@@ -711,10 +711,9 @@ def _remove_clades(tree, clades) -> None:
         labels = [(c.confidence, c.name) for c in root_children]
 
         def _numeric_or_empty(label):
-            conf, name = label
-            if conf is not None:
-                return name is None
-            return name is None or _numeric_label_parts(name) is not None
+            # Same test merge_support_labels() uses, so the two cannot
+            # disagree about which labels are support.
+            return label == (None, None) or label_support_parts(label) is not None
 
         merged = merge_support_labels(labels[0], labels[1])
         # Non-numeric names (a user's clade label) keep today's behaviour.

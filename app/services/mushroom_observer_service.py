@@ -5,6 +5,7 @@ import logging
 import hashlib
 import html
 import re
+import http.client
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -170,6 +171,14 @@ def _api_request(table: str, *, params: Optional[Dict[str, Any]] = None,
             table, method,
         )
         raise MushroomObserverError("Mushroom Observer returned an invalid response.", status=502)
+    except (http.client.HTTPException, OSError) as exc:
+        # A body cut off mid-read (IncompleteRead) or a connection reset while
+        # reading is a network failure like URLError, not a server bug.
+        logger.warning(
+            "Mushroom Observer API read failed table=%s method=%s error=%s",
+            table, method, type(exc).__name__,
+        )
+        raise MushroomObserverError("Mushroom Observer could not be reached.", status=502)
 
     errors = payload.get("errors") if isinstance(payload, dict) else None
     if errors:
@@ -773,6 +782,7 @@ def _ensure_source_sequence(sequences: List[Dict[str, Any]], preparation: Dict[s
         extract_mycomap_observation_references,
         mycomap_sequence_difference_count,
     )
+    from app.services.sequence_dedup_service import record_provenance
 
     wanted = re.sub(r"[^ACGTNRYSWKMBDHV]", "", str(preparation.get("sequence") or "").upper())
     observation_id = int(preparation["observation_id"])
@@ -792,8 +802,12 @@ def _ensure_source_sequence(sequences: List[Dict[str, Any]], preparation: Dict[s
         def names_other_observation(item: Dict[str, Any]) -> bool:
             # Identical DNA is not shared provenance: a record of another
             # observation must not be relabelled as this one.
+            # The compact MO123456 counts only on a record from an observation
+            # source (a MycoMap local hit), where it is a Mushroom Observer
+            # number; elsewhere it may be a GenBank accession.
+            name = str(item.get("name") or "")
             refs = extract_mycomap_observation_references(
-                str(item.get("name") or ""), allow_compact_mo=False)
+                name, allow_compact_mo=record_provenance(name, item) == "observation")
             if any(ref != own_reference for ref in refs):
                 return True
             field_id = str(item.get("observation_id") or "").strip()

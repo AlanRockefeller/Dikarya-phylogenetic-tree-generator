@@ -1389,6 +1389,10 @@ def summarize_tree(
             root_stem = next(child for child in root_children if child.clades)
 
     tips_missing_branch_length = 0
+    # Whether the stem was folded into the root tip's terminal edge. A root
+    # tip with no branch length of its own is counted as missing and never
+    # absorbs the stem, so the stem's length must then stay in the total.
+    root_stem_folded = False
     for clade in terminals:
         if clade.branch_length is None:
             # A tip with no branch length at all is not a tip on a zero-length
@@ -1401,6 +1405,7 @@ def summarize_tree(
         length = float(clade.branch_length)
         if clade is root_tip and root_stem.branch_length is not None:
             length += float(root_stem.branch_length)
+            root_stem_folded = True
         terminal_lengths.append(length)
         row: Dict[str, Any] = {
             "name": str(clade.name or ""),
@@ -1486,11 +1491,13 @@ def summarize_tree(
 
     scored = len(support_values)
     tip_rows.sort(key=lambda row: row["_raw_branch_length"], reverse=True)
-    # The stem's length is already inside the root tip's terminal length.
+    # The stem's length is already inside the root tip's terminal length,
+    # unless that tip had no length to fold it into.
     total_length = sum(terminal_lengths) + sum(
         float(clade.branch_length)
         for clade in internals
-        if clade.branch_length is not None and clade is not root_stem
+        if clade.branch_length is not None
+        and not (clade is root_stem and root_stem_folded)
     )
 
     # A tip is called an outlier when it is far outside the bulk of terminal
@@ -2028,6 +2035,18 @@ _RUN_OUTCOME_KEYS = frozenset({
     "mcmc_stopped_at_stopval",
     "mrbayes_early_stop_continuation",
     "identical_sequences",
+    "psrf_infinite",
+    # Recorded only when that run computed or applied them: an IQ-TREE
+    # recompute without -alrt inherited the original's alrt_replicates and was
+    # reported as SH-aLRT; RAxML-NG writes model_selected only when MOOSE
+    # overrode the request, so inheriting it cited a model fit to the
+    # original alignment.
+    "alrt_replicates",
+    "bnni",
+    "model_selected",
+    "model_selector",
+    "outgroup",
+    "outgroup_warning",
 })
 
 
@@ -2066,6 +2085,11 @@ def _iqtree_alrt_only(tree_metadata: Dict[str, Any], job_details: Dict[str, Any]
     recorded = str(tree_metadata.get("support_type") or "").lower()
     if recorded in ("alrt", "ufboot", "alrt_ufboot"):
         return recorded == "alrt"
+    if "support_type" in tree_metadata and tree_metadata["support_type"] is None:
+        # The builder has written an explicit null for an IQ-TREE run with
+        # neither test since it first recorded support_type: no support at
+        # all, not "unknown, ask the submitted counts".
+        return False
     alrt = _first_positive_int(
         tree_metadata.get("alrt_replicates"), job_details.get("alrt_replicates")
     )
@@ -2199,7 +2223,8 @@ def resolve_tree_generation_context(
         support_label = "Node support"
         # The recorded support type wins over counts, as in _iqtree_alrt_only:
         # a recompute with bootstrap 0 still has 1000 in input_info.json.
-        if support_type not in ("alrt", "ufboot", "alrt_ufboot"):
+        explicit_none = "support_type" in metadata and metadata["support_type"] is None
+        if support_type not in ("alrt", "ufboot", "alrt_ufboot") and not explicit_none:
             if alrt and ufboot:
                 support_type = "alrt_ufboot"
             elif alrt:
@@ -2212,6 +2237,8 @@ def resolve_tree_generation_context(
             support_value = f"SH-aLRT ({alrt:,} replicates; 0–100 scale)"
         elif support_type == "ufboot":
             support_value = f"UFBoot ({ufboot:,} replicates; 0–100 scale)"
+        elif explicit_none:
+            support_value = "None (neither SH-aLRT nor ultrafast bootstrap was run)"
     elif method == "raxml" and support_type == "bootstrap":
         applied = metadata.get("parameters_applied") or {}
         cap = applied.get("bootstrap_cap")
@@ -2930,8 +2957,14 @@ def build_context(
         # alignment, which reduces UFBoot's overestimation. None rather than
         # False where it does not apply, so it reads as "not a UFBoot run".
         "ufboot_nni_refined": True if tree_metadata.get("bnni") else None,
+        # A builder that recorded support_type records alrt_replicates exactly
+        # when SH-aLRT ran; the submitted count is only a fallback for metadata
+        # that predates both (a recompute's input_info.json may still hold the
+        # original run's 1000).
         "alrt_replicates": (
-            tree_metadata.get("alrt_replicates") or job_details.get("alrt_replicates")
+            tree_metadata.get("alrt_replicates")
+            if "support_type" in tree_metadata
+            else job_details.get("alrt_replicates")
         ),
         "iqtree_support_mode": (
             "sh_alrt_only" if alrt_only else None

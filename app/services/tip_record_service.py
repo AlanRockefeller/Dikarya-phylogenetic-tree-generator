@@ -93,7 +93,9 @@ PHOTO_HOSTS = frozenset({
     "mushroomobserver.org",
 })
 
-REF_RE = re.compile(r"^(inat|mo):(\d{1,12})$|^gb:([A-Z0-9_]{4,20})$")
+# \Z, not $: $ also matches before a trailing newline, which would let
+# "gb:AB123456\n" through as a ref, a cache key and a file name.
+REF_RE = re.compile(r"^(inat|mo):(\d{1,12})\Z|^gb:([A-Z0-9_]{4,20})\Z")
 _GB_ID_RE = re.compile(r"[^A-Z0-9_]")
 
 LOCK_KEY = "tip_records:job:{}"
@@ -574,14 +576,17 @@ def fetch_inat(ids: List[int], deadline: float):
             logger.warning("event=tip_records.inat_failed ids=%d error=%s", len(batch),
                            type(exc).__name__)
             failed.extend(batch)
-            continue
+            # Stop here: after a 429, 5xx or timeout the next batch would most
+            # likely fail the same way and spend the budget GenBank and Mushroom
+            # Observer need. The rest stay pending for the next poll.
+            break
         results = payload.get("results") if isinstance(payload, dict) else None
         if not isinstance(results, list):
             # An answer without a results array is not "none of these exist";
             # caching it as such would hide every card in the batch for a day.
             logger.warning("event=tip_records.inat_failed ids=%d error=no_results_array", len(batch))
             failed.extend(batch)
-            continue
+            break
         for observation in results:
             card = inat_card(observation) if isinstance(observation, dict) else None
             if card:
@@ -611,16 +616,19 @@ def fetch_mo(ids: List[int], deadline: float):
             payload = _api_request("observations", params={
                 "id": ",".join(str(i) for i in batch), "detail": "high", "format": "json",
             }, timeout=max(1.0, _remaining(deadline)))
-        except MushroomObserverError as exc:
+        except Exception as exc:  # MushroomObserverError, or anything it let through
             logger.warning("event=tip_records.mo_failed ids=%d error=%s", len(batch),
-                           _clip(str(exc), 200))
+                           _clip(str(exc) if isinstance(exc, MushroomObserverError)
+                                 else type(exc).__name__, 200))
             failed.extend(batch)
-            continue
-        results = payload.get("results")
+            # As for iNaturalist: the rest stay pending rather than each being
+            # asked of a source that just failed.
+            break
+        results = payload.get("results") if isinstance(payload, dict) else None
         if not isinstance(results, list):
             logger.warning("event=tip_records.mo_failed ids=%d error=no_results_array", len(batch))
             failed.extend(batch)
-            continue
+            break
         for observation in results:
             card = mo_card(observation) if isinstance(observation, dict) else None
             if card:
@@ -652,19 +660,21 @@ def _fetch_genbank_within_budget(accessions: List[str], deadline: float):
     attempted: List[str] = []
     failed: List[str] = []
     answered: Dict[str, Dict[str, Any]] = {}
-    batches = fetch_annotation_records(accessions, deadline=deadline)
+    unasked: List[str] = []
+    batches = fetch_annotation_records(accessions, deadline=deadline, unasked=unasked)
     while True:
-        # fetch_annotation_records yields an unasked batch only once the
-        # deadline has passed, so time left BEFORE the step means the batch was
-        # sent -- including one whose request then ran out the clock, which
-        # must back off rather than be retried on every poll.
+        # A batch is unasked when fetch_annotation_records reports it so (the
+        # pacer had no slot within the budget), or when the deadline had
+        # passed before the step. Otherwise it was sent -- including one whose
+        # request then ran out the clock, which must back off rather than be
+        # retried on every poll. An unasked batch stays pending.
         asked = _remaining(deadline) > 0
         try:
             batch, records = next(batches)
         except StopIteration:
             break
         if records is None:
-            if asked:
+            if asked and not set(batch) & set(unasked):
                 # Asked and not answered (NCBI error or timeout), as opposed to
                 # never asked.
                 attempted.extend(batch)
@@ -704,11 +714,18 @@ def _lock_redis():
     from flask import current_app
     from app.workers.queue import REDIS_CONNECT_TIMEOUT_SECONDS
 
-    return redis.from_url(
-        current_app.config.get("REDIS_URL", "redis://localhost:6379/0"),
-        socket_connect_timeout=min(REDIS_CONNECT_TIMEOUT_SECONDS, REDIS_COMMAND_TIMEOUT_SECONDS),
-        socket_timeout=REDIS_COMMAND_TIMEOUT_SECONDS,
-    )
+    # Alan 12/15/26 - One client per app, so each poll reuses a pooled
+    # connection instead of opening a new one (as _scanner_404_redis does).
+    extension_key = "tip_records_redis"
+    client = current_app.extensions.get(extension_key)
+    if client is None:
+        client = redis.from_url(
+            current_app.config.get("REDIS_URL", "redis://localhost:6379/0"),
+            socket_connect_timeout=min(REDIS_CONNECT_TIMEOUT_SECONDS, REDIS_COMMAND_TIMEOUT_SECONDS),
+            socket_timeout=REDIS_COMMAND_TIMEOUT_SECONDS,
+        )
+        current_app.extensions[extension_key] = client
+    return client
 
 
 def _acquire_job_lock(job_id: str):
@@ -801,7 +818,11 @@ def resolve_tip_records(job_id: str, refs: Iterable[str],
     stale: List[str] = []
     for ref in wanted:
         card, fresh = cache_read(ref)
-        if card is not None:
+        # An expired not_found is not a confirmed absence, so it is never
+        # served -- not even while its refresh is pending (lock contention, or
+        # the budget ran out): the viewer would show "not found" for a ref it
+        # is still asking about. A stale positive card is still worth showing.
+        if card is not None and (fresh or card.get("status") != "not_found"):
             records[ref] = card
         if not fresh:
             stale.append(ref)

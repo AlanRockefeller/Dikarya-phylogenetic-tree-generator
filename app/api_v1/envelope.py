@@ -45,9 +45,45 @@ def error_response(*, code, message, status, details=None):
     return response
 
 
-def server_error(exc, *, where=""):
-    """Generic 500 -- log the full traceback, return only request_id to caller."""
+def server_error(exc, *, where="", write_may_have_committed=False):
+    """Generic 500 -- log the full traceback, return only request_id to caller.
+
+    PostgreSQL being unreachable is not a bug: it answers 503, as the browser
+    API's ``_server_error()`` does -- ``database_unavailable`` with
+    ``Retry-After`` when nothing can have been stored, ``submission_uncertain``
+    (no Retry-After, so a client does not resubmit blindly) when the failure
+    came at or after a COMMIT that may have gone through.
+    """
     from flask import current_app
+    from app.services.error_responses import (
+        DATABASE_RETRY_AFTER_SECONDS, DATABASE_UNAVAILABLE_CODE,
+        DATABASE_UNAVAILABLE_MESSAGE, SUBMISSION_UNCERTAIN_CODE,
+        SUBMISSION_UNCERTAIN_MESSAGE, is_database_unavailable,
+    )
+    if is_database_unavailable(exc):
+        from app.services.log_context import sanitize_log_text
+        detail = sanitize_log_text(str(getattr(exc, "orig", None) or exc), 200)
+        if write_may_have_committed:
+            current_app.logger.warning(
+                "event=http.database_unavailable_after_write where=%s exception=%s detail=%s",
+                where or "api_v1", type(exc).__name__, detail,
+            )
+            return error_response(
+                code=SUBMISSION_UNCERTAIN_CODE,
+                message=SUBMISSION_UNCERTAIN_MESSAGE,
+                status=503,
+            )
+        current_app.logger.warning(
+            "event=http.database_unavailable where=%s exception=%s detail=%s",
+            where or "api_v1", type(exc).__name__, detail,
+        )
+        response = error_response(
+            code=DATABASE_UNAVAILABLE_CODE,
+            message=DATABASE_UNAVAILABLE_MESSAGE,
+            status=503,
+        )
+        response.headers["Retry-After"] = str(DATABASE_RETRY_AFTER_SECONDS)
+        return response
     current_app.logger.exception(
         "event=http.unhandled_error where=%s exception=%s",
         where or "api_v1", type(exc).__name__,

@@ -1968,6 +1968,19 @@ body.tree-expanded #tree-split.map-open > .tree-map-pane {
     font-weight: 700;
 }
 
+/* A tip inside a collapsed clade has no element of its own; the map links it to the
+   collapsed clade's node (tree_map_view.js treeElementFor), whose circle shows it. */
+#tree-container g.internal-node.tip-map-hover circle {
+    stroke: #c9a962;
+    stroke-width: 3px;
+}
+
+#tree-container g.internal-node.tip-flash circle {
+    animation: tip-flash 0.6s ease-in-out 3;
+    stroke: #c9a962;
+    stroke-width: 3px;
+}
+
 /* The hover card. Fixed, outside the SVG, above the full-screen tree panel (990) and
    below the dialogs opened from it (1000). */
 .tip-card {

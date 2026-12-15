@@ -40,7 +40,18 @@
 <header class="dk-shell dk-header">
     <nav class="dk-bar" aria-label="Global">
         <a class="dk-logo" href="{{ nav.home_url }}" aria-label="Dikarya home">
-            <span class="dk-logo-mark" aria-hidden="true">🍄</span>
+            {#- The favicon's tree, traced from favicon.ico/web-app-manifest-512x512.png
+                so it stays sharp at any size. Change the two together. -#}
+            <svg class="dk-logo-mark" viewBox="0 0 512 512" aria-hidden="true" focusable="false">
+                <rect width="512" height="512" rx="96" fill="#273627"/>
+                <g fill="none" stroke="#fce6ad" stroke-width="18" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M86 127V200H171V127M340 127V200H425V127M130 200V270H256V127M192 270V311L264 383L381 266V200M264 383V457"/>
+                </g>
+                <g fill="#fce6ad">
+                    <circle cx="86" cy="127" r="21"/><circle cx="171" cy="127" r="21"/><circle cx="256" cy="127" r="21"/>
+                    <circle cx="340" cy="127" r="21"/><circle cx="425" cy="127" r="21"/>
+                </g>
+            </svg>
             <span class="dk-wordmark">Dikarya</span>
         </a>
 

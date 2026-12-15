@@ -247,14 +247,21 @@ def _location_from_record(record: Dict) -> str:
 
 
 def _fetch_annotation_xml(accessions: List[str],
-                          deadline: Optional[float] = None) -> Optional[str]:
+                          deadline: Optional[float] = None,
+                          raise_unsent: bool = False) -> Optional[str]:
     """Fetch GenBank XML for a batch, without the sequence data.
 
     ``deadline`` is a ``time.monotonic()`` instant this call must not run past.
     It shortens the read timeout and drops the retry schedule to a single
     attempt when little budget is left, because NCBI's exponential backoff can
     otherwise keep working long after the caller's request budget is gone.
+
+    With ``raise_unsent`` a budget that ran out before the request was sent
+    raises ``BudgetExhaustedBeforeSend`` instead of returning None, so a caller
+    can tell "never asked" from "asked and not answered".
     """
+    from app.services.blast_service import BudgetExhaustedBeforeSend
+
     params = {
         "db": "nuccore",
         "id": ",".join(accessions),
@@ -271,6 +278,8 @@ def _fetch_annotation_xml(accessions: List[str],
     if deadline is not None:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
+            if raise_unsent:
+                raise BudgetExhaustedBeforeSend("GenBank annotation budget exhausted")
             return None
         connect_timeout = min(connect_timeout, max(1.0, remaining))
         read_timeout = min(read_timeout, max(1.0, remaining))
@@ -284,31 +293,52 @@ def _fetch_annotation_xml(accessions: List[str],
                                  timeout=(connect_timeout, read_timeout))
         response.raise_for_status()
         return response.text
+    except BudgetExhaustedBeforeSend:
+        if raise_unsent:
+            raise
+        logger.error(f"GenBank location fetch not sent for {accessions[:3]}...: budget exhausted")
+        return None
     except Exception as e:
         logger.error(f"GenBank location fetch failed for {accessions[:3]}...: {e}")
         return None
 
 
 def fetch_annotation_records(accessions: List[str],
-                             deadline: Optional[float] = None):
+                             deadline: Optional[float] = None,
+                             unasked: Optional[List[str]] = None):
     """Yield ``(batch, records)`` for each efetch batch of ``accessions``.
 
-    ``records`` is the parsed ``by_acc`` mapping for that batch, or ``None``
-    when the fetch failed -- the caller has to tell "NCBI said nothing about
+    ``records`` maps each parsed record (by version, else bare accession) for
+    that batch, or is ``None`` when the fetch failed -- the caller has to tell "NCBI said nothing about
     these" apart from "NCBI was never asked". Iteration stops once ``deadline``
     (a ``time.monotonic()`` instant) passes, yielding ``(batch, None)`` for the
     remaining ids so they are reported as unasked rather than answered-empty.
 
     Shared by every annotation lookup over accessions (collection locations,
     observation references) so they all use one fetch, retry and slicing path.
+
+    When ``unasked`` is a list, the ids of every batch that was never sent to
+    NCBI (deadline passed, or the shared pacer had no slot within it) are
+    appended to it before that batch's ``(batch, None)`` is yielded.
     """
+    from app.services.blast_service import BudgetExhaustedBeforeSend
+
     for start in range(0, len(accessions), EFETCH_BATCH_SIZE):
         batch = accessions[start:start + EFETCH_BATCH_SIZE]
         if deadline is not None and time.monotonic() >= deadline:
             for remaining_start in range(start, len(accessions), EFETCH_BATCH_SIZE):
-                yield accessions[remaining_start:remaining_start + EFETCH_BATCH_SIZE], None
+                rest = accessions[remaining_start:remaining_start + EFETCH_BATCH_SIZE]
+                if unasked is not None:
+                    unasked.extend(rest)
+                yield rest, None
             return
-        xml_text = _fetch_annotation_xml(batch, deadline=deadline)
+        try:
+            xml_text = _fetch_annotation_xml(batch, deadline=deadline,
+                                             raise_unsent=unasked is not None)
+        except BudgetExhaustedBeforeSend:
+            unasked.extend(batch)
+            yield batch, None
+            continue
         if not xml_text:
             yield batch, None
             continue
@@ -317,7 +347,17 @@ def fetch_annotation_records(accessions: List[str],
             # An unreadable answer is not evidence the records are missing.
             yield batch, None
             continue
-        yield batch, parsed.get("by_acc", {})
+        # Alan 12/15/26 - by_acc is keyed by bare accession, so two versions in
+        # one batch (PX860295.1 and .2) collapsed to whichever came last, and
+        # the observation lookup never saw the versions disagree. Yield every
+        # versioned record, plus any record NCBI gave no version.
+        by_ver = parsed.get("by_ver", {}) or {}
+        versioned = {id(record) for record in by_ver.values()}
+        records = dict(by_ver)
+        for key, record in (parsed.get("by_acc", {}) or {}).items():
+            if id(record) not in versioned:
+                records[key] = record
+        yield batch, records
 
 
 def lookup_locations(accessions: List[str], deadline: Optional[float] = None
@@ -353,14 +393,39 @@ def lookup_locations(accessions: List[str], deadline: Optional[float] = None
 
     locations: Dict[str, str] = {}
     to_fetch = []
+    # Accessions with an exact answer, located or not -- fetched now or cached
+    # from an earlier call: the bare-accession fallback below must not give
+    # one of them another version's location.
+    answered_versions = set()
+    # bare accession -> (version number, location) of the newest version seen,
+    # cached or fetched. A bare accession means the current version at NCBI,
+    # so that is the one whose answer it gets -- once, for both the result and
+    # the cache. Letting each record write the bare key in turn gave "USA"
+    # from .1 to this call and the "" .2 cached afterwards to the next
+    # identical one; leaving cached versions out let a freshly fetched older
+    # version displace a newer one answered earlier.
+    bare_answers: Dict[str, Tuple[int, str]] = {}
+
+    def _consider(bare, version, location):
+        suffix = version.rpartition(".")[2] if "." in version else ""
+        number = int(suffix) if suffix.isdigit() else 0
+        if bare not in bare_answers or number >= bare_answers[bare][0]:
+            bare_answers[bare] = (number, location)
+
+    cached_versions = []
     for accession in requested:
         cached = _cache_get(accession)
         if cached is None:
             to_fetch.append(accession)
-        elif cached:
+            continue
+        answered_versions.add(accession)
+        if cached:
             locations[accession] = cached
+        if "." in accession:
+            cached_versions.append((accession, cached))
 
     unavailable_set = set()
+    fetched_bares = set()
     for batch, records in fetch_annotation_records(to_fetch, deadline=deadline):
         if records is None:
             # The request failed, or the budget ran out before it was sent;
@@ -370,15 +435,38 @@ def lookup_locations(accessions: List[str], deadline: Optional[float] = None
 
         for record in records.values():
             location = _location_from_record(record)
-            keys = [
-                str(record.get("accession") or "").upper(),
-                str(record.get("version") or "").upper(),
-            ]
-            _cache_put(keys, location)
-            if location:
-                for key in keys:
-                    if key:
-                        locations[key] = location
+            bare = str(record.get("accession") or "").upper()
+            version = str(record.get("version") or "").upper()
+            if version:
+                _cache_put([version], location)
+                answered_versions.add(version)
+                if location:
+                    locations[version] = location
+            if bare:
+                fetched_bares.add(bare)
+                _consider(bare, version, location)
+
+    # Only a bare accession this call learned something new about is
+    # re-resolved. One already cached came from NCBI's own answer for it (its
+    # current version) or from an earlier resolution, and stays as it was.
+    for accession, cached in cached_versions:
+        bare = accession.split(".")[0]
+        if bare in fetched_bares:
+            _consider(bare, accession, cached)
+    for bare, (_number, location) in bare_answers.items():
+        cached_bare = _cache_get(bare)
+        if bare not in to_fetch and cached_bare is not None:
+            # Kept, but still offered to the fallback below: a requested
+            # version NCBI gave no exact answer for resolves against it, as it
+            # would have with a cold cache.
+            if cached_bare:
+                locations.setdefault(bare, cached_bare)
+            continue
+        _cache_put([bare], location)
+        if location:
+            locations[bare] = location
+        else:
+            locations.pop(bare, None)
 
     # A header may cite "MJ505555" while NCBI answers with "MJ505555.1" (or cite
     # a version NCBI has since superseded), so resolve each requested accession
@@ -387,7 +475,8 @@ def lookup_locations(accessions: List[str], deadline: Optional[float] = None
     unavailable = []
     for accession in requested:
         base = accession.split(".")[0]
-        if accession not in locations and base in locations:
+        if (accession not in locations and base in locations
+                and accession not in answered_versions):
             locations[accession] = locations[base]
         if accession in locations:
             continue

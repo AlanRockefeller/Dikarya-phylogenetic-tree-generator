@@ -569,7 +569,8 @@ def _schemas():
                         "One or more `>header\\nbases` records pasted directly "
                         "into the request body. Use real DNA bases, not "
                         "placeholders. Max 5 MB; the overall request body is "
-                        "capped at 16 MB (413 returned beyond that)."
+                        "capped at 16 MB (413 returned beyond that). Not "
+                        "accepted with `accession_list`."
                     ),
                     "example": ">Sample_A\nATGCGTACGTAGCTAGCTAGCTA\n>Sample_B\nATGCGTACGTAGCTAGCTAGCTA",
                 },

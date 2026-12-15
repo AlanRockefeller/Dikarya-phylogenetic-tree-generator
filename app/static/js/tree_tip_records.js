@@ -50,6 +50,10 @@
         cardKey: '',
         showTimer: null,
         hideTimer: null,
+        // Alan 12/15/26 - Pointer distance to the open card on the last move, and when
+        // it last shrank: a pointer heading for the card keeps it open (job u0px).
+        approachDistance: null,
+        approachAt: 0,
         hoverNode: null,
     };
 
@@ -419,7 +423,8 @@
         card.setAttribute('role', 'dialog');
         card.setAttribute('aria-label', 'Sequence record');
         card.hidden = true;
-        card.addEventListener('mouseenter', () => clearTimeout(state.hideTimer));
+        // Alan 12/15/26 - Null the handle too: a pending hide is now tested by it.
+        card.addEventListener('mouseenter', () => { clearTimeout(state.hideTimer); state.hideTimer = null; });
         card.addEventListener('mouseleave', () => { if (!state.cardPinned) scheduleHide(); });
         // Inside the expanded tree panel when it is full screen, so it stays above it.
         (document.getElementById('tree-viewer-panel') || document.body).appendChild(card);
@@ -469,6 +474,9 @@
     function showCard(title, refs, anchorRect, { pinned = false, key = '' } = {}) {
         if (!refs || !refs.length) return;
         clearTimeout(state.hideTimer);
+        // Alan 12/15/26 - No hide pending, and approach is measured afresh for this card.
+        state.hideTimer = null;
+        state.approachDistance = null;
         state.cardPinned = pinned;
         state.cardKey = key || refs.join('|');
         lastAnchor = anchorRect;
@@ -481,16 +489,43 @@
     function hideCard(force) {
         clearTimeout(state.showTimer);
         clearTimeout(state.hideTimer);
+        state.hideTimer = null;
         if (!state.card) return;
         if (state.cardPinned && !force) return;
         state.card.hidden = true;
         state.cardPinned = false;
         state.cardKey = '';
+        state.approachDistance = null;
     }
 
     function scheduleHide() {
         clearTimeout(state.hideTimer);
         state.hideTimer = setTimeout(() => hideCard(false), HIDE_GRACE_MS);
+    }
+
+    // Alan 12/15/26 - The card opens past the end of a long label, so reaching its
+    // links means crossing the tree (and other tips) for longer than HIDE_GRACE_MS;
+    // it hid before the pointer arrived (job u0px, 1440x900). While the pointer keeps
+    // closing in on the card, restart the pending hide instead of letting it fire.
+    function trackApproach(event) {
+        const card = state.card;
+        if (!card || card.hidden || state.cardPinned) {
+            state.approachDistance = null;
+            return;
+        }
+        const r = card.getBoundingClientRect();
+        const dx = Math.max(r.left - event.clientX, 0, event.clientX - r.right);
+        const dy = Math.max(r.top - event.clientY, 0, event.clientY - r.bottom);
+        const distance = Math.hypot(dx, dy);
+        if (state.approachDistance !== null && distance < state.approachDistance) {
+            state.approachAt = performance.now();
+            if (state.hideTimer) scheduleHide();
+        }
+        state.approachDistance = distance;
+    }
+
+    function approachingCard() {
+        return performance.now() - state.approachAt < HOVER_DELAY_MS;
     }
 
     function anchorForNode(node) {
@@ -552,14 +587,23 @@
             // A drag (box select, pan) is not a hover.
             if (!finePointer || event.buttons) return;
             clearTimeout(state.hideTimer);
+            // Alan 12/15/26 - Null the handle too: a pending hide is now tested by it.
+            state.hideTimer = null;
             if (state.cardPinned) return;
             clearTimeout(state.showTimer);
             const node = hit.node;
-            state.showTimer = setTimeout(() => {
+            const fire = () => {
                 if (state.hoverNode !== node) return;
+                // Alan 12/15/26 - A tip crossed on the way to the open card is not a
+                // hover: wait until the pointer stops closing in before switching to it.
+                if (state.card && !state.card.hidden && state.cardKey !== originalName(node) && approachingCard()) {
+                    state.showTimer = setTimeout(fire, HOVER_DELAY_MS);
+                    return;
+                }
                 const label = hit.group.querySelector('text.phylotree-node-text') || hit.group;
                 showCard(displayName(node), refs, label.getBoundingClientRect(), { key: originalName(node) });
-            }, HOVER_DELAY_MS);
+            };
+            state.showTimer = setTimeout(fire, HOVER_DELAY_MS);
         });
 
         container.addEventListener('mouseout', (event) => {
@@ -581,9 +625,19 @@
                 && event.target.closest('#tree-map-pane')) return;
             hideCard(true);
         }, true);
+        // Alan 12/15/26 - Capture phase, like the Export menu's: an Escape that closes the card
+        // stops there, instead of also leaving the expanded view or cancelling reroot mode.
+        // A dialog opened over the card (shortcut help) gets the Escape first.
         document.addEventListener('keydown', (event) => {
-            if (event.key === 'Escape' && state.card && !state.card.hidden) hideCard(true);
-        });
+            if (event.key !== 'Escape' || !state.card || state.card.hidden) return;
+            const dialogOpen = Array.from(document.querySelectorAll('[aria-modal="true"]'))
+                .some(el => !el.contains(state.card) && el.getClientRects().length > 0);
+            if (dialogOpen) return;
+            hideCard(true);
+            event.stopPropagation();
+        }, true);
+        // Alan 12/15/26 - Keep a card open while the pointer heads for it.
+        document.addEventListener('mousemove', trackApproach, { passive: true });
         container.addEventListener('scroll', () => { if (!state.cardPinned) hideCard(false); }, { passive: true });
     }
 

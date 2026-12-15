@@ -53,6 +53,18 @@ INTERACTIVE_FETCH_BUDGET_SECONDS = 25
 # Mycomap API base URL
 MYCOMAP_BASE_URL = "https://mycomap.com/index.php"
 MYCOMAP_API_BASE_URL = "https://mycomap.com/api/mycomap"
+
+
+def _credentialed_open(req, *args, **kwargs):
+    """urlopen for a request carrying the mycomap.com key (Basic + X-API-Key).
+
+    urllib copies every header onto a redirected request, so a 3xx to another
+    host, or down to plain HTTP, would hand it the key; this follows only
+    same-origin redirects. Imported lazily: mycomap_org_service imports this
+    module lazily too.
+    """
+    from app.services.mycomap_org_service import credentialed_open
+    return credentialed_open(req, *args, **kwargs)
 MYCOMAP_COM_API_KEY_ENV = "MYCOMAP_COM_API_KEY"
 MYCOMAP_COM_USER_ID_ENV = "MYCOMAP_COM_USER_ID"
 MYCOMAP_DEFAULT_USER_ID = 1
@@ -1966,7 +1978,8 @@ def create_mycomap_blast(sequence: str, *, title: str = "",
     )
 
     try:
-        with diagnostic_urlopen(request, timeout=MYCOMAP_RERUN_REQUEST_TIMEOUT) as resp:
+        with diagnostic_urlopen(request, timeout=MYCOMAP_RERUN_REQUEST_TIMEOUT,
+                                opener=_credentialed_open) as resp:
             status_code = getattr(resp, "status", resp.getcode())
             raw_body = resp.read().decode("utf-8", errors="replace")
             response_url = resp.geturl() or ""
@@ -2155,7 +2168,8 @@ def rerun_mycomap_blast(blast_id: str, result_type: str = "local",
     )
 
     try:
-        with diagnostic_urlopen(request, timeout=MYCOMAP_RERUN_REQUEST_TIMEOUT) as resp:
+        with diagnostic_urlopen(request, timeout=MYCOMAP_RERUN_REQUEST_TIMEOUT,
+                                opener=_credentialed_open) as resp:
             status_code = getattr(resp, "status", resp.getcode())
             raw_body = resp.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as e:
@@ -2242,7 +2256,7 @@ def _mycomap_refresh_request(path: str, *, method: str = "GET",
         method=method,
     )
     try:
-        with diagnostic_urlopen(request, timeout=timeout) as resp:
+        with diagnostic_urlopen(request, timeout=timeout, opener=_credentialed_open) as resp:
             raw_body = resp.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
         raw_body = exc.read().decode("utf-8", errors="replace")
@@ -3066,7 +3080,8 @@ def fetch_mycomap_blast_record(blast_id: str) -> Optional[dict]:
         method="GET",
     )
     try:
-        with diagnostic_urlopen(request, timeout=MYCOMAP_BLAST_STATUS_TIMEOUT) as resp:
+        with diagnostic_urlopen(request, timeout=MYCOMAP_BLAST_STATUS_TIMEOUT,
+                                opener=_credentialed_open) as resp:
             raw_body = resp.read().decode("utf-8", errors="replace")
     except Exception as e:
         logger.info("Could not read MycoMap BLAST status for %s: %s", blast_id, e)

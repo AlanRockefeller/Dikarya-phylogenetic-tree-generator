@@ -357,3 +357,75 @@ def quick_tree_length_error(data, sequence_text,
         f"{len(oversized)} sequence(s) exceed the limit; the longest is "
         f"{longest:,} bp."
     )
+
+
+# --------------------------------------------------------------------------
+# MrBayes run length: an advisory at submission, never a refusal.
+# --------------------------------------------------------------------------
+# Alan 12/14/26 - Calibrated on the 25 MrBayes jobs on disk with convergence
+# diagnostics (2026-09 to 2026-12). Every run that converged needed:
+#   <= 40 sequences  0.4-0.93 million generations (1M ceiling: 7 of 8 converged)
+#   ~45 sequences    2.7-3.6 million
+#   59-91 sequences  5-15.5 million
+# and every run with a ceiling below its tier ended unconverged (3twe, 27 seqs
+# at 100k; tr9b, 133 seqs, and inn2, 106 seqs, at 1M). Above 150 sequences one
+# of three runs (95vb, 204 seqs) had not converged after 20 million.
+# Each tier is (largest sequence count, recommended ceiling, what past runs of
+# that size needed). sequence_entry.html mirrors this table as
+# MB_GENERATION_GUIDE; tests/test_mrbayes_submission_warnings.py keeps them equal.
+MRBAYES_GENERATION_GUIDE = (
+    (40, 1_000_000, "0.4 to 0.9 million"),
+    (55, 5_000_000, "3 to 4 million"),
+    (None, 20_000_000, "5 to 15 million"),
+)
+MRBAYES_LARGE_SEQUENCE_COUNT = 150
+
+
+def _positive_int(value, default):
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return default
+    return number if number > 0 else default
+
+
+def mrbayes_generation_guide(sequence_count):
+    """(recommended ceiling, typical need) for a MrBayes run of this many sequences."""
+    for limit, recommended, typical in MRBAYES_GENERATION_GUIDE:
+        if limit is None or sequence_count <= limit:
+            return recommended, typical
+    raise AssertionError("MRBAYES_GENERATION_GUIDE must end with an open tier")
+
+
+def mrbayes_submission_warnings(sequence_count, generations, nruns=2, stop_early=True):
+    """User-facing warnings for a MrBayes run unlikely to converge as configured."""
+    count = _positive_int(sequence_count, 0)
+    if count < TREE_MIN_SEQUENCES["mrbayes"]:
+        return []
+    generations = _positive_int(generations, 0)
+    nruns = _positive_int(nruns, 2)
+    warnings = []
+    if nruns < 2:
+        warnings.append(
+            "MrBayes is set to a single run, so convergence cannot be checked: the "
+            "standard test compares independent runs. Set Runs to 2 or more."
+        )
+    recommended, typical = mrbayes_generation_guide(count)
+    if generations and generations < recommended:
+        ceiling = stop_early and nruns >= 2
+        warnings.append(
+            f"MrBayes is set to {generations:,} generations for {count} sequences. "
+            f"Past Dikarya runs of this size needed about {typical} generations to "
+            f"converge, and shorter runs ended unconverged. Consider "
+            + (f"a maximum of at least {recommended:,}. It stops early once the runs "
+               "agree, so a higher maximum costs nothing when it is not needed."
+               if ceiling else f"at least {recommended:,}.")
+        )
+    if count > MRBAYES_LARGE_SEQUENCE_COUNT:
+        warnings.append(
+            f"MrBayes with {count} sequences can take many hours, and one of three "
+            "past Dikarya runs this large had not converged after 20 million "
+            "generations. RAxML-NG or IQ-TREE give a supported tree for this many "
+            "sequences much faster."
+        )
+    return warnings

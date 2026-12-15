@@ -155,7 +155,9 @@ def _redacted_query(query_string):
         if _hides_encoded_credential(raw_name):
             # The name itself carries a credential once decoded: withhold both.
             parts.append("<redacted>=<redacted>")
-        elif is_credential_name(unquote_plus(raw_name)) or _hides_encoded_credential(raw_value):
+        elif (is_credential_name(unquote_plus(raw_name))
+              or _hides_encoded_credential(raw_value)
+              or _hides_semicolon_credential(raw_value)):
             parts.append(f"{raw_name}=<redacted>")
         else:
             parts.append(f"{raw_name}{sep}{raw_value}")
@@ -182,7 +184,38 @@ def _hides_encoded_credential(raw_value):
 
     if not raw_value:
         return False
-    return contains_credential(unquote_plus(raw_value))
+    # Decoded up to three times: a URL carried inside another URL's parameter
+    # arrives double-encoded (%2522password%2522%253A...), and one pass leaves
+    # the quotes encoded between the key and its ":".
+    decoded = raw_value
+    for _ in range(3):
+        decoded = unquote_plus(decoded)
+        if contains_credential(decoded):
+            return True
+        if "%" not in decoded:
+            break
+    return False
+
+
+def _hides_semicolon_credential(raw_value):
+    """True when a value holds ";name=..." with a credential name.
+
+    Werkzeug splits a query on "&" only, so "a=1;key=SECRET" is one parameter
+    whose value is "1;key=SECRET". Splitting on ";" as well would let the part
+    after a ";" inside a real credential's value escape ("password=a;b"), so
+    the WHOLE value is withheld instead, keeping the field intact.
+    """
+    from urllib.parse import unquote_plus
+
+    from app.services.log_context import is_credential_name
+
+    if not raw_value or ";" not in raw_value:
+        return False
+    return any(
+        is_credential_name(unquote_plus(segment.partition("=")[0]))
+        for segment in raw_value.split(";")[1:]
+        if "=" in segment
+    )
 
 
 def _response_error_message(response):

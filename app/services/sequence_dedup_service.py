@@ -91,7 +91,13 @@ _OBSERVATION_SOURCES = frozenset({
 # "MO123456.1" -- a version suffix is a GenBank thing. Mushroom Observer labels
 # have never carried one, so this shape settles the ambiguity on its own even
 # when the record has no provenance metadata at all.
-_VERSIONED_COMPACT_MO_RE = re.compile(r"^MO\d{5,12}\.\d+$", re.IGNORECASE)
+# Alan 12/15/26 - "MP" too: MycoMap labels its local hits from MycoPortal with
+# the catalogue number ("MP343708 Galerina PNW12 Washington US", 2,532 records
+# on disk at 6 or 8 digits), which is accession-shaped and, at 6 digits, often
+# a real INSDC record -- MP343708 is "Sequence 165 from Patent WO2019195491".
+# Read as accessions they gave a Galerina tip a patent construct's GenBank card
+# and sent MP11278980 to efetch (400, job cwzm).
+_VERSIONED_COMPACT_MO_RE = re.compile(r"^M[OP]\d{5,12}\.\d+$", re.IGNORECASE)
 
 
 def record_provenance(header: str, metadata: Optional[Dict[str, Any]] = None) -> str:
@@ -122,8 +128,12 @@ def record_provenance(header: str, metadata: Optional[Dict[str, Any]] = None) ->
     return "unknown"
 
 
-def observation_reference(header: str, metadata: Optional[Dict[str, Any]] = None) -> str:
+def observation_reference(header: str, metadata: Optional[Dict[str, Any]] = None,
+                          *, ambiguous: Optional[List[str]] = None) -> str:
     """Return an 'inat:123'/'mo:123' reference for a record, or '' if unknown.
+
+    ``''`` means both "names no observation" and "names several". Pass a list as
+    ``ambiguous`` to tell them apart: the refused text is appended to it.
 
     Checks the FASTA header first, then falls back to the observation_id /
     internal_id fields that local MycoMap hits carry instead of a header token.
@@ -155,6 +165,8 @@ def observation_reference(header: str, metadata: Optional[Dict[str, Any]] = None
                 "label=%s Not grouping a record that names several observations.",
                 ",".join(found[:4]), sanitize_log_text(text),
             )
+            if ambiguous is not None:
+                ambiguous.append(text)
             return ""
         return found[0] if found else None
 
@@ -266,7 +278,8 @@ def _metadata_lookup(
     return positional, by_header
 
 
-_COMPACT_MO_RE = re.compile(r"^MO\d{5,12}(?:\.\d+)?$", re.IGNORECASE)
+# Alan 12/15/26 - Includes MycoPortal "MP" catalogue numbers; see above.
+_COMPACT_MO_RE = re.compile(r"^M[OP]\d{5,12}(?:\.\d+)?$", re.IGNORECASE)
 
 
 def record_accession(header: str, metadata: Optional[Dict[str, Any]] = None) -> str:
@@ -386,8 +399,13 @@ def _resolve_genbank_references(
     records: List[Dict[str, str]],
     references: List[str],
     accessions: List[str],
+    ambiguous: Optional[List[bool]] = None,
 ) -> int:
     """Fill in references for accession records using GenBank's own annotation.
+
+    ``ambiguous`` marks records whose own label names several observations;
+    those are left without a reference, as observation_reference() left them,
+    rather than given one GenBank picked.
 
     A GenBank record's FASTA header never carries the observation number -- it
     lives in the record's DEFINITION line or in an ``isolate``/``note``
@@ -398,9 +416,12 @@ def _resolve_genbank_references(
     """
     from app.services.genbank_observation_service import lookup_observation_references
 
+    def skipped(index: int) -> bool:
+        return bool(ambiguous and index < len(ambiguous) and ambiguous[index])
+
     wanted = sorted({
         accession for index, accession in enumerate(accessions)
-        if accession and not references[index]
+        if accession and not references[index] and not skipped(index)
     })
     if not wanted:
         return 0
@@ -411,7 +432,7 @@ def _resolve_genbank_references(
 
     filled = 0
     for index, accession in enumerate(accessions):
-        if references[index] or not accession:
+        if references[index] or not accession or skipped(index):
             continue
         # A versioned request is answered only by that version: the bare key
         # belongs to whichever version NCBI returned, which may be another one.
@@ -554,7 +575,10 @@ def dedupe_by_observation(
     """
     # Copy each row: the pass edits rows in place (query flag, merged labels,
     # accession carry-over), and a failure part way through must leave the
-    # caller's metadata exactly as it was.
+    # caller's metadata exactly as it was. The failure path returns the
+    # caller's own rows, never the half-edited copies, so the metadata always
+    # matches the untouched sequence_text returned beside it.
+    original_metadata = list(sequence_metadata or [])
     sequence_metadata = [
         dict(item) if isinstance(item, dict) else item
         for item in (sequence_metadata or [])
@@ -580,24 +604,52 @@ def dedupe_by_observation(
         references: List[str] = []
         accessions: List[str] = []
         label_accessions: List[str] = []
+        # Records whose label names several observations: observation_reference()
+        # refused them, and the accession join below must not guess either.
+        ambiguous_reference: List[bool] = []
         for index, record in enumerate(records):
             metadata = metadata_for(index, record)
             name = str(record.get("name") or "")
-            references.append(observation_reference(name, metadata))
+            refused: List[str] = []
+            references.append(observation_reference(name, metadata, ambiguous=refused))
+            ambiguous_reference.append(bool(refused))
             accessions.append(record_accession(name, metadata))
             label_accessions.append(_label_accession(name, metadata))
 
         if resolve_genbank_references:
             try:
-                _resolve_genbank_references(records, references, accessions)
+                _resolve_genbank_references(records, references, accessions,
+                                            ambiguous=ambiguous_reference)
             except Exception:
                 logger.exception(
                     "GenBank observation lookup failed; grouping on the "
                     "observation numbers already in the input."
                 )
 
+        # Alan 12/15/26 - A GenBank record that carries (or resolved to) an
+        # observation number is grouped under that observation, while its
+        # MycoMap local copy -- same accession, no observation number of its
+        # own -- would be grouped under the accession, and the two were never
+        # compared. A record without an observation number therefore joins
+        # the observation its accession belongs to, when every record of that
+        # accession agrees on exactly one.
+        # A local copy that names the accession only further along its label
+        # counts too, so its own observation number can veto the join.
+        accession_observations: Dict[str, set] = {}
+        for index, reference in enumerate(references):
+            accession = accessions[index] or label_accessions[index]
+            if reference and accession:
+                base = accession.split(".", 1)[0].upper()
+                accession_observations.setdefault(base, set()).add(reference)
+
         groups: Dict[str, List[int]] = {}
         for index, reference in enumerate(references):
+            if (not reference and not ambiguous_reference[index]
+                    and (accessions[index] or label_accessions[index])):
+                base = (accessions[index] or label_accessions[index]).split(".", 1)[0].upper()
+                joined = accession_observations.get(base, set())
+                if len(joined) == 1:
+                    reference = next(iter(joined))
             if reference:
                 groups.setdefault(reference, []).append(index)
             elif accessions[index] or label_accessions[index]:
@@ -681,6 +733,14 @@ def dedupe_by_observation(
                     merged_names.get(kept_index, records[kept_index].get("name", "")),
                     identifier,
                 )
+                # A survivor that joined this observation group through its
+                # accession has no observation number of its own: give it the
+                # one the collapsed record carried, as well as the accession.
+                if (not references[kept_index]
+                        and not reference.startswith(ACCESSION_GROUP_PREFIX)):
+                    merged_names[kept_index] = _merge_identifier_into_name(
+                        merged_names[kept_index], _identifier_label(reference),
+                    )
 
         if not dropped:
             return sequence_text, sequence_metadata, []
@@ -728,9 +788,14 @@ def dedupe_by_observation(
                 removed_metadata.pop("blast_query", None)
             if not removed_metadata or not kept_metadata:
                 continue
-            if not dropped[index]["reference"].startswith(ACCESSION_GROUP_PREFIX):
-                continue
             if accessions[kept_index] or not accessions[index]:
+                continue
+            # In an observation group the survivor's own label must name this
+            # same accession (a local copy joined to it above); otherwise the
+            # group may hold several GenBank records and picking one is a guess.
+            if (not dropped[index]["reference"].startswith(ACCESSION_GROUP_PREFIX)
+                    and label_accessions[kept_index].split(".", 1)[0].upper()
+                    != accessions[index].split(".", 1)[0].upper()):
                 continue
             if not kept_metadata.get("genbank_accession"):
                 kept_metadata["genbank_accession"] = accessions[index]
@@ -827,7 +892,7 @@ def dedupe_by_observation(
 
     except Exception:
         logger.exception("Observation dedup failed; leaving sequences untouched.")
-        return sequence_text, sequence_metadata, []
+        return sequence_text, original_metadata, []
 
 
 def record_dedup_details(job_params: Dict[str, Any], removed: List[Dict[str, Any]]) -> None:

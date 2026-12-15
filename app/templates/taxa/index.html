@@ -1,0 +1,98 @@
+{% extends "journal/base_journal.html" %}
+{#- The /taxa index. Entries come from the pages themselves (app/taxa/__init__.py:
+    list_taxon_pages), newest first; dropping a folder into taxa/ lists it. -#}
+
+{% block title %}Taxon Pages - Dikarya{% endblock %}
+{% block meta_description %}DNA-based evidence reviews and distribution maps for individual fungal taxa, built from ITS and other sequences in GenBank, iNaturalist, Mushroom Observer and MycoMap.{% endblock %}
+
+{% block head %}
+{%- set index_url = url_for('taxa.index', _external=True) %}
+<link rel="canonical" href="{{ index_url }}">
+<link rel="alternate" type="application/atom+xml" title="Dikarya taxon pages" href="{{ url_for('taxa.feed') }}">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Dikarya">
+<meta property="og:title" content="Taxon Pages - Dikarya">
+<meta property="og:description" content="DNA-based evidence reviews and distribution maps for individual fungal taxa.">
+<meta property="og:url" content="{{ index_url }}">
+{%- set ld = {
+    '@context': 'https://schema.org',
+    '@type': 'CollectionPage',
+    'name': 'Dikarya taxon pages',
+    'url': index_url,
+    'description': 'DNA-based evidence reviews and distribution maps for individual fungal taxa.',
+    'mainEntity': {
+        '@type': 'ItemList',
+        'itemListElement': [],
+    },
+} %}
+{%- for p in pages %}
+{%- set _ = ld.mainEntity.itemListElement.append({
+    '@type': 'ListItem',
+    'position': loop.index,
+    'item': {
+        '@type': 'Article',
+        'name': p.title,
+        'headline': p.headline_text or p.title,
+        'description': p.summary,
+        'url': url_for('taxa.page', name=p.name, _external=True),
+        'datePublished': p.published.isoformat(timespec='seconds'),
+        'dateModified': p.updated.isoformat(timespec='seconds'),
+    },
+}) %}
+{%- endfor %}
+<script type="application/ld+json">{{ ld | tojson }}</script>
+<style>
+    .taxa-intro { max-width: 760px; margin: 0 auto var(--space-xl); color: var(--text-muted); }
+    .taxa-list { list-style: none; margin: 0 auto; padding: 0; max-width: 900px; }
+    .taxa-entry { padding: var(--space-xl) 0; border-bottom: 1px solid var(--border); }
+    .taxa-entry:first-child { padding-top: 0; }
+    .taxa-entry h2 { border: none; padding: 0; margin: 0 0 var(--space-xs, 0.25rem); }
+    .taxa-entry h2 a { color: var(--primary-dark); text-decoration: none; }
+    .taxa-entry h2 a:hover, .taxa-entry h2 a:focus-visible { text-decoration: underline; text-underline-offset: 3px; }
+    .taxa-entry .taxa-headline { font-family: var(--font-serif); font-size: 1.05rem; margin: var(--space-sm) 0; }
+    .taxa-entry .taxa-summary { color: var(--text-muted); margin: 0 0 var(--space-sm); }
+    .taxa-entry .taxa-more { color: var(--primary); font-weight: 600; text-decoration: underline; text-underline-offset: 3px; }
+    [data-theme="dark"] .taxa-entry h2 a { color: var(--accent-light); }
+    [data-theme="dark"] .taxa-entry .taxa-more { color: var(--accent-light); }
+    .taxa-feed { text-align: center; margin-top: var(--space-xl); font-size: 0.9rem; color: var(--text-muted); }
+    .taxa-feed a { color: inherit; }
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="journal-page-header">
+    <h1>Taxon Pages</h1>
+</div>
+
+<section class="journal-section">
+    <p class="taxa-intro">Evidence reviews and distribution maps for individual fungal taxa. Each one works from DNA
+        sequences (GenBank, iNaturalist, Mushroom Observer and MycoMap), and most link to the Dikarya tree they are
+        based on.</p>
+
+    {% if pages %}
+    <ol class="taxa-list">
+        {% for p in pages %}
+        {%- set href = url_for('taxa.page', name=p.name) %}
+        <li class="taxa-entry">
+            <p class="journal-card-meta">
+                <time datetime="{{ p.published.date().isoformat() }}">{{ p.published.strftime('%B %-d, %Y') }}</time>
+                {%- if p.updated.date() != p.published.date() %} · updated
+                <time datetime="{{ p.updated.date().isoformat() }}">{{ p.updated.strftime('%B %-d, %Y') }}</time>
+                {%- endif %}
+            </p>
+            <h2><a href="{{ href }}">{{ p.title }}</a></h2>
+            {% if p.headline %}<p class="taxa-headline">{{ p.headline }}</p>{% endif %}
+            {% if p.summary %}<p class="taxa-summary">{{ p.summary }}</p>{% endif %}
+            <a class="taxa-more" href="{{ href }}" aria-label="Read: {{ p.title }}">Read more →</a>
+        </li>
+        {% endfor %}
+    </ol>
+    {% else %}
+    <div class="journal-announcement">
+        <p>No taxon pages have been published yet.</p>
+    </div>
+    {% endif %}
+
+    <p class="taxa-feed"><a href="{{ url_for('taxa.feed') }}">Atom feed</a> of new taxon pages</p>
+</section>
+{% endblock %}

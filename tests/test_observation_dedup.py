@@ -71,7 +71,7 @@ class ObservationDedupTests(unittest.TestCase):
 
     def _stub_lookup(self, mapping):
         """Answer as NCBI would for `mapping`, without going near the network."""
-        def _resolve(records, references, accessions):
+        def _resolve(records, references, accessions, ambiguous=None):
             filled = 0
             for index, accession in enumerate(accessions):
                 if accession and not references[index] and accession in mapping:
@@ -199,6 +199,34 @@ class ObservationDedupTests(unittest.TestCase):
         self.assertEqual(removed, [])
 
 
+class AmbiguousLabelTests(unittest.TestCase):
+    """A label naming several observations is never given one to group on."""
+
+    def test_genbank_lookup_does_not_assign_an_ambiguous_record_a_reference(self):
+        from unittest import mock
+
+        fasta = _fasta(
+            ("AB123456.1 Foo iNat123456", SEQUENCE),
+            ("AB123457.1 my_label iNat123456 compare iNat999999", SEQUENCE),
+        )
+        with mock.patch(
+            "app.services.genbank_observation_service.lookup_observation_references",
+            lambda wanted: {accession: "inat:123456" for accession in wanted},
+        ):
+            _text, _metadata, removed = dedup.dedupe_by_observation(
+                fasta, resolve_genbank_references=True
+            )
+        self.assertEqual(removed, [])
+
+    def test_an_ambiguous_record_is_not_joined_through_its_accession(self):
+        fasta = _fasta(
+            ("AB123456.1 Foo iNat123456", SEQUENCE),
+            ("AB123456.1 my_label iNat123456 compare iNat999999", SEQUENCE),
+        )
+        _text, _metadata, removed = dedup.dedupe_by_observation(fasta)
+        self.assertEqual(removed, [])
+
+
 class LookupPlacementTests(unittest.TestCase):
     """The NCBI annotation lookup belongs in the worker, not in the request.
 
@@ -295,7 +323,7 @@ class InputWarningRefreshTests(unittest.TestCase):
             setattr, dedup, "_resolve_genbank_references", self._real_lookup
         )
 
-        def _resolve(records, references, accessions):
+        def _resolve(records, references, accessions, ambiguous=None):
             filled = 0
             for index, accession in enumerate(accessions):
                 if accession == "PX860295" and not references[index]:
@@ -512,7 +540,7 @@ class BlastQueryFlagSurvivesDedupTests(unittest.TestCase):
         self._assert_flag_moved(job_params)
 
     def test_resolving_pass_moves_the_flag_to_a_survivor_without_metadata(self):
-        def _resolve(records, references, accessions):
+        def _resolve(records, references, accessions, ambiguous=None):
             for index, accession in enumerate(accessions):
                 if accession == "PX860295" and not references[index]:
                     references[index] = "inat:280384724"

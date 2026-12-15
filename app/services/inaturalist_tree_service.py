@@ -356,10 +356,22 @@ def _observation_search_filters(query_params: Dict[str, List[str]],
         key = str(name).strip()
         if key == scope_key or key in _OBSERVATION_VIEW_PARAMS:
             continue
-        value = str(values[-1] if values else "").strip()
-        if value.lower() in _NO_FILTER_VALUES:
-            continue
+        distinct = list(dict.fromkeys(
+            str(v).strip() for v in (values or [])
+            if str(v).strip().lower() not in _NO_FILTER_VALUES
+        ))
         spec = OBSERVATION_SEARCH_FILTERS.get(key)
+        if len(distinct) > 1 and spec is not None:
+            # ?place_id=14&place_id=15: keeping either one would search
+            # something other than what the user may have seen.
+            raise InatTreeError(
+                f"The iNaturalist URL gives the {key} filter more than one value. "
+                "Copy the URL again from iNaturalist's address bar.",
+                failure_code="inat_tree_url_filter_invalid",
+            )
+        value = distinct[0] if distinct else ""
+        if not value:
+            continue
         if spec is None:
             if len(ignored) < 10:
                 ignored.append(re.sub(r"[^A-Za-z0-9_:\[\] -]", "", key)[:40])
@@ -1434,16 +1446,21 @@ def _collect_tree_eligible_observations(scope: Dict[str, Any]) -> Dict[str, Any]
     total_matching = _scope_total_observations(scope)
     # Two cheap per_page=1 counts first, so a scope too large to page through
     # fails in seconds rather than after its first field has been walked.
+    known_empty = set()
     for field_name in (MYCOMAP_BLAST_FIELD_NAME, DNA_BARCODE_ITS_FIELD_NAME):
-        field_total = _scope_total_observations(scope, required_field=field_name)
+        payload = _fetch_scope_observation_page(scope, per_page=1, required_field=field_name)
+        field_total = int(payload.get("total_results") or 0)
         if field_total > MAX_SCOPE_FIELD_OBSERVATIONS:
             raise _scope_too_large_error(scope, field_name, field_total)
-    with_mycomap = _collect_scope_observations_with_field(
-        scope, MYCOMAP_BLAST_FIELD_NAME
-    )
-    with_its = _collect_scope_observations_with_field(
-        scope, DNA_BARCODE_ITS_FIELD_NAME
-    )
+        # A field iNaturalist counts at exactly zero is not walked: each page
+        # is a paced (~1 s) request that can only come back empty. An answer
+        # without a count proves nothing, so that field is still walked.
+        if payload.get("total_results") == 0:
+            known_empty.add(field_name)
+    with_mycomap = ({} if MYCOMAP_BLAST_FIELD_NAME in known_empty
+                    else _collect_scope_observations_with_field(scope, MYCOMAP_BLAST_FIELD_NAME))
+    with_its = ({} if DNA_BARCODE_ITS_FIELD_NAME in known_empty
+                else _collect_scope_observations_with_field(scope, DNA_BARCODE_ITS_FIELD_NAME))
     observations_by_id = dict(with_mycomap)
     for observation_id, observation in with_its.items():
         observations_by_id.setdefault(observation_id, observation)
@@ -2343,17 +2360,23 @@ def _dna_matches_with_terminal_overhangs(first: str, second: str) -> bool:
     return first_norm in second_norm or second_norm in first_norm
 
 
-def _other_observation_references(name: str, observation_id: int) -> List[str]:
+def _other_observation_references(name: str, observation_id: int,
+                                  record: Optional[Dict[str, Any]] = None) -> List[str]:
     """Observation references in ``name`` that are not this iNat observation.
 
-    The compact ``MO123456`` form is ignored: it is shape-identical to a
-    GenBank accession, and an accession is not a competing observation.
+    The compact ``MO123456`` form is shape-identical to a GenBank accession,
+    and an accession is not a competing observation, so it is ignored -- unless
+    ``record`` (the hit's own fields) shows an observation source, such as a
+    MycoMap local hit, whose ``MO123456`` is a Mushroom Observer number.
     """
     from app.services.mycomap_service import extract_mycomap_observation_references
+    from app.services.sequence_dedup_service import record_provenance
     own = f"inat:{int(observation_id)}"
+    allow_compact_mo = (record is not None
+                        and record_provenance(str(name or ""), record) == "observation")
     return [
         ref for ref in extract_mycomap_observation_references(
-            str(name or ""), allow_compact_mo=False)
+            str(name or ""), allow_compact_mo=allow_compact_mo)
         if ref != own
     ]
 
@@ -2517,7 +2540,7 @@ def _maybe_add_inat_its_sequence(observation: Dict[str, Any], observation_id: in
             # Identical DNA is not shared provenance: a record that names a
             # different observation is another collection, so it keeps its
             # label and the source is added as its own record below.
-            if _other_observation_references(s.get("name") or "", observation_id):
+            if _other_observation_references(s.get("name") or "", observation_id, s):
                 continue
             # Rename the matching tip so the iNaturalist observation # is
             # visible directly in the tree label. The first token (usually
@@ -4635,6 +4658,10 @@ def create_jobs_from_inat_scope(raw_input: str, resolved_type: str, user=None,
     job_ids: List[str] = []
     failed_observations: List[Dict[str, Any]] = []
     not_queued_count = 0
+    # Observations whose job may exist although no job id came back: the
+    # database dropped out during their commit. Retrying those would queue a
+    # second job, so a batch with any of them never says "try again".
+    uncertain_count = 0
 
     for index, observation in enumerate(observations):
         if time.monotonic() >= deadline:
@@ -4674,10 +4701,13 @@ def create_jobs_from_inat_scope(raw_input: str, resolved_type: str, user=None,
                 "observation_id": obs_id,
                 "error": str(exc),
             })
-        except Exception:
+        except Exception as exc:
             from app.extensions import db
+            from app.services.error_responses import is_database_unavailable
 
             db.session.rollback()
+            if is_database_unavailable(exc):
+                uncertain_count += 1
             logger.exception(
                 "Unexpected failure queueing iNaturalist batch observation %s", obs_id
             )
@@ -4698,14 +4728,26 @@ def create_jobs_from_inat_scope(raw_input: str, resolved_type: str, user=None,
     # budget ran out (collecting the scope can spend it before the first try);
     # a 202 here would show a success notice for a batch with no jobs.
     if eligible_count and queued_count == 0 and (failed_count or not_queued_count):
+        if uncertain_count:
+            message = (
+                "The database stopped answering while these tree jobs were being "
+                "queued, so some may have been created. Check My Jobs before "
+                "trying again."
+            )
+        elif not not_queued_count:
+            message = "No tree jobs could be queued. Please try again."
+        else:
+            message = (
+                "No tree jobs could be queued before this request ran out of time. "
+                "Please try again."
+            )
         raise InatTreeError(
-            "No tree jobs could be queued. Please try again."
-            if not not_queued_count else
-            "No tree jobs could be queued before this request ran out of time. "
-            "Please try again.",
+            message,
             status=503,
+            failure_code="submission_uncertain" if uncertain_count else None,
             details={
                 "partial": False,
+                "submission_uncertain": bool(uncertain_count),
                 "eligible_count": eligible_count,
                 "queued_count": 0,
                 "failed_count": failed_count,
