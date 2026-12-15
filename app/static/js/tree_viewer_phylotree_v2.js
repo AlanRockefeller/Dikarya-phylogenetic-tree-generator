@@ -3822,7 +3822,8 @@
             let acc = ownValue(this.typeSpecimens.names, label);
             if (!acc) {
                 const first = label.split(/\s+/)[0] || '';
-                if (/^MO\d{5,12}$/i.test(first)) return null;
+                // Alan 12/15/26 - MycoPortal "MP" catalogue numbers too, as record_accession() now refuses them.
+                if (/^M[OP]\d{5,12}$/i.test(first)) return null;
                 acc = first.split('.')[0].toUpperCase();
             }
             const info = ownValue(records, acc);
@@ -3908,10 +3909,20 @@
             // tip's metadata says GenBank (an NCBI hit), link the accession instead of a Mushroom
             // Observer observation, and drop a compact MO link that is not accession-shaped.
             // Spelled-out forms ("MO #123456", "Mushroom Observer 123456") are left alone.
+            // Alan 12/15/26 - Only in the opening run of record ids, where a GenBank record's own
+            // accession sits (record_accession() reads the first token too). Later in the label a
+            // compact MO token is the voucher: "ON256857 Tricholoma dryophilum MO404856 California
+            // US" (job u0px) is GenBank ON256857 of Mushroom Observer 404856, and its MO404856
+            // linked to an unrelated GenBank record.
             if (links.length && this._tipHasGenbankProvenance(node)) {
+                const separatorsOnly = /^[\s/|,;:()]*$/;
+                let runEnd = 0;
+                let inRun = true;
                 links = links.flatMap(link => {
+                    inRun = inRun && separatorsOnly.test(text.slice(runEnd, link.start));
+                    if (inRun) runEnd = link.end;
                     const token = text.slice(link.start, link.end);
-                    if (!/^MO[0-9]+$/.test(token)) return [link];
+                    if (!inRun || !/^MO[0-9]+$/.test(token)) return [link];
                     if (!/^MO[0-9]{6}$/.test(token)) return [];
                     return [{ ...link, url: `https://www.ncbi.nlm.nih.gov/nuccore/${token}`, title: `GenBank ${token}` }];
                 });
@@ -4169,6 +4180,8 @@
             const stats = this._getSequenceFilterStats(leaves);
             if (updateDisplay) {
                 this._refreshSequenceFilterDisplay();
+                // Alan 12/15/26 - The open map leaves out tips the sliders hide; tell it they moved.
+                window.DikaryaTreeMap?.visibilityChanged?.();
             }
             return stats;
         }
@@ -4995,7 +5008,8 @@
             if (!label) return;
             label.style.fontSize = `${sizing.fontPx}px`;
             label.setAttribute('dx', String(this._tipLabelDx(node, sizing.visualK)));
-            label.setAttribute('dy', String(1.9 / sizing.visualK));
+            // Alan 12/15/26 - The baseline nudge shrinks with the font (rowFit), as in the zoom pass.
+            label.setAttribute('dy', String(sizing.dyPx));
         }
 
         _applyTextSizingFromZoom() {
@@ -5039,7 +5053,11 @@
             const supportFontSvgPx = Math.max(1, supportBase / visualK) * rowFit;
             const haloSvgPx = Math.max(0.75, 3 / visualK) * rowFit;
             // Alan 11/11/26 - Remembered for _sizeTipLabel, which re-applies it on each relayout.
-            this._tipTextSizing = { fontPx: tipFontSvgPx, visualK };
+            // Alan 12/15/26 - The baseline nudge is scaled by rowFit like the font: unscaled, it
+            // reached 13-19 SVG px on a zoomed-out 400-tip tree, most of a row, and set every
+            // label on the next tip's branch.
+            const tipDySvgPx = (1.9 * rowFit) / visualK;
+            this._tipTextSizing = { fontPx: tipFontSvgPx, visualK, dyPx: tipDySvgPx };
 
             const svg = window.d3v7.select(this.container).select("svg");
 
@@ -5078,9 +5096,11 @@
 
                 // Alan 12/10/26 - Support values shrink with the tip labels when rows get tight.
                 const sz = Math.max(1, finalSize / visualK) * rowFit;
-                const xOff = (ux * offRoot + px * offPerp) / visualK;
+                // Alan 12/15/26 - Their offsets from the node shrink with them, or a 2px lift held
+                // at screen size climbs into the row above once rows are tighter than the label.
+                const xOff = ((ux * offRoot + px * offPerp) * rowFit) / visualK;
                 // Vertical adjust
-                const yOff = (uy * offRoot + py * offPerp) / visualK;
+                const yOff = ((uy * offRoot + py * offPerp) * rowFit) / visualK;
 
                 window.d3v7.select(this)
                     .attr("x", xOff).attr("y", yOff)
@@ -5094,7 +5114,8 @@
                 .style("font-size", `${tipFontSvgPx}px`)
                 // Alan 8/17/26 - Preserve phylotree's outward sign for end-aligned radial labels.
                 .attr("dx", d => this._tipLabelDx(d, visualK))
-                .attr("dy", 1.9 / visualK);
+                // Alan 12/15/26 - Scaled by rowFit with the font (see tipDySvgPx above).
+                .attr("dy", tipDySvgPx);
 
             // Alan 8/28/26 - Desktop labels keep a constant screen size; coarse-pointer labels
             // zoom uniformly. Either way annotations follow the final label geometry on the

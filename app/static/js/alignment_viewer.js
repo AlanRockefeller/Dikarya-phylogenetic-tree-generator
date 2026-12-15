@@ -554,7 +554,8 @@
         let accession = Object.prototype.hasOwnProperty.call(names, name) ? names[name] : null;
         if (!accession) {
             const first = name.split(/\s+/)[0] || '';
-            if (/^MO\d{5,12}$/i.test(first)) return null;
+            // Alan 12/15/26 - MycoPortal "MP" catalogue numbers too, as record_accession() now refuses them.
+            if (/^M[OP]\d{5,12}$/i.test(first)) return null;
             accession = first.split('.')[0].toUpperCase();
         }
         const info = Object.prototype.hasOwnProperty.call(records, accession) ? records[accession] : null;
