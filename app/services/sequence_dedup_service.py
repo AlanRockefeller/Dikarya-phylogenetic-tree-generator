@@ -399,8 +399,13 @@ def _resolve_genbank_references(
     records: List[Dict[str, str]],
     references: List[str],
     accessions: List[str],
+    ambiguous: Optional[List[bool]] = None,
 ) -> int:
     """Fill in references for accession records using GenBank's own annotation.
+
+    ``ambiguous`` marks records whose own label names several observations;
+    those are left without a reference, as observation_reference() left them,
+    rather than given one GenBank picked.
 
     A GenBank record's FASTA header never carries the observation number -- it
     lives in the record's DEFINITION line or in an ``isolate``/``note``
@@ -411,9 +416,12 @@ def _resolve_genbank_references(
     """
     from app.services.genbank_observation_service import lookup_observation_references
 
+    def skipped(index: int) -> bool:
+        return bool(ambiguous and index < len(ambiguous) and ambiguous[index])
+
     wanted = sorted({
         accession for index, accession in enumerate(accessions)
-        if accession and not references[index]
+        if accession and not references[index] and not skipped(index)
     })
     if not wanted:
         return 0
@@ -424,7 +432,7 @@ def _resolve_genbank_references(
 
     filled = 0
     for index, accession in enumerate(accessions):
-        if references[index] or not accession:
+        if references[index] or not accession or skipped(index):
             continue
         # A versioned request is answered only by that version: the bare key
         # belongs to whichever version NCBI returned, which may be another one.
@@ -610,7 +618,8 @@ def dedupe_by_observation(
 
         if resolve_genbank_references:
             try:
-                _resolve_genbank_references(records, references, accessions)
+                _resolve_genbank_references(records, references, accessions,
+                                            ambiguous=ambiguous_reference)
             except Exception:
                 logger.exception(
                     "GenBank observation lookup failed; grouping on the "

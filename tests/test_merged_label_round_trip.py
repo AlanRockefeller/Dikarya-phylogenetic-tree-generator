@@ -45,7 +45,7 @@ class MergedLabelRoundTripTests(unittest.TestCase):
     def setUp(self):
         self._real_lookup = dedup._resolve_genbank_references
 
-        def _resolve(records, references, accessions):
+        def _resolve(records, references, accessions, ambiguous=None):
             filled = 0
             for index, accession in enumerate(accessions):
                 if accession and not references[index] and accession == "PX860295":
