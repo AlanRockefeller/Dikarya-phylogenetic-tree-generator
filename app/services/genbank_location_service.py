@@ -454,7 +454,13 @@ def lookup_locations(accessions: List[str], deadline: Optional[float] = None
         if bare in fetched_bares:
             _consider(bare, accession, cached)
     for bare, (_number, location) in bare_answers.items():
-        if bare not in to_fetch and _cache_get(bare) is not None:
+        cached_bare = _cache_get(bare)
+        if bare not in to_fetch and cached_bare is not None:
+            # Kept, but still offered to the fallback below: a requested
+            # version NCBI gave no exact answer for resolves against it, as it
+            # would have with a cold cache.
+            if cached_bare:
+                locations.setdefault(bare, cached_bare)
             continue
         _cache_put([bare], location)
         if location:

@@ -3520,8 +3520,25 @@
 
         // The endpoint caps each request at 200 accessions; a large FASTA paste can
         // exceed that, so ask in batches rather than failing the whole lookup.
-        for (let start = 0; start < accessions.length; start += 200) {
-            const batch = accessions.slice(start, start + 200);
+        // A version and its bare accession go in the same batch: the server falls
+        // back from one to the other only within a single request.
+        const groups = new Map();
+        for (const accession of accessions) {
+            const base = String(accession).toUpperCase().split('.')[0];
+            if (!groups.has(base)) groups.set(base, []);
+            groups.get(base).push(accession);
+        }
+        const batches = [];
+        let current = [];
+        for (const group of groups.values()) {
+            if (current.length && current.length + group.length > 200) {
+                batches.push(current);
+                current = [];
+            }
+            current.push(...group);
+        }
+        if (current.length) batches.push(current);
+        for (const batch of batches) {
             const resp = await fetch('/api/genbank/locations', {
                 method: 'POST',
                 headers: {
