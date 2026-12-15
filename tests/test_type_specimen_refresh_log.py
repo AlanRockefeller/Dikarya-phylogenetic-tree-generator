@@ -254,7 +254,7 @@ class RemovalRecheckIsDurable(unittest.TestCase):
                 mock.patch.object(refresh, "build_snapshot", lambda rows: (
                     dict(new), {"not_an_accession": 0, "not_type_material": 0})), \
                 mock.patch.object(tss, "mycomap_index", lambda: old), \
-                mock.patch.object(refresh, "rescue_undecided_types", lambda a, b: {}), \
+                mock.patch.object(refresh, "rescue_undecided_types", lambda a, b, **kw: {}), \
                 mock.patch.object(refresh, "write_atomically", write), \
                 contextlib.redirect_stdout(io.StringIO()):
             with self.assertRaises(OSError):

@@ -177,8 +177,19 @@ def fetch_mycomap_accession(acc):
             time.sleep(2 * (attempt + 1))
 
 
-def rescue_undecided_types(old_records, records):
-    """Records for accessions that left the list only for want of a decision."""
+def rescue_undecided_types(old_records, records, kept_events=None):
+    """Records for accessions that left the list only for want of a decision.
+
+    With ``kept_events`` (a list) each "kept" event is appended there for the
+    caller to emit once the snapshot that keeps them is written, rather than
+    logged now for a pass that may still fail.
+    """
+    def kept(**fields):
+        if kept_events is None:
+            event("kept", **fields)
+        else:
+            kept_events.append(fields)
+
     removed = sorted(set(old_records) - set(records))
     if not removed:
         return {}
@@ -199,7 +210,7 @@ def rescue_undecided_types(old_records, records):
             rescued[acc] = old_records[acc]
             unanswered += 1
             log(f"mycomap: {exc}; {acc} stays marked until MycoMap answers")
-            event("kept", source="mycomap", accession=acc,
+            kept(source="mycomap", accession=acc,
                   status=old_records[acc].get("status"),
                   organism=old_records[acc].get("organism"),
                   reason="mycomap_lookup_failed")
@@ -215,10 +226,13 @@ def rescue_undecided_types(old_records, records):
         found, _ = build_snapshot(keep)
         if acc in found:
             rescued[acc] = found[acc]
-            event("kept", source="mycomap", accession=acc, status=found[acc].get("status"),
-                  organism=found[acc].get("organism"),
-                  mycomap_type_status=keep[0].get("typeStatus"),
-                  reason="annotated_type_without_decision")
+            # Every undecided status among the rows kept, not the first row's:
+            # build_snapshot() may have taken its record from another row.
+            kept(source="mycomap", accession=acc, status=found[acc].get("status"),
+                 organism=found[acc].get("organism"),
+                 mycomap_type_status=",".join(sorted(
+                     {str(row.get("typeStatus") or "") for row in keep} - {""})),
+                 reason="annotated_type_without_decision")
         time.sleep(0.2)
     if len(rescued) > unanswered:
         log(f"mycomap: kept {len(rescued) - unanswered} of {len(removed)} accessions that "
@@ -326,7 +340,11 @@ def run_mycomap(args):
 
     path = tss.DATA_DIR / tss.MYCOMAP_SNAPSHOT_NAME
     old_records = tss.mycomap_index()
-    records.update(rescue_undecided_types(old_records, records))
+    # Emitted with the other change events, after the snapshot is written: a
+    # pass that stops before then (shrink limit, queue or write failure) kept
+    # nothing.
+    kept_events = []
+    records.update(rescue_undecided_types(old_records, records, kept_events=kept_events))
     previous = len(old_records)
     if previous and len(records) < previous * SHRINK_LIMIT and not args.force:
         raise RuntimeError(
@@ -337,6 +355,8 @@ def run_mycomap(args):
     if args.dry_run:
         log(f"mycomap: dry run, would write {path} (previously {previous} accessions)")
         removed = report_mycomap_changes(old_records, records, len(rows), genbank_types)
+        for fields in kept_events:
+            event("kept", **fields)
         args.mycomap_removed = [acc for acc in removed if acc not in genbank_types]
         return
     payload = {
@@ -362,6 +382,8 @@ def run_mycomap(args):
     write_atomically(path, json.dumps(payload, ensure_ascii=False, sort_keys=True))
     log(f"mycomap: wrote {path} ({len(records)} accessions, previously {previous})")
     report_mycomap_changes(old_records, records, len(rows), genbank_types)
+    for fields in kept_events:
+        event("kept", **fields)
 
 
 def report_mycomap_changes(old_records, records, rows, genbank_types):
@@ -537,12 +559,19 @@ def run_genbank(args):
             f"({len(recheck_unanswered)} NCBI did not answer for, {len(unstored)} whose "
             "answer could not be stored)")
     # Every accession asked about here was unknown to both sources, so each type
-    # found is newly marked.
+    # found and stored is newly marked. One the cache did not take is not marked
+    # yet: it is asked again next run (pending, or still unknown to the cache)
+    # and reported as added once it is stored, not now and then again.
+    added = {acc: entry for acc, entry in new_types.items()
+             if (stored.get(acc) or {}).get("status")}
+    if len(added) < len(new_types):
+        log(f"genbank: {len(new_types) - len(added)} type accession(s) found but not stored; "
+            "not reported as added")
     event("genbank_summary", jobs=jobs, candidates=len(candidates), checked=len(todo),
-          added=len(new_types), negatives=written, missing=missing,
+          added=len(added), negatives=written, missing=missing,
           unanswered=unanswered, deferred=deferred)
-    for acc in sorted(new_types):
-        entry = new_types[acc]
+    for acc in sorted(added):
+        entry = added[acc]
         event("added", source="genbank", accession=acc, status=entry.get("status"),
               organism=entry.get("organism"), voucher=entry.get("voucher"),
               previously_marked="no",

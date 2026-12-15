@@ -6653,8 +6653,11 @@
                 return;
             }
 
+            // Disabling the main button disables its Thorough twin too (the observer
+            // above); the spinner goes on the button that was clicked.
+            const clickedBtn = (thorough && inaturalistThoroughTreeBtn) || inaturalistTreeBtn;
             inaturalistTreeBtn.disabled = true;
-            const origHtml = inaturalistTreeBtn.innerHTML;
+            const origHtml = clickedBtn.innerHTML;
             const rebuildNcbiBlast = numericOrObservationUrl &&
                 inaturalistRebuildNcbiCheckbox &&
                 inaturalistRebuildNcbiCheckbox.checked;
@@ -6671,7 +6674,7 @@
             if (inaturalistLocalLimitInput) inaturalistLocalLimitInput.value = String(localBlastLimit);
             if (inaturalistNcbiLimitInput) inaturalistNcbiLimitInput.value = String(ncbiBlastLimit);
             // Alan 7/14/26 - Show the queued NCBI wait for both requested rebuilds and automatic new searches.
-            inaturalistTreeBtn.innerHTML =
+            clickedBtn.innerHTML =
                 rebuildNcbiBlast || autoCreateMycomapBlast
                     ? '<i class="fas fa-spinner fa-spin mr-2"></i> Queueing Mycomap BLAST...'
                     : '<i class="fas fa-spinner fa-spin mr-2"></i> Queueing local BLAST...';
@@ -6739,12 +6742,12 @@
                     currentInaturalistTreePreviewInput = input;
                     inaturalistTreeBtn.classList.add('hidden');
                     inaturalistTreeBtn.disabled = false;
-                    inaturalistTreeBtn.innerHTML = origHtml;
+                    clickedBtn.innerHTML = origHtml;
                 }
             } catch (e) {
                 showStatus('iNaturalist tree error: ' + e.message, 'error');
                 inaturalistTreeBtn.disabled = false;
-                inaturalistTreeBtn.innerHTML = origHtml;
+                clickedBtn.innerHTML = origHtml;
             }
         };
         inaturalistTreeBtn.addEventListener('click', () => runInaturalistOneClickTree(false));
@@ -7156,6 +7159,11 @@
         if (!quickTreeLengthCheckPasses()) return;
 
         btn.disabled = true;
+        // Alan 12/15/26 - Its Thorough Tree twin too, so a second click cannot
+        // queue a second job while this one is being submitted.
+        const twin = document.getElementById('thorough_tree_btn');
+        const twinWasDisabled = twin ? twin.disabled : true;
+        if (twin) twin.disabled = true;
         btn.innerHTML = '<i class="fas fa-spinner fa-spin mr-2"></i> Submitting...';
         showStatus('Running Quick Tree analysis...', 'info');
 
@@ -7223,6 +7231,7 @@
             reportWorkflowFailure('tree_builder.submit_quick_tree', e);
             showStatus('Submission Failed: ' + submissionFailureMessage(e), 'error');
             btn.disabled = false;
+            if (twin) twin.disabled = twinWasDisabled;
             btn.innerHTML = '▶ Build Quick Tree';
         }
     });
@@ -7243,6 +7252,10 @@
         if (!quickTreeLengthCheckPasses('Thorough Tree')) return;
 
         btn.disabled = true;
+        // Alan 12/15/26 - And its Quick Tree twin, as above.
+        const twin = document.getElementById('quick_tree_btn');
+        const twinWasDisabled = twin ? twin.disabled : true;
+        if (twin) twin.disabled = true;
         btn.innerHTML = '<i class="fas fa-spinner fa-spin mr-2"></i> Submitting...';
         showStatus('Submitting Thorough Tree analysis...', 'info');
 
@@ -7294,6 +7307,7 @@
             reportWorkflowFailure('tree_builder.submit_thorough_tree', e);
             showStatus('Submission Failed: ' + submissionFailureMessage(e), 'error');
             btn.disabled = false;
+            if (twin) twin.disabled = twinWasDisabled;
             btn.textContent = 'Build Thorough Tree';
         }
     });

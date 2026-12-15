@@ -356,10 +356,22 @@ def _observation_search_filters(query_params: Dict[str, List[str]],
         key = str(name).strip()
         if key == scope_key or key in _OBSERVATION_VIEW_PARAMS:
             continue
-        value = str(values[-1] if values else "").strip()
-        if value.lower() in _NO_FILTER_VALUES:
-            continue
+        distinct = list(dict.fromkeys(
+            str(v).strip() for v in (values or [])
+            if str(v).strip().lower() not in _NO_FILTER_VALUES
+        ))
         spec = OBSERVATION_SEARCH_FILTERS.get(key)
+        if len(distinct) > 1 and spec is not None:
+            # ?place_id=14&place_id=15: keeping either one would search
+            # something other than what the user may have seen.
+            raise InatTreeError(
+                f"The iNaturalist URL gives the {key} filter more than one value. "
+                "Copy the URL again from iNaturalist's address bar.",
+                failure_code="inat_tree_url_filter_invalid",
+            )
+        value = distinct[0] if distinct else ""
+        if not value:
+            continue
         if spec is None:
             if len(ignored) < 10:
                 ignored.append(re.sub(r"[^A-Za-z0-9_:\[\] -]", "", key)[:40])
@@ -1434,16 +1446,21 @@ def _collect_tree_eligible_observations(scope: Dict[str, Any]) -> Dict[str, Any]
     total_matching = _scope_total_observations(scope)
     # Two cheap per_page=1 counts first, so a scope too large to page through
     # fails in seconds rather than after its first field has been walked.
+    known_empty = set()
     for field_name in (MYCOMAP_BLAST_FIELD_NAME, DNA_BARCODE_ITS_FIELD_NAME):
-        field_total = _scope_total_observations(scope, required_field=field_name)
+        payload = _fetch_scope_observation_page(scope, per_page=1, required_field=field_name)
+        field_total = int(payload.get("total_results") or 0)
         if field_total > MAX_SCOPE_FIELD_OBSERVATIONS:
             raise _scope_too_large_error(scope, field_name, field_total)
-    with_mycomap = _collect_scope_observations_with_field(
-        scope, MYCOMAP_BLAST_FIELD_NAME
-    )
-    with_its = _collect_scope_observations_with_field(
-        scope, DNA_BARCODE_ITS_FIELD_NAME
-    )
+        # A field iNaturalist counts at exactly zero is not walked: each page
+        # is a paced (~1 s) request that can only come back empty. An answer
+        # without a count proves nothing, so that field is still walked.
+        if payload.get("total_results") == 0:
+            known_empty.add(field_name)
+    with_mycomap = ({} if MYCOMAP_BLAST_FIELD_NAME in known_empty
+                    else _collect_scope_observations_with_field(scope, MYCOMAP_BLAST_FIELD_NAME))
+    with_its = ({} if DNA_BARCODE_ITS_FIELD_NAME in known_empty
+                else _collect_scope_observations_with_field(scope, DNA_BARCODE_ITS_FIELD_NAME))
     observations_by_id = dict(with_mycomap)
     for observation_id, observation in with_its.items():
         observations_by_id.setdefault(observation_id, observation)

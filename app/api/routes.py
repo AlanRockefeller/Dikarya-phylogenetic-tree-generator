@@ -3613,6 +3613,14 @@ def inaturalist_tree_batch():
             "status": "error",
             "error": "keep_existing_tree_url must be a boolean.",
         }), 422
+    # As in inaturalist_tree(): a batch is always Quick Tree, so a caller asking
+    # for Thorough Tree is refused rather than silently given Quick Tree jobs.
+    thorough_tree, thorough_tree_ok = coerce_bool(data.get('thorough_tree'), default=False)
+    if not thorough_tree_ok:
+        return jsonify({
+            "status": "error",
+            "error": "thorough_tree must be a boolean.",
+        }), 422
     local_limit, local_limit_error = _mycomap_rerun_limit_from_request(data, "local")
     if local_limit_error:
         return jsonify({"status": "error", "error": local_limit_error}), 422
@@ -3626,6 +3634,11 @@ def inaturalist_tree_batch():
                 "NCBI BLAST rebuild and existing-tree options are only "
                 "supported for a single iNaturalist observation."
             ),
+        }), 422
+    if thorough_tree:
+        return jsonify({
+            "status": "error",
+            "error": "Thorough Tree is only supported for a single iNaturalist observation.",
         }), 422
     try:
         result = create_jobs_from_inat_scope(

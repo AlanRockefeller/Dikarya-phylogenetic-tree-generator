@@ -435,6 +435,16 @@ def _mafft_direction_marks(input_order: list, output_order: list):
     """
     if len(input_order) != len(output_order):
         return None
+
+    def truncated_from(original, name, emitted):
+        if len(emitted) < MAFFT_TRUNCATED_HEADER_MIN:
+            return False
+        # MAFFT cuts at a byte count, so a multi-byte character (an accented
+        # locality) can be split; decoded with errors="replace", its remains
+        # read as U+FFFD, which the input header does not contain.
+        name = name.rstrip("\ufffd")
+        return bool(name) and original.startswith(name)
+
     marks = []
     for original, emitted in zip(input_order, output_order):
         if emitted == original:
@@ -442,10 +452,13 @@ def _mafft_direction_marks(input_order: list, output_order: list):
             continue
         flipped = emitted.startswith("_R_")
         name = emitted[3:] if flipped else emitted
-        if name == original or (
-            len(emitted) >= MAFFT_TRUNCATED_HEADER_MIN and original.startswith(name)
-        ):
+        if name == original or truncated_from(original, name, emitted):
             marks.append((original, flipped))
+            continue
+        # An input header that itself begins "_R_", cut short and left
+        # unflipped: the marker is the user's text, not MAFFT's.
+        if flipped and truncated_from(original, emitted, emitted):
+            marks.append((original, False))
             continue
         return None
     return marks
