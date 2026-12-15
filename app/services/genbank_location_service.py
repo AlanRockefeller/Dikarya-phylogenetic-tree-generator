@@ -401,6 +401,9 @@ def lookup_locations(accessions: List[str], deadline: Optional[float] = None
             locations[accession] = cached
 
     unavailable_set = set()
+    # Versions NCBI answered for, located or not: the bare-accession fallback
+    # below must not give one of them another version's location.
+    answered_versions = set()
     for batch, records in fetch_annotation_records(to_fetch, deadline=deadline):
         if records is None:
             # The request failed, or the budget ran out before it was sent;
@@ -415,6 +418,8 @@ def lookup_locations(accessions: List[str], deadline: Optional[float] = None
                 str(record.get("version") or "").upper(),
             ]
             _cache_put(keys, location)
+            if keys[1]:
+                answered_versions.add(keys[1])
             if location:
                 for key in keys:
                     if key:
@@ -427,7 +432,8 @@ def lookup_locations(accessions: List[str], deadline: Optional[float] = None
     unavailable = []
     for accession in requested:
         base = accession.split(".")[0]
-        if accession not in locations and base in locations:
+        if (accession not in locations and base in locations
+                and accession not in answered_versions):
             locations[accession] = locations[base]
         if accession in locations:
             continue

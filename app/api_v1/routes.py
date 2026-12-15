@@ -2254,6 +2254,11 @@ def tools_inaturalist_tree():
     except InatTreeError as e:
         if e.status in (400, 422):
             code = "validation_failed"
+        elif (e.details or {}).get("submission_uncertain"):
+            # A batch whose commits the database dropped: jobs may exist, so
+            # this must not read as a retryable service_unavailable.
+            from app.services.error_responses import SUBMISSION_UNCERTAIN_CODE
+            code = SUBMISSION_UNCERTAIN_CODE
         elif e.status == 503:
             code = "service_unavailable"
         else:

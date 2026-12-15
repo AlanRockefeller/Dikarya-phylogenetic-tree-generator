@@ -4658,6 +4658,10 @@ def create_jobs_from_inat_scope(raw_input: str, resolved_type: str, user=None,
     job_ids: List[str] = []
     failed_observations: List[Dict[str, Any]] = []
     not_queued_count = 0
+    # Observations whose job may exist although no job id came back: the
+    # database dropped out during their commit. Retrying those would queue a
+    # second job, so a batch with any of them never says "try again".
+    uncertain_count = 0
 
     for index, observation in enumerate(observations):
         if time.monotonic() >= deadline:
@@ -4697,10 +4701,13 @@ def create_jobs_from_inat_scope(raw_input: str, resolved_type: str, user=None,
                 "observation_id": obs_id,
                 "error": str(exc),
             })
-        except Exception:
+        except Exception as exc:
             from app.extensions import db
+            from app.services.error_responses import is_database_unavailable
 
             db.session.rollback()
+            if is_database_unavailable(exc):
+                uncertain_count += 1
             logger.exception(
                 "Unexpected failure queueing iNaturalist batch observation %s", obs_id
             )
@@ -4721,14 +4728,26 @@ def create_jobs_from_inat_scope(raw_input: str, resolved_type: str, user=None,
     # budget ran out (collecting the scope can spend it before the first try);
     # a 202 here would show a success notice for a batch with no jobs.
     if eligible_count and queued_count == 0 and (failed_count or not_queued_count):
+        if uncertain_count:
+            message = (
+                "The database stopped answering while these tree jobs were being "
+                "queued, so some may have been created. Check My Jobs before "
+                "trying again."
+            )
+        elif not not_queued_count:
+            message = "No tree jobs could be queued. Please try again."
+        else:
+            message = (
+                "No tree jobs could be queued before this request ran out of time. "
+                "Please try again."
+            )
         raise InatTreeError(
-            "No tree jobs could be queued. Please try again."
-            if not not_queued_count else
-            "No tree jobs could be queued before this request ran out of time. "
-            "Please try again.",
+            message,
             status=503,
+            failure_code="submission_uncertain" if uncertain_count else None,
             details={
                 "partial": False,
+                "submission_uncertain": bool(uncertain_count),
                 "eligible_count": eligible_count,
                 "queued_count": 0,
                 "failed_count": failed_count,

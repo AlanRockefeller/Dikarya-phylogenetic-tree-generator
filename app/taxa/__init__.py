@@ -64,9 +64,14 @@ _P_CLOSING_START = frozenset({
     "h4", "h5", "h6", "header", "hr", "main", "nav", "ol", "p", "pre",
     "section", "table", "ul",
 })
-_P_CLOSING_END = frozenset({
-    "article", "aside", "blockquote", "body", "div", "figure", "footer",
-    "header", "main", "section", "td", "li",
+# The end of any element that is not phrasing content ends an open <p> too: it
+# can only be an element enclosing the paragraph (nav, form, td, li, div...).
+# Closing inline tags (</a>, </i>) leave it open.
+_PHRASING = frozenset({
+    "a", "abbr", "b", "bdi", "bdo", "big", "button", "cite", "code", "data",
+    "del", "dfn", "em", "font", "i", "ins", "kbd", "label", "mark", "nobr",
+    "output", "q", "rp", "rt", "ruby", "s", "samp", "select", "small", "span",
+    "strike", "strong", "sub", "sup", "textarea", "time", "tt", "u", "var",
 })
 
 
@@ -118,7 +123,7 @@ class _PageReader(HTMLParser):
         elif tag == "h1" and self._in == "h1":
             self._in = None
             self._h1_done = True
-        elif self._in == "p" and (tag == "p" or tag in _P_CLOSING_END):
+        elif self._in == "p" and tag not in _PHRASING:
             self._in = None
             self._p_done = True
 
