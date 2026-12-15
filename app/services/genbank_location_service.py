@@ -278,6 +278,8 @@ def _fetch_annotation_xml(accessions: List[str],
     if deadline is not None:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
+            if raise_unsent:
+                raise BudgetExhaustedBeforeSend("GenBank annotation budget exhausted")
             return None
         connect_timeout = min(connect_timeout, max(1.0, remaining))
         read_timeout = min(read_timeout, max(1.0, remaining))

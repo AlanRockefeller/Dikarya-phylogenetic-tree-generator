@@ -343,7 +343,14 @@ def _ncbi_request(method: str, url: str, max_retries: int = 5, deadline=None, **
         except TimeoutError as exc:
             unsent = BudgetExhaustedBeforeSend if attempt == 0 else BudgetExhausted
             raise unsent(str(exc)) from exc
-        remaining = _remaining_budget()
+        try:
+            remaining = _remaining_budget()
+        except BudgetExhausted as exc:
+            # Pacing can return after the request budget has run out; nothing
+            # has been sent on the first pass yet.
+            if attempt == 0:
+                raise BudgetExhaustedBeforeSend(str(exc)) from exc
+            raise
         if deadline is not None:
             remaining = min(remaining, deadline - time.monotonic()) if remaining is not None else deadline - time.monotonic()
             if remaining <= 0:

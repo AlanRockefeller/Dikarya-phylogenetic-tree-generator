@@ -845,12 +845,16 @@
             const current = stack.pop();
             const kids = current.children || [];
             if (kids.length) stack.push(...kids);
-            // Alan 12/15/26 - Tips the BLAST sliders hide are not part of the clade on the map.
-            else if (!isFilteredOut(current)) leaves.push(current);
+            // Alan 12/15/26 - Every member, slider-hidden tips included: buildFeatures() and the
+            // chip count go through leafNodes(), which leaves hidden tips out, so moving a slider
+            // back shows them again without the clade being picked again.
+            else leaves.push(current);
         }
         const keys = new Set(leaves.filter(leaf => api.refsForNode(leaf).length).map(leaf => api.originalName(leaf)));
         if (!keys.size) return;
-        const single = leaves.length === 1;
+        // Single-tip mode follows what was asked for, not how many tips the sliders leave.
+        const single = roots.length === 1 && !(node.children && node.children.length);
+        if (single && isFilteredOut(node)) return;
         state.cladeKeys = single ? null : keys;
         // Alan 12/15/26 - The count is filled in by renderFooter (see cladeWhat).
         state.cladeWhat = single ? '' : (label || 'of the selected clade');

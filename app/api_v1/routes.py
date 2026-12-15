@@ -2192,9 +2192,14 @@ def tools_inaturalist_tree():
     ncbi_limit, limit_error = _validate_mycomap_rerun_limit(body, "ncbi")
     if limit_error:
         return limit_error
+    # Set once a creation helper starts: each commits and queues its own jobs
+    # (a batch one at a time), so a database outage from then on cannot prove
+    # nothing was stored, and advising a retry could duplicate queued jobs.
+    submitting = False
     try:
         parsed = parse_inaturalist_tree_input(raw)
         if parsed.get("type") == "single_observation":
+            submitting = True
             result = create_job_from_inat_observation(
                 raw,
                 user=g.api_user,
@@ -2228,6 +2233,7 @@ def tools_inaturalist_tree():
                     message="Provide resolved_type='user' or 'project' for username/project inputs.",
                     status=409,
                 )
+            submitting = True
             result = create_jobs_from_inat_scope(
                 raw,
                 resolved_type=resolved_type,
@@ -2260,4 +2266,5 @@ def tools_inaturalist_tree():
         )
     except Exception as e:
         db.session.rollback()
-        return server_error(e, where="tools_inaturalist_tree")
+        return server_error(e, where="tools_inaturalist_tree",
+                            write_may_have_committed=submitting)

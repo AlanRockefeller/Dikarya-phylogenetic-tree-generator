@@ -128,8 +128,12 @@ def record_provenance(header: str, metadata: Optional[Dict[str, Any]] = None) ->
     return "unknown"
 
 
-def observation_reference(header: str, metadata: Optional[Dict[str, Any]] = None) -> str:
+def observation_reference(header: str, metadata: Optional[Dict[str, Any]] = None,
+                          *, ambiguous: Optional[List[str]] = None) -> str:
     """Return an 'inat:123'/'mo:123' reference for a record, or '' if unknown.
+
+    ``''`` means both "names no observation" and "names several". Pass a list as
+    ``ambiguous`` to tell them apart: the refused text is appended to it.
 
     Checks the FASTA header first, then falls back to the observation_id /
     internal_id fields that local MycoMap hits carry instead of a header token.
@@ -161,6 +165,8 @@ def observation_reference(header: str, metadata: Optional[Dict[str, Any]] = None
                 "label=%s Not grouping a record that names several observations.",
                 ",".join(found[:4]), sanitize_log_text(text),
             )
+            if ambiguous is not None:
+                ambiguous.append(text)
             return ""
         return found[0] if found else None
 
@@ -590,10 +596,15 @@ def dedupe_by_observation(
         references: List[str] = []
         accessions: List[str] = []
         label_accessions: List[str] = []
+        # Records whose label names several observations: observation_reference()
+        # refused them, and the accession join below must not guess either.
+        ambiguous_reference: List[bool] = []
         for index, record in enumerate(records):
             metadata = metadata_for(index, record)
             name = str(record.get("name") or "")
-            references.append(observation_reference(name, metadata))
+            refused: List[str] = []
+            references.append(observation_reference(name, metadata, ambiguous=refused))
+            ambiguous_reference.append(bool(refused))
             accessions.append(record_accession(name, metadata))
             label_accessions.append(_label_accession(name, metadata))
 
@@ -613,15 +624,19 @@ def dedupe_by_observation(
         # compared. A record without an observation number therefore joins
         # the observation its accession belongs to, when every record of that
         # accession agrees on exactly one.
+        # A local copy that names the accession only further along its label
+        # counts too, so its own observation number can veto the join.
         accession_observations: Dict[str, set] = {}
         for index, reference in enumerate(references):
-            if reference and accessions[index]:
-                base = accessions[index].split(".", 1)[0].upper()
+            accession = accessions[index] or label_accessions[index]
+            if reference and accession:
+                base = accession.split(".", 1)[0].upper()
                 accession_observations.setdefault(base, set()).add(reference)
 
         groups: Dict[str, List[int]] = {}
         for index, reference in enumerate(references):
-            if not reference and (accessions[index] or label_accessions[index]):
+            if (not reference and not ambiguous_reference[index]
+                    and (accessions[index] or label_accessions[index])):
                 base = (accessions[index] or label_accessions[index]).split(".", 1)[0].upper()
                 joined = accession_observations.get(base, set())
                 if len(joined) == 1:

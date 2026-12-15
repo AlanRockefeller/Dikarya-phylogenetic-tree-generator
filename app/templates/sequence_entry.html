@@ -7423,8 +7423,10 @@
         const warnings = treeMethodSelect?.value === 'mrbayes'
             ? mrbayesConvergenceWarnings(
                 sequenceQueue.length,
-                parseInt(document.getElementById('mb_gen')?.value, 10) || 0,
-                parseInt(document.getElementById('mb_runs')?.value, 10) || 0,
+                // The same fallbacks the submission uses for an emptied field, so the
+                // advice describes the run that would actually be sent.
+                parseInt(document.getElementById('mb_gen')?.value, 10) || MB_DEFAULT_MAX_GENERATIONS,
+                parseInt(document.getElementById('mb_runs')?.value, 10) || 2,
                 mbStopEarlyValue())
             : [];
         list.replaceChildren(...warnings.map(text => {

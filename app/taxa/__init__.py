@@ -57,6 +57,19 @@ class TaxonPage:
     updated: datetime
 
 
+# Tags that end an open <p> whose </p> was left out (HTML allows omitting it).
+_P_CLOSING_START = frozenset({
+    "address", "article", "aside", "blockquote", "details", "div", "dl",
+    "fieldset", "figcaption", "figure", "footer", "form", "h1", "h2", "h3",
+    "h4", "h5", "h6", "header", "hr", "main", "nav", "ol", "p", "pre",
+    "section", "table", "ul",
+})
+_P_CLOSING_END = frozenset({
+    "article", "aside", "blockquote", "body", "div", "figure", "footer",
+    "header", "main", "section", "td", "li",
+})
+
+
 class _PageReader(HTMLParser):
     """Collect <title>, meta tags, the first <h1> and the first paragraph."""
 
@@ -76,6 +89,9 @@ class _PageReader(HTMLParser):
             self._skip += 1
             return
         attrs = dict(attrs)
+        if self._in == "p" and tag in _P_CLOSING_START:
+            self._in = None
+            self._p_done = True
         if tag == "meta":
             key = (attrs.get("name") or attrs.get("property") or "").strip().lower()
             if key and key not in self.meta and attrs.get("content"):
@@ -88,6 +104,9 @@ class _PageReader(HTMLParser):
             self._in = "p"
         elif tag in ("i", "em") and self._in == "h1":
             self.h1.append(("i", ""))
+        elif tag == "br" and self._in == "h1":
+            # A line break in a heading separates words.
+            self.h1.append(("text", " "))
 
     def handle_endtag(self, tag):
         if tag in ("script", "style"):
@@ -99,7 +118,7 @@ class _PageReader(HTMLParser):
         elif tag == "h1" and self._in == "h1":
             self._in = None
             self._h1_done = True
-        elif tag == "p" and self._in == "p":
+        elif self._in == "p" and (tag == "p" or tag in _P_CLOSING_END):
             self._in = None
             self._p_done = True
 

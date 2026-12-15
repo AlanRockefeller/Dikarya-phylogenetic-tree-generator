@@ -627,8 +627,12 @@
         }, true);
         // Alan 12/15/26 - Capture phase, like the Export menu's: an Escape that closes the card
         // stops there, instead of also leaving the expanded view or cancelling reroot mode.
+        // A dialog opened over the card (shortcut help) gets the Escape first.
         document.addEventListener('keydown', (event) => {
             if (event.key !== 'Escape' || !state.card || state.card.hidden) return;
+            const dialogOpen = Array.from(document.querySelectorAll('[aria-modal="true"]'))
+                .some(el => !el.contains(state.card) && el.getClientRects().length > 0);
+            if (dialogOpen) return;
             hideCard(true);
             event.stopPropagation();
         }, true);
