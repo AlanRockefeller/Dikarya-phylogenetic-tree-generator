@@ -181,7 +181,8 @@
                             {% endif %}
                         </td>
                         <td class="px-6 py-4">
-                            <span class="font-mono text-xs break-all text-gray-500 dark:text-gray-400">{{ job.id }}</span>
+                            {#- Short ids stay on one line; old 36-character UUIDs may still wrap. #}
+                            <span class="font-mono text-xs {{ 'break-all' if job.id|length > 12 else 'whitespace-nowrap' }} text-gray-500 dark:text-gray-400">{{ job.id }}</span>
                         </td>
                         <td class="px-6 py-4 text-right">
                             <div class="flex flex-nowrap items-center justify-end gap-2 whitespace-nowrap">
