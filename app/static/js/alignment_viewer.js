@@ -545,12 +545,15 @@
             // Alan 12/17/26 - Only with Show gap differences on: off, gaps are not counted anywhere (coverage
             // already excluded them), so a base opposite a reference gap no longer makes the column variable.
             const refIndel = state.showGapDiffs && !!refCh && isGap(refCh) && !outsideRef;
+            // Alan 12/17/26 - Off, a reference-gap column is not compared at all (coverage excludes it), so the
+            // rows' own bases must not make it variable through the distinct-base fallback either.
+            const refGapIgnored = !state.showGapDiffs && !!refCh && isGap(refCh) && !outsideRef;
             if (useRef) firstBase = refBase;
             for (let r = 0; r < rows.length; r++) {
                 const ch = rows[r].sequence[i] || '-';
                 const gap = isGap(ch);
                 if (!hasNonGap && !gap) hasNonGap = true;
-                if (state.variableOnly && !varied && !gap && !outsideRef) {
+                if (state.variableOnly && !varied && !gap && !outsideRef && !refGapIgnored) {
                     const m = baseMask(ch);
                     if (refSeq && basesConflict(m, refMask)) { varied = true; continue; }
                     const up = comparableBase(ch);
@@ -628,7 +631,9 @@
             if (atBest > 1) ties[i] = 1;
             // Alan 12/12/26 - An ambiguous or N reference base falls back to the distinct-base rule inside the
             // reference's span, exactly as buildVisibleColumnIndexes() does, so the count matches the columns shown.
-            const fallback = !outsideRef && !refIndel && distinct > 1;
+            // Alan 12/17/26 - Not over a reference gap with Show gap differences off (see buildVisibleColumnIndexes).
+            const refGapIgnored = !state.showGapDiffs && !!refCh && (refCh === '-' || refCh === '.') && !outsideRef;
+            const fallback = !outsideRef && !refIndel && !refGapIgnored && distinct > 1;
             const baseVaried = refSeq
                 ? (useRef ? (differsFromRef || conflictsRef) : (refIndel || fallback || conflictsRef))
                 : (distinct > 1 || (distinct === 1 && !!(baseMask(best) & excluded)));

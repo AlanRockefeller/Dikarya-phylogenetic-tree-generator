@@ -1219,8 +1219,11 @@ def _render_job_viewer(job_id, job_name=None):
     # Jobs finished before automatic titles existed get theirs on first view.
     from app.models import Job as _Job
     if isinstance(db_job, _Job) and not db_job.auto_title:
-        from app.services.job_title_service import refresh_auto_title
-        refresh_auto_title(db_job, commit=True)
+        # Through the row lock, like the tree-edit hooks, so an edit landing
+        # meanwhile cannot have its newer title overwritten by this one.
+        from app.services.job_title_service import refresh_auto_title_for
+        refresh_auto_title_for(job_id)
+        db.session.refresh(db_job)
 
     # Fetch job details for display
     job_dir = Config.JOB_DIR / job_id

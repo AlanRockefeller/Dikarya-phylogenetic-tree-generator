@@ -5652,13 +5652,31 @@ def _custom_url_change_counts(response):
     return 200 <= response.status_code < 300 and bool(g.get("custom_url_changed"))
 
 
+def _custom_url_request_is_noop():
+    """Resubmitting the tree's current name exactly changes nothing and is
+    answered even at the hourly limit (the limiter checks before the route)."""
+    if request.method != 'PUT':
+        return False
+    try:
+        data = request.get_json(silent=True) or {}
+        name = data.get("name") if isinstance(data, dict) else None
+        job_id = (request.view_args or {}).get("job_id")
+        if not isinstance(name, str) or not job_id or not validate_job_id(job_id):
+            return False
+        from app.services.job_name_service import current_name
+        return current_name(job_id) == name.strip()
+    except Exception:
+        return False
+
+
 @bp.route('/job/<job_id>/custom-url', methods=['PUT', 'DELETE'])
 @limiter.limit("30 per minute")
 # The job_name rows cannot count changes on their own: alternating between two
 # names reuses the same two rows, so their timestamps undercount. This counter
 # sees every change; the row count in job_name_service stays as a backstop.
 @limiter.limit(f"{JOB_NAME_MAX_CHANGES_PER_HOUR} per hour", key_func=_custom_url_rate_key,
-               deduct_when=_custom_url_change_counts)
+               deduct_when=_custom_url_change_counts,
+               exempt_when=_custom_url_request_is_noop)
 def set_custom_url(job_id):
     """Claim (PUT {name}) or remove (DELETE) the tree's custom URL.
 

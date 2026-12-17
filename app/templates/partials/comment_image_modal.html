@@ -147,7 +147,9 @@
             };
             img.onerror = () => { if (seq === state.seq) statusEl.textContent = 'The image could not be loaded.'; };
             img.src = data.image_url;
+            // A format picked while loading is kept, but still needs drawing now that the data is here.
             if (!state.siteChosen) setSite(preferredSite(data, site));
+            else render();
         } catch (err) {
             if (seq === state.seq) statusEl.textContent = 'Could not draw the tree: ' + (err && err.message ? err.message : err);
         }
