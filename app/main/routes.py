@@ -267,6 +267,13 @@ def quick_vs_thorough():
     return render_template('quick_vs_thorough.html')
 
 
+@bp.route('/help/trimming')
+def trimming_help():
+    # The 2026-12-17 measurement of what the default trimming removes, and a
+    # rebuild of the 42 worst-hit jobs with and without trimAl's gap filter.
+    return render_template('trimming_help.html')
+
+
 @bp.route('/workbench')
 def workbench():
     # Landing page for the Workbench section: one card per tool (from
@@ -316,6 +323,7 @@ SITEMAP_ENDPOINTS = (
     ('main.sequence_entry', 'weekly', '0.9'),
     ('main.inat_finder', 'monthly', '0.7'),
     ('main.help_page', 'monthly', '0.7'),
+    ('main.trimming_help', 'monthly', '0.5'),
     ('main.whats_new', 'weekly', '0.7'),
     ('main.voucher_labels', 'monthly', '0.5'),
     ('main.todo', 'monthly', '0.4'),
