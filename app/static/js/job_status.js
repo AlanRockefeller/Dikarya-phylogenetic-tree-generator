@@ -683,9 +683,18 @@ class JobStatusClient {
         }
     }
 
-    updateCurrentStep(name, detail, status) {
+    // Swap only the card's state class. Assigning className here used to wipe the
+    // template's padding, background, rounding and shadow, leaving the text against
+    // the left border and the status dot overlapping it.
+    setCurrentStepState(status) {
         const card = this.elements.currentStepCard;
-        card.className = `current-step-card ${status}`;
+        card.classList.remove('running', 'queued', 'pending', 'completed', 'failed', 'cancelled');
+        if (status) card.classList.add(status);
+        return card;
+    }
+
+    updateCurrentStep(name, detail, status) {
+        const card = this.setCurrentStepState(status);
         card.style.display = 'block';
 
         this.elements.currentStepName.textContent = name;
@@ -693,8 +702,7 @@ class JobStatusClient {
     }
 
     updateCurrentStepFailed(event) {
-        const card = this.elements.currentStepCard;
-        card.className = 'current-step-card failed';
+        const card = this.setCurrentStepState('failed');
 
         this.elements.currentStepName.textContent = `${event.step} Failed`;
         this.elements.currentStepDetail.textContent = event.error;
@@ -979,8 +987,7 @@ class JobStatusClient {
         }
 
         // Update current step card
-        const card = this.elements.currentStepCard;
-        card.className = 'current-step-card completed';
+        const card = this.setCurrentStepState('completed');
         this.elements.currentStepName.textContent = 'Pipeline Complete';
         this.elements.currentStepDetail.textContent = 'Ready to view results';
         // Alan 11/18/26 - A visitor returning to a finished job is not redirected, and the

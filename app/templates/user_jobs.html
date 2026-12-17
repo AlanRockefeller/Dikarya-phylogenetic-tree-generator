@@ -128,7 +128,8 @@
                         <td class="px-6 py-4 text-sm text-gray-600 dark:text-gray-300">
                             {{ job.created_at.strftime('%b %d, %H:%M') }}
                         </td>
-                        <td class="px-6 py-4 text-right space-x-2">
+                        <td class="px-6 py-4 text-right">
+                            <div class="flex flex-nowrap items-center justify-end gap-2 whitespace-nowrap">
                             <a href="{{ url_for('main.job_status', job_id=job.id) }}" class="inline-flex items-center px-3 py-1.5 border border-journal-green text-xs font-medium rounded-lg 
                                       text-journal-green bg-white hover:bg-journal-green hover:text-white 
                                       dark:border-gray-500 dark:text-gray-300 dark:bg-transparent dark:hover:bg-gray-700
@@ -143,7 +144,10 @@
                                 <i class="fas fa-tree mr-1.5"></i> View Tree
                             </a>
                             {% else %}
-                            <span class="inline-block w-[95px]"></span> <!-- Spacer to keep alignment -->
+                            <!-- Invisible twin of View Tree, so Protect lines up on every row -->
+                            <span aria-hidden="true" class="invisible inline-flex items-center px-3 py-1.5 border border-transparent text-xs font-medium rounded-lg">
+                                <i class="fas fa-tree mr-1.5"></i> View Tree
+                            </span>
                             {% endif %}
 
                             <form action="{{ url_for('user.toggle_job_protection', job_id=job.id) }}" method="POST" class="inline">
@@ -154,6 +158,7 @@
                                     <i class="fas {{ 'fa-lock' if job.protected else 'fa-lock-open' }} mr-1.5"></i>{{ 'Protected' if job.protected else 'Protect' }}
                                 </button>
                             </form>
+                            </div>
                         </td>
                     </tr>
                     {% endfor %}
