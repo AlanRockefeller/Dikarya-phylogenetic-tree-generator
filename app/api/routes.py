@@ -30,6 +30,7 @@ from app.services.fasta_utils import (
     refseq_underscore_suggestion,
 )
 from app.services.tree_parameter_validation import (
+    capped_preset_label,
     normalize_inherited_iqtree_ufboot_count,
     quick_tree_length_error,
     submitted_tree_count_error,
@@ -4192,6 +4193,12 @@ def create_job():
             "input_warnings": job_params.get("input_warnings") or [],
         }
     )
+
+    if capped_preset_label(data) == "Thorough Tree":
+        # Thorough Tree's parameters equal the advanced form's IQ-TREE
+        # defaults, so only the submission marker says which button ran it.
+        # Read by /user/jobs to label the job "IQTREE THOROUGH".
+        job_record.metrics["thorough_tree"] = True
 
     if current_user.is_authenticated:
         job_record.user_id = current_user.id

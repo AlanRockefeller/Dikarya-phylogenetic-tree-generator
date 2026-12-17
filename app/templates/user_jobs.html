@@ -103,7 +103,7 @@
                         <td class="px-6 py-4 text-sm text-gray-600 dark:text-gray-300">
                             {% if job.metrics and job.metrics.get('tree_method') %}
                             <span class="font-medium text-journal-dark dark:text-gray-200">
-                                {{ job.metrics.get('tree_method')|upper }}
+                                {% if job.metrics.get('thorough_tree') %}IQTREE THOROUGH{% else %}{{ job.metrics.get('tree_method')|replace('_', ' ')|upper }}{% endif %}
                             </span>
                             {% else %}
                             {{ job.input_type|title }}
@@ -126,7 +126,7 @@
                         </td>
 
                         <td class="px-6 py-4 text-sm text-gray-600 dark:text-gray-300">
-                            {{ job.created_at.strftime('%b %d, %H:%M') }}
+                            {{ job.created_at.strftime('%b %d %Y %H:%M') }}
                         </td>
                         <td class="px-6 py-4 text-right space-x-2">
                             <a href="{{ url_for('main.job_status', job_id=job.id) }}" class="inline-flex items-center px-3 py-1.5 border border-journal-green text-xs font-medium rounded-lg 
