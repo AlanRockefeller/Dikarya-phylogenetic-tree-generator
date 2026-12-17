@@ -143,11 +143,6 @@
                                       shadow-sm hover:shadow transition-colors duration-200">
                                 <i class="fas fa-tree mr-1.5"></i> View Tree
                             </a>
-                            {% else %}
-                            <!-- Invisible twin of View Tree, so Protect lines up on every row -->
-                            <span aria-hidden="true" class="invisible inline-flex items-center px-3 py-1.5 border border-transparent text-xs font-medium rounded-lg">
-                                <i class="fas fa-tree mr-1.5"></i> View Tree
-                            </span>
                             {% endif %}
 
                             <form action="{{ url_for('user.toggle_job_protection', job_id=job.id) }}" method="POST" class="inline">
