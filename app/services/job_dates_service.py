@@ -66,6 +66,33 @@ def iso_utc(value: Optional[datetime]) -> Optional[str]:
     return value.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def relative_age(value: Optional[datetime], now: Optional[datetime] = None) -> str:
+    """A short "how long ago" label, like "just now", "5m ago", "3h ago", "2d ago".
+
+    Older than a week it falls back to a date ("Dec 3", or "Dec 3, 2025" in an
+    earlier year), since "41d ago" is harder to place than the date itself.
+    Naive datetimes are taken as UTC, as the models store them.
+    """
+    if value is None:
+        return ""
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    seconds = (now - value).total_seconds()
+    if seconds < 60:
+        return "just now"
+    if seconds < 3600:
+        return f"{int(seconds // 60)}m ago"
+    if seconds < 86400:
+        return f"{int(seconds // 3600)}h ago"
+    if seconds < 7 * 86400:
+        return f"{int(seconds // 86400)}d ago"
+    label = f"{value.strftime('%b')} {value.day}"
+    return label if value.year == now.year else f"{label}, {value.year}"
+
+
 def normalize_searched_at(value) -> str:
     """The stored form of a browser-supplied search time ('' when unusable)."""
     parsed = parse_timestamp(value)
