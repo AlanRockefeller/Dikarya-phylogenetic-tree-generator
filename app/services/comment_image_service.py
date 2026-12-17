@@ -35,6 +35,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+from app.services.log_context import sanitize_log_text
 from app.services.security_utils import validate_safe_file_path
 from app.services.social_preview_service import (
     BG, BRANCH, DARK, FOCAL, FOCAL_BAND, GOLD, LABEL, MAX_NEWICK_BYTES, MUTED, RULE,
@@ -708,7 +709,8 @@ def ensure_comment_image(job_dir: Path, focal_name: Optional[str] = None) -> Com
             except Exception:
                 pass
         logger.info("event=comment_image.created key=%s tips=%d of=%d focal=%s",
-                    key, model.shown, model.total, model.focal_name or "-")
+                    key, model.shown, model.total,
+                    sanitize_log_text(model.focal_name or "-"))
     return CommentImage(key=key, width=width, height=height, focal_name=model.focal_name,
                         shown=model.shown, total=model.total, method_name=model.method_name,
                         support_name=model.support_name)
