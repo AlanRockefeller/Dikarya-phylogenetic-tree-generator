@@ -4,11 +4,11 @@
 {% block description %}We rebuilt 60 real Dikarya trees both ways. The thorough search scores slightly better, but the groups you would rely on almost never change. See the evidence and compare the trees yourself.{% endblock %}
 
 {% block head %}
-<link rel="stylesheet" href="{{ url_for('static', filename='css/tree_compare_demo.css') }}?v=2">
+<link rel="stylesheet" href="{{ url_for('static', filename='css/tree_compare_demo.css') }}?v=3">
 <style>
     .qvt-page section[id] { scroll-margin-top: 6rem; }
     .qvt-page.qvt-copy p + p { margin-top: .85rem; }
-    .qvt-page.qvt-copy a { color: #9a7a33; font-weight: 600; text-decoration: underline; text-underline-offset: 3px; }
+    .qvt-page.qvt-copy a { color: #7a5f1a; font-weight: 600; text-decoration: underline; text-underline-offset: 3px; }
     .dark .qvt-page.qvt-copy a { color: var(--journal-gold-light); }
     .qvt-page table { border-collapse: collapse; width: 100%; font-size: .92rem; }
     .qvt-page th, .qvt-page td { padding: .55rem .7rem; border-bottom: 1px solid rgb(229 231 235); text-align: left; vertical-align: top; }
@@ -238,11 +238,11 @@
 {% endblock %}
 
 {% block scripts %}
-<script src="{{ url_for('static', filename='js/tree_compare_demo.js') }}?v=2"></script>
+<script src="{{ url_for('static', filename='js/tree_compare_demo.js') }}?v=3"></script>
 <script>
     (function () {
         const mountPoint = document.getElementById('qvt-demo');
-        fetch("{{ url_for('static', filename='data/quick_vs_thorough_examples.json') }}?v=1")
+        fetch("{{ url_for('static', filename='data/quick_vs_thorough_examples.json') }}?v=2")
             .then((r) => { if (!r.ok) throw new Error(r.status); return r.json(); })
             .then((data) => window.TreeCompareDemo.mount(mountPoint, data, { autoplay: true }))
             .catch(() => {

@@ -5634,8 +5634,31 @@ def check_custom_url(job_id):
     return jsonify({"status": "ok", **verdict})
 
 
+from flask_limiter.util import get_remote_address  # noqa: E402
+from app.services.job_name_service import (  # noqa: E402
+    MAX_CHANGES_PER_HOUR as JOB_NAME_MAX_CHANGES_PER_HOUR,
+)
+
+
+def _custom_url_rate_key():
+    """Per signed-in user: the hourly change limit belongs to the person."""
+    if current_user.is_authenticated:
+        return f"custom-url-user:{current_user.id}"
+    return f"custom-url-ip:{get_remote_address()}"
+
+
+def _custom_url_change_counts(response):
+    """Only a claim or removal that changed the tree's URL uses up a change."""
+    return 200 <= response.status_code < 300 and bool(g.get("custom_url_changed"))
+
+
 @bp.route('/job/<job_id>/custom-url', methods=['PUT', 'DELETE'])
 @limiter.limit("30 per minute")
+# The job_name rows cannot count changes on their own: alternating between two
+# names reuses the same two rows, so their timestamps undercount. This counter
+# sees every change; the row count in job_name_service stays as a backstop.
+@limiter.limit(f"{JOB_NAME_MAX_CHANGES_PER_HOUR} per hour", key_func=_custom_url_rate_key,
+               deduct_when=_custom_url_change_counts)
 def set_custom_url(job_id):
     """Claim (PUT {name}) or remove (DELETE) the tree's custom URL.
 
@@ -5644,7 +5667,8 @@ def set_custom_url(job_id):
     db_job, error = _owner_for_custom_url(job_id)
     if error:
         return error
-    from app.services.job_name_service import JobNameError, claim, remove
+    from app.services.job_name_service import JobNameError, claim, current_name, remove
+    before = current_name(db_job.id)
     try:
         if request.method == 'DELETE':
             remove(db_job.id, current_user.id)
@@ -5661,6 +5685,7 @@ def set_custom_url(job_id):
         if exc.status == 429:
             response.headers["Retry-After"] = "600"
         return response
+    g.custom_url_changed = current_name(db_job.id) != before
     return jsonify(_naming_payload(db_job))
 
 
@@ -6297,6 +6322,10 @@ def available_job_downloads(job_id):
 
 
 @bp.route('/job/<job_id>/download/fasta/processed', methods=['GET'])
+# The old name stays as an alias: a page left open across the deploy (Run
+# details, clone, add-and-recompute) still asks for it.
+@bp.route('/job/<job_id>/download/fasta/original', methods=['GET'],
+          endpoint='download_fasta_original')
 def download_fasta_processed(job_id):
     # Check authorization
     _, error_msg, status_code = check_job_access(job_id)

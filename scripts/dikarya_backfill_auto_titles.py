@@ -18,6 +18,7 @@ Usage:
 import argparse
 import importlib.util
 import sys
+import traceback
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -71,6 +72,7 @@ def main() -> int:
             except Exception as exc:
                 counts["failed"] += 1
                 print(f"FAILED {job_id}: {type(exc).__name__}: {exc}", file=sys.stderr)
+                traceback.print_exc(file=sys.stderr)
                 continue
             if not value:
                 counts["no_tree"] += 1
@@ -97,7 +99,8 @@ def main() -> int:
         print(f"jobs={len(ids)} {verb}={counts['written']} unchanged={counts['unchanged']} "
               f"no_tree={counts['no_tree']} failed={counts['failed']} "
               + " ".join(f"{k}={v}" for k, v in sorted(shapes.items())))
-    return 0
+    # Successful batches stay committed; a failed job still fails the run.
+    return 1 if counts["failed"] else 0
 
 
 if __name__ == "__main__":

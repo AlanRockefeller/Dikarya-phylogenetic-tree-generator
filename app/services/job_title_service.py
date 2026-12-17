@@ -224,15 +224,30 @@ def refresh_auto_title(db_job, *, commit: bool = False) -> Optional[str]:
 
 
 def refresh_auto_title_for(job_id: str) -> None:
-    """Load the job and refresh its automatic title (commits). Never raises."""
+    """Load the job and refresh its automatic title (commits). Never raises.
+
+    The row is locked from before the tree is read until the commit, so two
+    overlapping edit hooks run one after the other: the second reads the newer
+    tree, and an older computation can never overwrite a newer title.
+    """
     try:
         from app.extensions import db
         from app.models import Job
-        job = db.session.get(Job, job_id)
+        job = (db.session.query(Job).filter(Job.id == job_id)
+               .with_for_update().one_or_none())
     except Exception:
+        try:
+            db.session.rollback()
+        except Exception:
+            pass
         logger.exception("event=job_title.load_failed job=%s", job_id)
         return
     refresh_auto_title(job, commit=True)
+    # Unchanged titles commit nothing; end the transaction to release the lock.
+    try:
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
 
 
 def display_title(db_job, fallback: Optional[str] = None) -> Optional[str]:

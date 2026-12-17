@@ -350,6 +350,8 @@
             current = { data, Q, T, items, dots, tipEls, quickItem, thoroughItem };
             why.textContent = WHY[data.why] || '';
             renderSide();
+            // Alan 12/17/26 - A rebuild of the same dataset (Branch lengths, resize) keeps the selected group.
+            if (focus) highlightFocus(focus.item);
             draw();
         }
 
@@ -427,6 +429,8 @@
         function stopPlay() {
             playing = false;
             clearTimeout(playTimer);
+            // Alan 12/17/26 - Pause (or a dataset change) also stops a morph in progress.
+            if (anim) { cancelAnimationFrame(anim); anim = null; }
             btnPlay.setAttribute('aria-pressed', 'false');
             btnPlay.textContent = '▶ Animate';
         }
@@ -444,19 +448,33 @@
             playStep();
         }
 
-        function setFocus(item, button) {
-            const same = focus && focus.item === item;
+        function clearFocusHighlight() {
             side.querySelectorAll('.tcd-diffs button').forEach((b) => b.setAttribute('aria-pressed', 'false'));
             current.tipEls.forEach((tp) => tp && tp.text.classList.remove('is-focus'));
             current.items.forEach((it) => it.path.classList.remove('is-focus'));
-            focus = null;
-            if (same) return;
-            focus = { item };
-            button.setAttribute('aria-pressed', 'true');
+        }
+
+        // Alan 12/17/26 - Highlight a group and press its button; build() calls it again after a rebuild.
+        function highlightFocus(item) {
+            clearFocusHighlight();
+            side.querySelectorAll('.tcd-diffs button').forEach((b) => {
+                if (b.dataset.tree === item.tree && Number(b.dataset.node) === item.node) b.setAttribute('aria-pressed', 'true');
+            });
             const tree = item.tree === 'quick' ? current.Q : current.T;
             tree.tips[item.node].forEach((tip) => current.tipEls[tip] && current.tipEls[tip].text.classList.add('is-focus'));
             const map = item.tree === 'quick' ? current.quickItem : current.thoroughItem;
             if (map[item.node]) map[item.node].path.classList.add('is-focus');
+        }
+
+        function setFocus(item) {
+            // Alan 12/17/26 - Each click makes a new object, so compare the group, not the object.
+            const same = focus && focus.item.tree === item.tree && focus.item.node === item.node;
+            clearFocusHighlight();
+            focus = null;
+            if (same) return;
+            focus = { item };
+            highlightFocus(item);
+            const map = item.tree === 'quick' ? current.quickItem : current.thoroughItem;
             stopPlay();
             animateTo(item.tree === 'quick' ? 0 : 1, () => {
                 const it = map[item.node];
@@ -536,7 +554,8 @@
                     const tree = thorough ? T : Q;
                     const other = thorough ? Q : T;
                     const li = h('li');
-                    const b = h('button', { type: 'button', 'aria-pressed': 'false' });
+                    // Alan 12/17/26 - data-tree/data-node let highlightFocus() find this button after a rebuild.
+                    const b = h('button', { type: 'button', 'aria-pressed': 'false', 'data-tree': dfi.tree, 'data-node': dfi.node });
                     b.append(h('span', { class: 'tcd-which' }, `${thorough ? 'Thorough' : 'Quick'} only: `));
                     b.append(document.createTextNode(`${tree.tips[dfi.node].length} sequences, ${supportText(dfi.s, thorough)}`));
                     b.append(h('span', { class: 'tcd-names' }, groupNames(tree, dfi.node, data.labels)));
@@ -545,7 +564,7 @@
                         const vs = other.nodes[v].s;
                         b.append(h('span', { class: 'tcd-names' }, `${thorough ? 'Quick' : 'Thorough'} instead groups ${other.tips[v].length} sequences, ${supportText(vs, !thorough)}`));
                     }
-                    b.addEventListener('click', () => setFocus({ tree: dfi.tree, node: dfi.node }, b));
+                    b.addEventListener('click', () => setFocus({ tree: dfi.tree, node: dfi.node }));
                     li.append(b);
                     list.append(li);
                 });

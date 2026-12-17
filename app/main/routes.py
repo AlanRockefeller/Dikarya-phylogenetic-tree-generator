@@ -1050,10 +1050,11 @@ def job_status(job_id):
     db_job = db.session.get(Job, resolved.job_id)
     if db_job is not None and getattr(db_job, "deleted_at", None) is not None:
         abort(404)
-    return _render_job_status(resolved.job_id, resolved.current_name, db_job)
+    return _render_job_status(resolved.job_id, resolved.current_name, db_job,
+                              details_page=True)
 
 
-def _render_job_status(job_id, job_name, job_record):
+def _render_job_status(job_id, job_name, job_record, details_page=False):
     from app.services.job_name_service import job_path
     from app.services.job_title_service import display_title
     from app.workers.queue import get_job_status
@@ -1071,7 +1072,8 @@ def _render_job_status(job_id, job_name, job_record):
                            status=status_info.get('status', 'unknown'),
                            input_warnings=input_warnings,
                            tree_url=job_path(job_id, job_name or ""),
-                           page_title=display_title(job_record))
+                           page_title=display_title(job_record),
+                           details_page=details_page)
 
 
 # Alan 11/8/26 - /job/<id>/ (trailing slash) answered 404 even for jobs that

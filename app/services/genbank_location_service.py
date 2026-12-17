@@ -488,7 +488,10 @@ def lookup_locations(accessions: List[str], deadline: Optional[float] = None
         # Alan 12/16/26 - A bare form cached by an earlier call only reaches
         # `locations` through bare_answers, which is empty when NCBI had nothing
         # for this version -- so a warm cache missed the fallback a cold one gave.
+        # Not for a version whose own lookup failed: that one is unavailable,
+        # and must be reported so, not answered from another version's cache.
         if (accession not in locations and accession not in answered_versions
+                and accession not in unavailable_set
                 and base != accession and base not in locations):
             cached_bare = _cache_get(base)
             if cached_bare:

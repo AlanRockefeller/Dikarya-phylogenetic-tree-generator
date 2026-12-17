@@ -102,15 +102,23 @@
     const removeBtn = $('tree-naming-remove-url');
     let checkSeq = 0;
     let checkTimer = null;
+    let opener = null;
 
     function open() {
+        // Alan 12/17/26 - Remember the opener so closing gives focus back to it.
+        opener = document.activeElement;
         modal.classList.remove('hidden');
         nameInput.focus();
         nameInput.select();
         if (urlInput && !state.urlTouched) suggestFrom(nameInput.value || state.autoTitle);
         else if (urlInput) checkUrl();
     }
-    function close() { modal.classList.add('hidden'); }
+    function close() {
+        if (modal.classList.contains('hidden')) return;
+        modal.classList.add('hidden');
+        if (opener && typeof opener.focus === 'function' && document.contains(opener)) opener.focus();
+        opener = null;
+    }
     document.querySelectorAll('[data-open-tree-naming]').forEach((b) => b.addEventListener('click', open));
     modal.querySelectorAll('[data-close-tree-naming], [data-backdrop]').forEach((el) => el.addEventListener('click', close));
     modal.addEventListener('keydown', (e) => { if (e.key === 'Escape') close(); });
@@ -200,7 +208,7 @@
 
     async function checkUrl() {
         const value = urlInput.value.trim();
-        if (!value) { showVerdict(null); return; }
+        if (!value) { ++checkSeq; showVerdict(null); return; }
         const data = await check(new URLSearchParams({ name: value }));
         if (data) showVerdict(data);
     }
@@ -223,6 +231,10 @@
     urlInput.addEventListener('input', () => {
         state.urlTouched = true;
         claimBtn.disabled = true;
+        // Alan 12/17/26 - Any edit makes an answer still in flight stale, even
+        // during the debounce, so a late "Available" cannot land beside new text.
+        ++checkSeq;
+        urlStatus.textContent = '';
         schedule(checkUrl);
     });
 
@@ -242,7 +254,7 @@
     });
 
     removeBtn.addEventListener('click', async () => {
-        if (!window.confirm('Remove this custom URL? Links already shared keep working, but the name can never be used again, by this tree or any other.')) return;
+        if (!window.confirm('Remove this custom URL? Links already shared keep working, and the name stays reserved to this tree: no other tree can ever claim it, but you can take it back later.')) return;
         try {
             applyPayload(await send('DELETE', 'custom-url'));
             state.urlTouched = false;

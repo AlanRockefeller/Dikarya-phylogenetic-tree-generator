@@ -146,6 +146,17 @@ def claimed_keys(candidates: Iterable[str]) -> set:
             .filter(JobName.name_key.in_(keys)).all()}
 
 
+def ids_with_names(candidates: Iterable[str]) -> set:
+    """The candidate job ids that hold or once held a custom name."""
+    from app.models import JobName
+    ids = [c for c in candidates if c]
+    if not ids:
+        return set()
+    return {row[0] for row in
+            JobName.query.with_entities(JobName.job_id)
+            .filter(JobName.job_id.in_(ids)).distinct().all()}
+
+
 @dataclass
 class ResolvedJob:
     job_id: str

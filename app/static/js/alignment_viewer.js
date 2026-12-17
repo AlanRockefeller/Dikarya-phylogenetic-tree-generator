@@ -542,7 +542,9 @@
             // Alan 10/5/26 - Against a reference: outside its data span nothing is comparable; an internal
             // reference gap is an indel, so any base in another row there is a difference.
             const outsideRef = !!refSeq && (i < span[0] || i >= span[1]);
-            const refIndel = !!refCh && isGap(refCh) && !outsideRef;
+            // Alan 12/17/26 - Only with Show gap differences on: off, gaps are not counted anywhere (coverage
+            // already excluded them), so a base opposite a reference gap no longer makes the column variable.
+            const refIndel = state.showGapDiffs && !!refCh && isGap(refCh) && !outsideRef;
             if (useRef) firstBase = refBase;
             for (let r = 0; r < rows.length; r++) {
                 const ch = rows[r].sequence[i] || '-';
@@ -611,7 +613,8 @@
                 else counts[c]++;
                 if (useRef && c !== refBase) differsFromRef = true;
             }
-            const refIndel = !!refCh && (refCh === '-' || refCh === '.') && !outsideRef && distinct > 0;
+            // Alan 12/17/26 - Gated on Show gap differences, as in buildVisibleColumnIndexes().
+            const refIndel = state.showGapDiffs && !!refCh && (refCh === '-' || refCh === '.') && !outsideRef && distinct > 0;
             // Alan 12/12/26 - Majority and ties over unambiguous bases only, as computeRowCoverage() counts
             // them: A,A,R,R is an A column, not a tie. A column of only ambiguity codes is unknown (N).
             let best = (distinct > 0 || hasAmbig) ? 'N' : '-';
@@ -869,9 +872,11 @@
         const m = baseMask(up);
         if (!m) return cls;
         const cons = consensusCh.toUpperCase();
+        // Alan 12/17/26 - An internal reference gap marks a base only with Show gap differences on; off, gaps
+        // are not counted, so the cell agrees with the coverage numbers. A tie still marks every plain base.
         if (cons === '*' || isGap(cons)) {
-            // No majority base (tie) or an internal reference gap: a plain base differs, as before.
-            if (isSingleBase(m)) cls += ' is-diff';
+            // No majority base (tie) or an internal reference gap: a plain base differs.
+            if (isSingleBase(m) && (cons === '*' || state.showGapDiffs)) cls += ' is-diff';
             return cls;
         }
         const cm = baseMask(cons);
@@ -1178,6 +1183,8 @@
             // and a tie where as many rows have a gap as a base.
             const g = (!state.baselineIsRef && state.gapProfile) ? state.gapProfile.baseline[i] : GAP_NONE;
             const gapTie = g === GAP_TIE;
+            // Alan 12/17/26 - A gap majority is the baseline: a tie among the minority's bases is not shown as '*'.
+            if (g === GAP_GAP) tied = false;
             if (gapTie) tied = true;
             const ch = tied ? '*' : (g === GAP_GAP ? '-' : (consensus[i] || '-'));
             const span = document.createElement('span');

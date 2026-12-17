@@ -75,6 +75,12 @@
     const notify = (msg, kind) => (typeof window.showStatus === 'function'
         ? window.showStatus(msg, kind) : console.log(msg));
     const state = { site: 'inat', data: null, seq: 0, siteChosen: false };
+    let opener = null;
+    // Alan 12/17/26 - Tab stays inside the dialog while it is open.
+    const FOCUSABLE = 'a[href]:not(.hidden), button:not([disabled]), textarea, input, select, [tabindex]:not([tabindex="-1"])';
+    function focusables() {
+        return Array.from(modal.querySelectorAll(FOCUSABLE)).filter((el) => el.offsetParent !== null);
+    }
 
     function setSite(site) {
         state.site = site === 'mo' ? 'mo' : 'inat';
@@ -108,12 +114,18 @@
     async function open(tipName, site) {
         const seq = ++state.seq;
         state.data = null;
+        // Alan 12/17/26 - A format picked by hand while the image loads must win
+        // over preferredSite() when the answer arrives.
+        state.siteChosen = false;
+        if (modal.classList.contains('hidden')) opener = document.activeElement;
         modal.classList.remove('hidden');
         statusEl.textContent = 'Drawing the tree…';
         statusEl.classList.remove('hidden');
         img.classList.add('hidden');
         img.removeAttribute('src');
         setSite(site || state.site);
+        const current = modal.querySelector('[data-comment-site][aria-checked="true"]');
+        if (current) current.focus();
         const params = new URLSearchParams();
         if (tipName) params.set('tip', tipName);
         try {
@@ -135,7 +147,7 @@
             };
             img.onerror = () => { if (seq === state.seq) statusEl.textContent = 'The image could not be loaded.'; };
             img.src = data.image_url;
-            setSite(preferredSite(data, site));
+            if (!state.siteChosen) setSite(preferredSite(data, site));
         } catch (err) {
             if (seq === state.seq) statusEl.textContent = 'Could not draw the tree: ' + (err && err.message ? err.message : err);
         }
@@ -143,7 +155,17 @@
 
     function close() {
         state.seq++;
+        if (modal.classList.contains('hidden')) return;
         modal.classList.add('hidden');
+        // Alan 12/17/26 - Give focus back to what opened the dialog. The Export menu
+        // that held the opener is closed by then, so fall back to its summary.
+        let back = opener;
+        if (back && back.offsetParent === null) {
+            const menu = back.closest('details');
+            back = menu ? menu.querySelector('summary') : null;
+        }
+        if (back && typeof back.focus === 'function' && document.contains(back)) back.focus();
+        opener = null;
     }
 
     copyBtn.addEventListener('click', async () => {
@@ -158,10 +180,19 @@
         }
     });
     modal.querySelectorAll('[data-comment-site]').forEach((b) =>
-        b.addEventListener('click', () => setSite(b.dataset.commentSite)));
+        b.addEventListener('click', () => { state.siteChosen = true; setSite(b.dataset.commentSite); }));
     modal.querySelectorAll('[data-close-comment-image], [data-backdrop]').forEach((el) =>
         el.addEventListener('click', close));
-    modal.addEventListener('keydown', (e) => { if (e.key === 'Escape') { e.stopPropagation(); close(); } });
+    modal.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') { e.stopPropagation(); close(); return; }
+        if (e.key !== 'Tab') return;
+        const items = focusables();
+        if (!items.length) return;
+        const first = items[0];
+        const last = items[items.length - 1];
+        if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+        else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+    });
 
     const target = $('notice-comment-target');
     document.querySelectorAll('[data-open-comment-image]').forEach((b) => b.addEventListener('click', () => {
@@ -176,13 +207,21 @@
         const key = 'dikarya.commentHintDismissed.' + JOB;
         let dismissed = false;
         try { dismissed = window.localStorage.getItem(key) === '1'; } catch (err) { /* private mode */ }
+        // Alan 12/17/26 - #tree-notices starts hidden when there is no duplicate
+        // notice, so showing this row must unhide it, and dismissing the last
+        // visible row hides it again (as the duplicates notice does).
+        const wrap = $('tree-notices');
         if (!dismissed) {
             target.classList.remove('hidden');
             target.classList.add('flex');
+            if (wrap && wrap.contains(target)) wrap.classList.remove('hidden');
         }
         $('notice-comment-target-dismiss').addEventListener('click', () => {
             target.classList.add('hidden');
             target.classList.remove('flex');
+            if (wrap && !Array.from(wrap.children).some((el) => !el.classList.contains('hidden'))) {
+                wrap.classList.add('hidden');
+            }
             try { window.localStorage.setItem(key, '1'); } catch (err) { /* ignore */ }
         });
     }

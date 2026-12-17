@@ -48,6 +48,19 @@ def upgrade():
 
 
 def downgrade():
+    # Published links depend on job_name, and typed titles live only in
+    # job.title: dropping them would free every name for another tree. Refuse
+    # once anything has been written; export and clear the data by hand first
+    # if a rollback is really meant.
+    bind = op.get_bind()
+    names = bind.execute(sa.text("SELECT COUNT(*) FROM job_name")).scalar() or 0
+    titles = bind.execute(sa.text("SELECT COUNT(*) FROM job WHERE title IS NOT NULL")).scalar() or 0
+    if names or titles:
+        raise RuntimeError(
+            f"Refusing to downgrade e5b1c8d2f7a4: {names} custom URL name row(s) and "
+            f"{titles} typed title(s) exist. Back up job_name and job.title, then "
+            "delete them deliberately before downgrading."
+        )
     op.drop_index('ix_job_name_retired_by', table_name='job_name')
     op.drop_index('ix_job_name_claimed_by', table_name='job_name')
     op.drop_index('ix_job_name_job_id', table_name='job_name')

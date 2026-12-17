@@ -153,10 +153,31 @@ def _cache_key(provider: str, url: str) -> str:
     return f"dikarya:mycomap_blast_dates:{digest}"
 
 
+# The shared queue client has no command timeout (SSE blocks on it). This
+# cache is optional, so a Redis that accepts and then stalls must cost at most
+# a couple of seconds per page, never the request.
+REDIS_COMMAND_TIMEOUT_SECONDS = 2.0
+_redis_clients = {}
+
+
 def _redis():
     try:
-        from app.workers.queue import get_redis_connection
-        return get_redis_connection()
+        import redis
+        from flask import current_app
+        from app.workers.queue import REDIS_CONNECT_TIMEOUT_SECONDS
+
+        url = current_app.config.get("REDIS_URL", "redis://localhost:6379/0")
+        client = _redis_clients.get(url)
+        if client is None:
+            client = redis.from_url(
+                url,
+                socket_connect_timeout=min(REDIS_CONNECT_TIMEOUT_SECONDS,
+                                           REDIS_COMMAND_TIMEOUT_SECONDS),
+                socket_timeout=REDIS_COMMAND_TIMEOUT_SECONDS,
+                retry_on_timeout=False,
+            )
+            _redis_clients[url] = client
+        return client
     except Exception:
         return None
 

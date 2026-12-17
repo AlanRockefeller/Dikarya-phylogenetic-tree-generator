@@ -38,7 +38,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from app.services.security_utils import validate_safe_file_path
 from app.services.social_preview_service import (
     BG, BRANCH, DARK, FOCAL, FOCAL_BAND, GOLD, LABEL, MAX_NEWICK_BYTES, MUTED, RULE,
-    PreviewUnavailable, _Node, _atomic_write, _display_label, _fit_text, _font,
+    PreviewUnavailable, _Node, _display_label, _fit_text, _font,
     _has_branch_lengths, _load_state, _preorder, _resolve_focal_name, _tips_under,
     _tree_file, induced_subtree, parse_newick, select_preview_tips, source_signature,
 )
@@ -636,14 +636,52 @@ class CommentImage:
     support_name: Optional[str]
 
 
+def _publish_once(path: Path, data: bytes) -> bool:
+    """Write ``path`` only if it does not exist yet. False if it already did.
+
+    A published image is frozen: hard-linking a finished temp file into place
+    fails when the name exists, so a concurrent render never replaces bytes a
+    posted comment may already show.
+    """
+    import os
+    import tempfile
+    from app.services.artifact_storage import default_file_mode
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(dir=str(path.parent), prefix=".comment.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        os.chmod(temp_name, default_file_mode())
+        try:
+            os.link(temp_name, path)
+        except FileExistsError:
+            return False
+        return True
+    finally:
+        try:
+            os.unlink(temp_name)
+        except OSError:
+            pass
+
+
 def ensure_comment_image(job_dir: Path, focal_name: Optional[str] = None) -> CommentImage:
     """Draw (once) and store the frozen image; return what the snippet needs.
 
     Raises PreviewUnavailable when the job has no drawable tree and LookupError
     when `focal_name` is not a tip of it.
     """
-    model = build_comment_model(job_dir, focal_name)
-    key = image_key(job_dir, model.focal_name)
+    # The key must name the tree state actually drawn: a tree edit landing
+    # between reading the state and computing the key would file the old
+    # drawing under the new state's key, frozen there for good.
+    for _attempt in range(3):
+        signature_before = source_signature(job_dir)
+        model = build_comment_model(job_dir, focal_name)
+        key = image_key(job_dir, model.focal_name)
+        if source_signature(job_dir) == signature_before:
+            break
+    else:
+        raise PreviewUnavailable("tree changed while drawing")
     if key is None:
         raise PreviewUnavailable("no tree file")
     path = image_path(job_dir, key)
@@ -660,7 +698,15 @@ def ensure_comment_image(job_dir: Path, focal_name: Optional[str] = None) -> Com
             height = 0
     if not height:
         data, width, height = render_comment_png(model)
-        _atomic_write(path, data)
+        if not _publish_once(path, data):
+            # Another request published this key first; its image is the one
+            # comments may already point at, so keep it.
+            try:
+                from PIL import Image
+                with Image.open(path) as existing:
+                    width, height = existing.size
+            except Exception:
+                pass
         logger.info("event=comment_image.created key=%s tips=%d of=%d focal=%s",
                     key, model.shown, model.total, model.focal_name or "-")
     return CommentImage(key=key, width=width, height=height, focal_name=model.focal_name,

@@ -427,7 +427,11 @@ class JobStatusClient {
             const oldStatus = this.lastStatus;
             const isTransition = oldStatus && oldStatus !== job.status;
             const endedAt = job.ended_at ? new Date(job.ended_at) : null;
-            const isRecent = endedAt ? ((Date.now() - endedAt.getTime()) / 1000) < 60 : false;
+            // Alan 12/17/26 - Run details (/job/<x>/status) is opened on purpose to read warnings and
+            // logs, so a job that ended a moment ago must not send it back to the tree. A completion
+            // watched live there still does.
+            const isDetailsPage = document.getElementById('job-status-container')?.dataset.detailsPage === '1';
+            const isRecent = (endedAt && !isDetailsPage) ? ((Date.now() - endedAt.getTime()) / 1000) < 60 : false;
 
             if ((isTransition || isRecent) && !this.isRedirecting) {
                 const targetUrl = this.treeUrl;

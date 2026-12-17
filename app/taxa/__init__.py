@@ -283,7 +283,7 @@ def list_taxon_pages() -> list:
     pages = [p for p in (_read_page(f) for f in folders) if p is not None]
     # Alan 12/16/26 - Forget folders that have been removed.
     present = {f.name for f in folders}
-    for name in [n for n in _cache if n not in present]:
+    for name in [n for n in list(_cache) if n not in present]:
         _cache.pop(name, None)
     pages.sort(key=lambda p: (p.published, p.name), reverse=True)
     return pages

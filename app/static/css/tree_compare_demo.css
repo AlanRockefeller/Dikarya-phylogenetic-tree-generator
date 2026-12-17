@@ -42,6 +42,8 @@
     font: inherit; font-size: 13px; color: var(--tcd-ink); background: var(--tcd-bg);
     border: 1px solid var(--tcd-border); border-radius: .5rem; padding: .35rem .6rem; cursor: pointer;
 }
+.tcd-toolbar label { max-width: 100%; min-width: 0; }
+.tcd-toolbar select { max-width: 100%; min-width: 0; text-overflow: ellipsis; }
 .tcd button:hover { border-color: var(--tcd-ink); }
 .tcd button[aria-pressed="true"] { background: var(--tcd-ink); color: var(--tcd-bg); border-color: var(--tcd-ink); }
 .tcd button:focus-visible, .tcd select:focus-visible, .tcd input:focus-visible { outline: 2px solid var(--tcd-focus); outline-offset: 2px; }
