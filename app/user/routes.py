@@ -40,8 +40,10 @@ def user_jobs():
     cutoff = purge_cutoff()
     for job in deleted_jobs:
         job.days_left = max(0, (job.deleted_at - cutoff).days)
+    from app.services.job_name_service import current_names
     return render_template('user_jobs.html', jobs=jobs, deleted_jobs=deleted_jobs,
-                           grace_days=JOB_DELETE_GRACE_DAYS)
+                           grace_days=JOB_DELETE_GRACE_DAYS,
+                           job_names=current_names(job.id for job in jobs))
 
 
 def _owned_job_or_404(job_id):

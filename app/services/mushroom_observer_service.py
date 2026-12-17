@@ -730,7 +730,7 @@ def create_tree_job(raw_input: str, sequence_id: Any, *, user=None,
         "observation_id": observation_id,
         "sequence_id": candidate["id"],
         "tree_status_url": f"/job/{job_id}",
-        "tree_view_url": f"/job/{job_id}/view",
+        "tree_view_url": f"/job/{job_id}",
         "message": (
             "Tree job queued. Dikarya will create or refresh MycoMap BLAST results, "
             "build the tree, and post the finished tree link as a Mushroom Observer comment."
@@ -1305,13 +1305,37 @@ def _public_tree_url(job_id: str, metrics: Dict[str, Any]) -> Optional[str]:
     try:
         from flask import url_for
 
-        value = url_for("main.job_viewer", job_id=job_id, _external=True)
+        value = url_for("main.job_page", job_id=job_id, _external=True)
     except Exception:
         value = ""
     if value and not value.startswith("/"):
         return value
     base = str(metrics.get("mo_public_base_url") or "").strip().rstrip("/")
-    return f"{base}/job/{job_id}/view" if base else None
+    return f"{base}/job/{job_id}" if base else None
+
+
+def _comment_image_url(job_id: str, tree_url: str) -> Optional[str]:
+    """URL of the frozen comment image around the observation's tip, or None.
+
+    Runs after highlight_source_observation_tip(), so the default focal tip is
+    the observation's own. Best effort: the comment goes out without a picture
+    rather than not at all.
+    """
+    from app.services.log_context import log_degradation
+    try:
+        from app.config import Config
+        from app.services.comment_image_service import ensure_comment_image
+
+        image = ensure_comment_image(Config.JOB_DIR / job_id)
+        base, sep, _ = tree_url.rpartition("/job/")
+        if not sep:
+            return None
+        return f"{base}/job/{job_id}/comment-image/{image.key}.png"
+    except Exception as exc:
+        log_degradation(logger, "mo_comment_image_failed",
+                        "Mushroom Observer comment posted without its tree image",
+                        job_id=job_id, exception=type(exc).__name__)
+        return None
 
 
 def post_completed_tree_comment(job_id: str, metrics: Dict[str, Any]) -> Dict[str, Any]:
@@ -1341,6 +1365,11 @@ def post_completed_tree_comment(job_id: str, metrics: Dict[str, Any]) -> Dict[st
         if not api_key:
             raise MushroomObserverError("MUSHROOM_OBSERVER_API_KEY is not configured.", status=503)
         content = f"Dikarya phylogenetic tree for this observation: {tree_url}"
+        image_url = _comment_image_url(job_id, tree_url)
+        if image_url:
+            # Textile: the frozen picture of the tree, linked to it. The plain
+            # link stays below for readers whose app shows no images.
+            content = f"\"!{image_url}!\":{tree_url}\n\n{content}"
         mycomap_blast_url = str(metrics.get("mycomap_blast_url") or "").strip()
         if mycomap_blast_url:
             content += f"\n\nMycoMap BLAST results: {mycomap_blast_url}"

@@ -352,7 +352,7 @@ def test_robots_lets_link_preview_bots_read_tree_pages():
     group = robots.split("User-agent: Twitterbot", 1)[1].split("\n\n", 1)[0]
     for agent in ("facebookexternalhit", "Discordbot"):
         assert f"User-agent: {agent}" in group
-    assert "Allow: /job/*/view" in group
+    assert "Allow: /job/\n" in group
     assert "Allow: /job/*/social-preview.png" in group
     assert "Disallow: /api/" in group and "Disallow: /job" in group
 
@@ -378,6 +378,9 @@ def client(tmp_path, monkeypatch):
     saved = limiter.enabled
     app = create_app("development")
     app.config.update(TESTING=True)
+    from app.extensions import db
+    with app.app_context():
+        db.create_all()
     jobs = tmp_path / "jobs"
     jobs.mkdir()
     record = SimpleNamespace(user_id=None, status="completed", metrics={})
@@ -398,7 +401,7 @@ def test_job_page_emits_open_graph_tags(client):
     test_client, jobs = client
     names = pleurotus_names(40) + ["KM9 Lentinus tigrinus"]
     make_job(jobs, "q0xa", balanced(names), {"sequence_of_interest": names[2]})
-    html = test_client.get("/job/q0xa/view").get_data(as_text=True)
+    html = test_client.get("/job/q0xa").get_data(as_text=True)
 
     title = "Pleurotus phylogenetic tree — Dikarya"
     assert f"<title>{title}</title>" in html
@@ -408,7 +411,7 @@ def test_job_page_emits_open_graph_tags(client):
     assert _meta(html, "property", "og:title") == title
     assert _meta(html, "property", "og:description") == DESCRIPTION
     assert _meta(html, "property", "og:url").startswith("https://")
-    assert _meta(html, "property", "og:url").endswith("/job/q0xa/view")
+    assert _meta(html, "property", "og:url").endswith("/job/q0xa")
     image = _meta(html, "property", "og:image")
     assert re.match(r"^https://[^/]+/job/q0xa/social-preview\.png\?v=[0-9a-f]{16}$", image)
     assert _meta(html, "property", "og:image:width") == "1200"
@@ -449,7 +452,7 @@ def test_preview_endpoint_serves_generic_image_when_no_card(client):
 def test_corrupt_job_page_still_renders_with_generic_card(client):
     test_client, jobs = client
     make_job(jobs, "q0xd", "garbage(((", "{bad json")
-    response = test_client.get("/job/q0xd/view")
+    response = test_client.get("/job/q0xd")
     assert response.status_code == 200
     html = response.get_data(as_text=True)
     assert "<title>Phylogenetic tree — Dikarya</title>" in html
@@ -462,7 +465,7 @@ def test_metadata_failure_does_not_break_page(client):
     test_client, jobs = client
     make_job(jobs, "q0xe", balanced(pleurotus_names(5)))
     with patch.object(sp, "_social_metadata", side_effect=RuntimeError("boom")):
-        response = test_client.get("/job/q0xe/view")
+        response = test_client.get("/job/q0xe")
     assert response.status_code == 200
     assert "<title>Phylogenetic tree — Dikarya</title>" in response.get_data(as_text=True)
 
@@ -472,3 +475,49 @@ def test_preview_endpoint_hides_inaccessible_job(client, monkeypatch):
     monkeypatch.setattr("app.main.routes.check_job_access",
                         lambda job_id, mode="view": (None, "Job not found", 404))
     assert test_client.get("/job/zzzz/social-preview.png").status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# /job/<x>/tree.newick: the tree as plain text, for readers that run no JS
+# ---------------------------------------------------------------------------
+
+def test_tree_newick_is_inline_plain_text_with_renames(client):
+    test_client, jobs = client
+    names = pleurotus_names(4)
+    make_job(jobs, "q0xn", balanced(names), {"renames": {names[1]: "Renamed tip"}},
+             pruned=True)
+    response = test_client.get("/job/q0xn/tree.newick")
+    assert response.status_code == 200
+    assert response.mimetype == "text/plain"
+    assert response.headers["Content-Disposition"].startswith("inline")
+    text = response.get_data(as_text=True)
+    assert "'Renamed tip':0.01" in text and names[1] not in text
+    assert f"'{names[0]}':0.01" in text  # untouched labels and lengths stay as stored
+
+
+def test_tree_newick_without_a_tree_is_a_plain_404(client):
+    test_client, jobs = client
+    (jobs / "q0xm").mkdir()
+    response = test_client.get("/job/q0xm/tree.newick")
+    assert response.status_code == 404
+    assert response.mimetype == "text/plain"
+
+
+def test_viewer_links_the_plain_text_tree_without_javascript(client):
+    test_client, jobs = client
+    make_job(jobs, "q0xo", balanced(pleurotus_names(4)))
+    html = test_client.get("/job/q0xo").get_data(as_text=True)
+    assert re.search(r'<link rel="alternate" type="text/plain"[^>]*href="https://[^"]+/job/q0xo/tree\.newick"', html)
+    assert re.search(r'id="newick-plain-text-link" href="https://[^"]+/job/q0xo/tree\.newick"', html)
+    # The menu's server downloads work before the controller runs.
+    assert 'id="newick-link-original" href="/api/job/q0xo/download/tree/newick/original"' in html
+    assert 'id="nexus-link" href="/api/job/q0xo/download/tree/nexus"' in html
+
+
+def test_robots_lets_assistants_user_fetchers_read_tree_pages():
+    robots = (REPO / "app" / "static" / "robots.txt").read_text()
+    group = robots.split("User-agent: Twitterbot", 1)[1].split("\n\n", 1)[0]
+    for agent in ("ChatGPT-User", "Claude-User", "Perplexity-User"):
+        assert f"User-agent: {agent}" in group
+    for crawler in ("GPTBot", "ClaudeBot"):
+        assert crawler not in group

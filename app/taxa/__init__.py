@@ -6,7 +6,8 @@ location for /taxa/, so its catch-all proxy sends these requests here. Pages
 are written outside this app (e.g. the Mycena incarnatifolia distribution
 report) and copied into place; no template or database is involved.
 
-Names are restricted to Genus or Genus_species style folder names and files to
+Names are restricted to Genus or Genus_species style folder names, optionally
+with a hyphenated topic suffix (Morchella-ITS), and files to
 a flat allow-list of extensions, so nothing outside taxa/ can be reached.
 
 The index (/taxa), its Atom feed (/taxa/feed.xml) and the sitemap entries are
@@ -28,7 +29,9 @@ from markupsafe import Markup
 
 bp = Blueprint("taxa", __name__)
 
-_NAME = re.compile(r"^[A-Z][a-z]+(?:_[a-z][a-z-]*){0,3}$")
+# Alan 12/16/26 - A page may add a topic suffix after a hyphen, which may be
+# capitalised (Morchella-ITS); still letters and digits only, so no dot or slash.
+_NAME = re.compile(r"^[A-Z][a-z]+(?:_[a-z][a-z-]*){0,3}(?:-[A-Za-z0-9]+){0,3}$")
 _FILE = re.compile(r"^[A-Za-z0-9_-]+\.(?:html|json|css|js|png|jpg|jpeg|webp|svg)$")
 
 # Only the head and the opening of a page are read for the listing.
@@ -108,6 +111,11 @@ class _PageReader(HTMLParser):
         self.handle_starttag(tag, attrs)
         if tag in ("i", "em") and self._in == "h1":
             self.h1.append(("/i", ""))
+        # Alan 12/16/26 - A self-closed <title/>, <h1/> or <p/> has no content
+        # and no end tag: close what it opened, or every later text node is
+        # read into it. Not marked done, so the real one further on still counts.
+        elif tag in ("title", "h1", "p") and self._in == tag:
+            self._in = None
 
     def handle_starttag(self, tag, attrs):
         if tag in ("script", "style"):
@@ -273,6 +281,10 @@ def list_taxon_pages() -> list:
     except OSError:
         return []
     pages = [p for p in (_read_page(f) for f in folders) if p is not None]
+    # Alan 12/16/26 - Forget folders that have been removed.
+    present = {f.name for f in folders}
+    for name in [n for n in _cache if n not in present]:
+        _cache.pop(name, None)
     pages.sort(key=lambda p: (p.published, p.name), reverse=True)
     return pages
 

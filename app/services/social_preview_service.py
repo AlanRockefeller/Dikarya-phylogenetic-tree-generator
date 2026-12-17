@@ -111,15 +111,18 @@ class PreviewUnavailable(Exception):
 # ---------------------------------------------------------------------------
 
 class _Node:
-    __slots__ = ("name", "length", "children", "parent", "source")
+    __slots__ = ("name", "length", "children", "parent", "source", "support")
 
-    def __init__(self, name=None, length=None, parent=None, source=None):
+    def __init__(self, name=None, length=None, parent=None, source=None, support=None):
         self.name = name
         self.length = length
         self.children: List["_Node"] = []
         self.parent = parent
         # On an induced copy, the node of the full tree this tip came from.
         self.source = source
+        # An internal node's label as the builder wrote it (bootstrap, "95.3/100",
+        # a posterior), kept as text; only the comment image draws it.
+        self.support = support
 
 
 def _preorder(root: _Node) -> Iterator[_Node]:
@@ -152,7 +155,14 @@ def parse_newick(text: str) -> _Node:
                 length = None
             if length is not None and (length != length or length < 0):  # NaN / negative
                 length = None
-            sub = _Node(child.name if not child.clades else None, length, parent=node)
+            support = None
+            if child.clades:
+                if child.confidence is not None:
+                    support = str(child.confidence)
+                elif child.name:
+                    support = str(child.name)
+            sub = _Node(child.name if not child.clades else None, length, parent=node,
+                        support=support)
             node.children.append(sub)
             stack.append((child, sub))
     return root
@@ -309,7 +319,7 @@ def induced_subtree(root: _Node, keep: Sequence[_Node]) -> _Node:
                 only.length = (only.length or 0.0) + (node.length or 0.0)
             built[id(node)] = only
         else:
-            copy = _Node(None, node.length)
+            copy = _Node(None, node.length, support=node.support)
             for kid in kids:
                 kid.parent = copy
                 copy.children.append(kid)

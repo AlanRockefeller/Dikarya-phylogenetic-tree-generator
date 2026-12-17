@@ -132,13 +132,32 @@ def _schemas():
                     },
                 },
                 "metrics": {"type": "object"},
+                "title": {
+                    "type": ["string", "null"],
+                    "description": (
+                        "The tree's name: the one its owner typed, else the "
+                        "automatic one (most common genus, or the observation "
+                        "for an iNaturalist / Mushroom Observer tree). Null "
+                        "before a tree exists. Set in the tree viewer."
+                    ),
+                },
+                "custom_url": {
+                    "type": ["string", "null"],
+                    "description": (
+                        "Absolute /job/<name> URL the owner claimed for the "
+                        "tree, or null. Claimed in the tree viewer."
+                    ),
+                },
                 "links": {
                     "type": "object",
                     "properties": {
                         "self": {"type": "string"},
                         "events": {"type": "string"},
                         "files": {"type": "string"},
-                        "view": {"type": "string"},
+                        "view": {
+                            "type": "string",
+                            "description": "The tree's page: custom_url when set, else /job/<id>.",
+                        },
                     },
                 },
             },

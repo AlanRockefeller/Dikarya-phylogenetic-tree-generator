@@ -1388,6 +1388,21 @@
                         (node) => window.DikaryaTipRecords?.showCardForNode(node, { pinned: true }),
                         (node) => Boolean(window.DikaryaTipRecords?.refsForNode(node).length)
                     ]);
+                    // Alan 12/17/26 - A ready-to-paste comment for this tip's own iNaturalist or
+                    // Mushroom Observer observation: a frozen picture of the tree centred on it
+                    // (partials/comment_image_modal.html, comment_image_service.py).
+                    const commentSiteFor = (node) => {
+                        const refs = window.DikaryaTipRecords?.refsForNode(node) || [];
+                        if (refs.some(ref => String(ref).startsWith('inat:'))) return 'inat';
+                        if (refs.some(ref => String(ref).startsWith('mo:'))) return 'mo';
+                        return null;
+                    };
+                    n.menu_items.push([
+                        (node) => (commentSiteFor(node) === 'mo' ? 'Copy MO comment' : 'Copy iNat comment'),
+                        (node) => window.DikaryaCommentImage?.open(
+                            window.DikaryaTipRecords?.originalName(node), commentSiteFor(node)),
+                        (node) => Boolean(window.DikaryaCommentImage && commentSiteFor(node))
+                    ]);
                     // Alan 12/12/26 - Pan the collection-site map to this tip (tree_map_view.js).
                     // Alan 12/12/26 - When the clicked tip is part of a multi-tip selection (e.g. a
                     // clade picked with "All descendant branches"), map the whole selection instead,
@@ -3914,18 +3929,32 @@
             // compact MO token is the voucher: "ON256857 Tricholoma dryophilum MO404856 California
             // US" (job u0px) is GenBank ON256857 of Mushroom Observer 404856, and its MO404856
             // linked to an unrelated GenBank record.
-            if (links.length && this._tipHasGenbankProvenance(node)) {
+            const genbankProvenance = links.length ? this._tipHasGenbankProvenance(node) : false;
+            if (links.length && genbankProvenance) {
                 const separatorsOnly = /^[\s/|,;:()]*$/;
                 let runEnd = 0;
                 let inRun = true;
+                // Alan 12/16/26 - Only the label's FIRST record id is the GenBank record's own
+                // accession. _merge_identifier_into_name() puts a merged Mushroom Observer id right
+                // after it ("ON256857 MO404856 Tricholoma dryophilum"), still inside the opening run,
+                // and that MO404856 is an observation, not a second accession.
+                let isFirst = true;
                 links = links.flatMap(link => {
                     inRun = inRun && separatorsOnly.test(text.slice(runEnd, link.start));
                     if (inRun) runEnd = link.end;
+                    const first = isFirst && inRun;
+                    isFirst = false;
                     const token = text.slice(link.start, link.end);
-                    if (!inRun || !/^MO[0-9]+$/.test(token)) return [link];
+                    if (!first || !/^MO[0-9]+$/.test(token)) return [link];
                     if (!/^MO[0-9]{6}$/.test(token)) return [];
                     return [{ ...link, url: `https://www.ncbi.nlm.nih.gov/nuccore/${token}`, title: `GenBank ${token}` }];
                 });
+            }
+            // Alan 12/16/26 - A bare MycoPortal "MP343708" catalogue number is accession-shaped but
+            // is not one unless the tip came from GenBank (record_accession()'s rule); without this
+            // "MP343708 Galerina PNW12" linked to a patent sequence. A versioned "MP343708.1" stays.
+            if (links.length && !genbankProvenance) {
+                links = links.filter(link => !/^MP[0-9]{5,12}$/.test(text.slice(link.start, link.end)));
             }
             // A MycoMap id still on show (no public number beside it) opens its MycoMap record
             // through the same resolver as the tip menu's "Open sequence in MycoMap". A curator

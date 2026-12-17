@@ -731,6 +731,74 @@ def read_tree_state_readonly(job_dir) -> dict:
         return {}
 
 
+def current_tree_newick_text(job_dir, type_labels: bool = True) -> Optional[str]:
+    """The tree as the viewer shows it, as Newick text, or None if none exists.
+
+    Served inline by ``/job/<x>/tree.newick`` so a script or an AI tool handed
+    a tree link can read the topology without running the viewer. Pruning and
+    rerooting are already in ``tree_pruned.newick``; tip renames live only in
+    ``tree_state.json`` (keyed on the original name) and are applied here, then
+    type status is appended the way the viewer's Current Newick export does
+    (``getNewickString({typeLabels})``: looked up by the original name, appended
+    to the displayed one). Labels are edited as text, so branch lengths and
+    support values stay byte for byte as written. Read-only: never creates the
+    pruned tree or the state.
+    """
+    from app.services.artifact_storage import artifact_exists, open_artifact
+
+    job_dir = Path(job_dir)
+    source = None
+    for name in ("tree_pruned.newick", "tree_original.newick"):
+        candidate = job_dir / "tree" / name
+        if artifact_exists(candidate) and not candidate.is_symlink():
+            source = candidate
+            break
+    if source is None:
+        return None
+    with open_artifact(source, "rt", encoding="utf-8") as handle:
+        text = handle.read()
+    if not text.strip():
+        return None
+
+    state = read_tree_state_readonly(job_dir)
+    renames = {
+        str(original): str(renamed).strip()
+        for original, renamed in (state.get("renames") or {}).items()
+        if str(renamed or "").strip() and str(renamed).strip() != str(original)
+    }
+    job_types = None
+    if type_labels:
+        try:
+            from app.services.type_specimen_service import (
+                job_sequence_metadata,
+                type_specimens_for_job,
+            )
+            job_types = type_specimens_for_job(job_dir, job_sequence_metadata(job_dir))
+            if not job_types.get("records"):
+                job_types = None
+        except Exception as exc:
+            logger.warning("Type status unavailable for %s: %s", job_dir.name, exc)
+            job_types = None
+    if not renames and job_types is None:
+        return text
+
+    def relabel(name):
+        label = renames.get(name, name)
+        if job_types is not None:
+            from app.services.type_specimen_service import append_type_status, resolve_tip
+            info = resolve_tip(name, job_types)
+            if info:
+                label = append_type_status(label, info)
+        return label if label != name else None
+
+    relabelled = relabel_newick_text(text, relabel)
+    if relabelled is None:
+        # Served with the stored labels rather than not at all.
+        logger.warning("event=tree.current_newick_relabel_unmatched job=%s", job_dir.name)
+        return text
+    return relabelled
+
+
 def job_tree_is_rooted(tree, state: Optional[dict] = None) -> bool:
     """Whether a job's tree is rooted, for the NEXUS ``[&R]``/``[&U]`` flag.
 

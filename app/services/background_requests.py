@@ -103,9 +103,30 @@ def ensure_session_owner():
     _session_owner(create=True)
 
 
+# Alan 12/16/26 - get_redis_connection() has no socket_timeout (SSE pubsub
+# blocks on it) and builds a new pool per call. Every command here is a short
+# SET/GET/EVAL, and abandon_unfinished() runs inside Gunicorn's worker_exit, so
+# a Redis that accepts and then stalls must cost seconds, not the shutdown.
+REDIS_COMMAND_TIMEOUT_SECONDS = 3.0
+_clients = {}
+_clients_lock = threading.Lock()
+
+
 def _redis():
-    from app.workers.queue import get_redis_connection
-    return get_redis_connection()
+    import redis
+    from app.workers.queue import REDIS_CONNECT_TIMEOUT_SECONDS
+
+    url = current_app.config.get("REDIS_URL", "redis://localhost:6379/0")
+    with _clients_lock:
+        client = _clients.get(url)
+        if client is None:
+            client = redis.from_url(
+                url,
+                socket_connect_timeout=REDIS_CONNECT_TIMEOUT_SECONDS,
+                socket_timeout=REDIS_COMMAND_TIMEOUT_SECONDS,
+            )
+            _clients[url] = client
+    return client
 
 
 def start(kind, handler, *args):

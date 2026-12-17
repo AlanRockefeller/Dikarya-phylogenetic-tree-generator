@@ -339,7 +339,7 @@ def main():
         return 2
 
     results = []
-    view_url = f"{args.base_url.rstrip('/')}/job/{args.job}/view"
+    view_url = f"{args.base_url.rstrip('/')}/job/{args.job}"
 
     # --- 1. The page itself.
     try:

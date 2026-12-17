@@ -1,0 +1,110 @@
+/* Alan 12/16/26 - Quick Tree vs Thorough Tree morph viewer (tree_compare_demo.js).
+   Plain CSS so the same file works on the Dikarya page and in a standalone copy.
+   Dark mode follows both .dark (Tailwind) and [data-theme="dark"]. */
+.tcd {
+    --tcd-bg: #ffffff;
+    --tcd-panel: #f7f6f2;
+    --tcd-border: #ddd8cc;
+    --tcd-ink: #1f2a24;
+    --tcd-muted: #5f6b63;
+    --tcd-branch: #33413a;
+    --tcd-conflict: #d1352b;
+    --tcd-unresolved: #9aa39d;
+    --tcd-moved: #b45f06;
+    --tcd-soi: #1f6fb4;
+    --tcd-strong: #1d7a4a;
+    --tcd-focus: #7c3aed;
+    color: var(--tcd-ink);
+    font-size: 14px;
+}
+.dark .tcd, [data-theme="dark"] .tcd {
+    --tcd-bg: #16201b;
+    --tcd-panel: #1c2a23;
+    --tcd-border: #2f4338;
+    --tcd-ink: #e7ece8;
+    --tcd-muted: #a6b3ab;
+    --tcd-branch: #cfd8d2;
+    --tcd-conflict: #ff6b5e;
+    --tcd-unresolved: #6f7c75;
+    --tcd-moved: #f0a548;
+    --tcd-soi: #6cb2ff;
+    --tcd-strong: #4fd18b;
+    --tcd-focus: #b794ff;
+}
+.tcd * { box-sizing: border-box; }
+.tcd-toolbar {
+    display: flex; flex-wrap: wrap; gap: .5rem .75rem; align-items: center;
+    padding: .75rem; border: 1px solid var(--tcd-border); border-bottom: 0;
+    border-radius: .75rem .75rem 0 0; background: var(--tcd-panel);
+}
+.tcd-toolbar label { font-size: 13px; color: var(--tcd-muted); display: inline-flex; gap: .35rem; align-items: center; }
+.tcd select, .tcd button {
+    font: inherit; font-size: 13px; color: var(--tcd-ink); background: var(--tcd-bg);
+    border: 1px solid var(--tcd-border); border-radius: .5rem; padding: .35rem .6rem; cursor: pointer;
+}
+.tcd button:hover { border-color: var(--tcd-ink); }
+.tcd button[aria-pressed="true"] { background: var(--tcd-ink); color: var(--tcd-bg); border-color: var(--tcd-ink); }
+.tcd button:focus-visible, .tcd select:focus-visible, .tcd input:focus-visible { outline: 2px solid var(--tcd-focus); outline-offset: 2px; }
+.tcd-slider { display: inline-flex; align-items: center; gap: .4rem; font-size: 12px; color: var(--tcd-muted); }
+.tcd-slider input { width: 9rem; accent-color: var(--tcd-ink); }
+.tcd-spacer { flex: 1 1 auto; }
+.tcd-body {
+    display: grid; grid-template-columns: minmax(0, 1fr) 20rem;
+    border: 1px solid var(--tcd-border); border-radius: 0 0 .75rem .75rem; background: var(--tcd-bg);
+}
+@media (max-width: 900px) { .tcd-body { grid-template-columns: minmax(0, 1fr); } }
+.tcd-stage { position: relative; min-width: 0; border-right: 1px solid var(--tcd-border); }
+@media (max-width: 900px) { .tcd-stage { border-right: 0; border-bottom: 1px solid var(--tcd-border); } }
+.tcd-state {
+    position: sticky; top: 0; z-index: 2; display: flex; align-items: baseline; gap: .6rem; flex-wrap: wrap;
+    padding: .55rem .9rem; background: color-mix(in srgb, var(--tcd-bg) 92%, transparent);
+    border-bottom: 1px solid var(--tcd-border); backdrop-filter: blur(3px);
+}
+.tcd-state strong { font-size: 15px; }
+.tcd-state span { font-size: 12px; color: var(--tcd-muted); }
+.tcd-scroll { max-height: 72vh; overflow: auto; }
+.tcd svg { display: block; }
+.tcd svg text { font-family: ui-sans-serif, system-ui, sans-serif; fill: var(--tcd-ink); }
+.tcd-edge { fill: none; stroke: var(--tcd-branch); stroke-width: 1.3; }
+.tcd-edge.is-conflict { stroke: var(--tcd-conflict); stroke-width: 2.2; }
+.tcd-edge.is-unresolved { stroke: var(--tcd-unresolved); stroke-dasharray: 3 3; }
+.tcd.no-highlight .tcd-edge.is-conflict { stroke: var(--tcd-branch); stroke-width: 1.3; }
+.tcd.no-highlight .tcd-edge.is-unresolved { stroke: var(--tcd-branch); stroke-dasharray: none; }
+.tcd-break { fill: none; stroke: var(--tcd-ink); stroke-width: 1.6; }
+.tcd-edge.is-focus { stroke: var(--tcd-focus) !important; stroke-width: 3 !important; stroke-dasharray: none !important; }
+.tcd-tip { font-size: 11px; }
+.tcd-tip.st-1 { fill: var(--tcd-moved); }
+.tcd-tip.st-2 { fill: var(--tcd-conflict); font-weight: 600; }
+.tcd.no-highlight .tcd-tip.st-1, .tcd.no-highlight .tcd-tip.st-2 { fill: var(--tcd-ink); font-weight: 400; }
+.tcd-tip.is-soi { fill: var(--tcd-soi) !important; font-weight: 700; }
+.tcd-tip.is-focus { fill: var(--tcd-focus) !important; font-weight: 700; }
+.tcd-dot { stroke: var(--tcd-strong); stroke-width: 1.4; }
+.tcd-dot.is-strong { fill: var(--tcd-strong); }
+.tcd-dot.is-moderate { fill: var(--tcd-bg); }
+.tcd-sup { font-size: 9px; fill: var(--tcd-muted) !important; }
+.tcd-scale line { stroke: var(--tcd-muted); }
+.tcd-scale text { font-size: 10px; fill: var(--tcd-muted) !important; }
+.tcd-side { padding: .9rem; font-size: 13px; overflow: auto; max-height: calc(72vh + 2.6rem); }
+.tcd-side h4 { margin: 0 0 .4rem; font-size: 12px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: var(--tcd-muted); }
+.tcd-side section + section { margin-top: 1.1rem; }
+.tcd-stats { display: grid; grid-template-columns: auto auto; gap: .25rem .75rem; margin: 0; }
+.tcd-stats dt { color: var(--tcd-muted); }
+.tcd-stats dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; font-weight: 600; }
+.tcd-legend { list-style: none; margin: 0; padding: 0; display: grid; gap: .35rem; }
+.tcd-legend li { display: flex; gap: .5rem; align-items: center; color: var(--tcd-muted); }
+.tcd-legend svg { flex: none; }
+.tcd-legend .tcd-tip { font-size: 13px; }
+.tcd-diffs { list-style: none; margin: 0; padding: 0; display: grid; gap: .4rem; }
+.tcd-diffs button {
+    width: 100%; text-align: left; line-height: 1.35; padding: .45rem .55rem; border-radius: .5rem;
+    border: 1px solid var(--tcd-border); background: var(--tcd-panel);
+}
+.tcd-diffs button[aria-pressed="true"] { border-color: var(--tcd-focus); background: var(--tcd-panel); color: var(--tcd-ink); box-shadow: inset 3px 0 0 var(--tcd-focus); }
+.tcd-diffs .tcd-which { font-weight: 700; }
+.tcd-diffs .tcd-names { display: block; margin-top: .15rem; color: var(--tcd-muted); font-size: 12px; }
+.tcd-note { color: var(--tcd-muted); font-size: 12px; margin-top: .4rem; }
+.tcd-why { font-size: 13px; color: var(--tcd-muted); padding: .55rem .9rem 0; }
+.tcd-downloads { display: flex; flex-wrap: wrap; gap: .4rem; }
+.tcd-downloads a { font-size: 13px; color: var(--tcd-ink); border: 1px solid var(--tcd-border); border-radius: .5rem; padding: .35rem .6rem; text-decoration: none; }
+.tcd-downloads a:hover { border-color: var(--tcd-ink); }
+@media (prefers-reduced-motion: reduce) { .tcd-state { backdrop-filter: none; } }

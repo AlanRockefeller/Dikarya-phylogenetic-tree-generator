@@ -2273,3 +2273,20 @@ def tools_inaturalist_tree():
         db.session.rollback()
         return server_error(e, where="tools_inaturalist_tree",
                             write_may_have_committed=submitting)
+
+
+# A v1 prune or rename can change the tree's most common genus, which is its
+# automatic title (job_title_service); keep it current like the viewer's edits.
+@bp.after_request
+def _refresh_auto_title_after_v1_tree_edit(response):
+    try:
+        if (request.method == "POST" and 200 <= response.status_code < 300
+                and request.endpoint in ("api_v1.prune_tree_v1", "api_v1.rename_tip_v1")):
+            job_id = (request.view_args or {}).get("job_id")
+            from app.services.security_utils import validate_job_id as _valid
+            if job_id and _valid(job_id):
+                from app.services.job_title_service import refresh_auto_title_for
+                refresh_auto_title_for(job_id)
+    except Exception:
+        logger.exception("event=job_title.after_edit_failed")
+    return response

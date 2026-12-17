@@ -4610,7 +4610,7 @@ def create_job_from_inat_observation(raw_input: str, user=None,
         "observation_id": observation_id,
         "mycomap_blast_url": None,
         "tree_status_url": f"/job/{job_id}",
-        "tree_view_url": f"/job/{job_id}/view",
+        "tree_view_url": f"/job/{job_id}",
         "inat_added_its_sequence": None,
         "mycomap_local_blast_rebuilt": False,
         "mycomap_ncbi_blast_rebuilt": False,
@@ -4801,10 +4801,21 @@ def create_jobs_from_inat_scope(raw_input: str, resolved_type: str, user=None,
             "again once these trees have finished; observations that already "
             "have a tree are skipped."
         )
+    # Alan 12/16/26 - A partial success can hide an uncertain commit too: say so,
+    # or the "run it again" advice above could queue a second tree for it.
+    if uncertain_count:
+        message += (
+            f" The database stopped answering while {uncertain_count} of them "
+            f"{'was' if uncertain_count == 1 else 'were'} being queued, so "
+            f"{'it' if uncertain_count == 1 else 'they'} may have been created "
+            "anyway. Check My Jobs before trying again."
+        )
 
     return {
         "status": "success",
         "partial": bool(failed_count or not_queued_count),
+        "submission_uncertain": bool(uncertain_count),
+        "uncertain_count": uncertain_count,
         "eligible_count": eligible_count,
         "queued_count": queued_count,
         "failed_count": failed_count,
@@ -5033,7 +5044,7 @@ def post_completed_tree_to_inaturalist(job_id: str, metrics: Dict[str, Any]) -> 
         tree_url: Optional[str] = None
         try:
             from flask import url_for
-            tree_url = url_for("main.job_viewer", job_id=job_id, _external=True)
+            tree_url = url_for("main.job_page", job_id=job_id, _external=True)
         except Exception:
             tree_url = None
         if not tree_url or tree_url.startswith("/"):
@@ -5042,7 +5053,7 @@ def post_completed_tree_to_inaturalist(job_id: str, metrics: Dict[str, Any]) -> 
                 or (metrics.get("inat_public_base_url") or "")
             ).strip().rstrip("/")
             if base:
-                tree_url = f"{base}/job/{job_id}/view"
+                tree_url = f"{base}/job/{job_id}"
             else:
                 out["status"] = "skipped"
                 out["error"] = "missing public base URL"

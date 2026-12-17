@@ -50,8 +50,17 @@ Sitemap: https://dikarya.us/sitemap.xml
 # reason tree links are shared at all. Twitterbot honours robots.txt, so the
 # blanket "/job" above left every shared tree without a card on X. A crawler
 # obeys only its most specific group, so this one repeats the "*" rules and
-# opens just the viewer page and its image; the longer Allow wins over
-# "Disallow: /job".
+# opens the tree pages and their image; the longer Allow wins over
+# "Disallow: /job". Since 2026-12-15 a tree lives at /job/<id> or at a custom
+# /job/<name>, with /job/<id>/view redirecting there, so the Allow is the whole
+# /job/ prefix. Other crawlers still may not index trees.
+#
+# Alan 12/17/26 - The assistants' user-initiated fetchers belong here for the
+# same reason: each fetches a page because a person just pasted the link into a
+# chat and asked about that tree. /job/<x>/tree.newick (the tree as plain text,
+# linked from the viewer) is under /job/, so they can read the topology too.
+# These are not the training crawlers (GPTBot, ClaudeBot, PerplexityBot), which
+# stay under "*". ChatGPT-User already ignored this file; Claude-User obeys it.
 User-agent: Twitterbot
 User-agent: facebookexternalhit
 User-agent: Facebot
@@ -60,7 +69,10 @@ User-agent: Slackbot-LinkExpanding
 User-agent: LinkedInBot
 User-agent: TelegramBot
 User-agent: WhatsApp
-Allow: /job/*/view
+User-agent: ChatGPT-User
+User-agent: Claude-User
+User-agent: Perplexity-User
+Allow: /job/
 Allow: /job/*/social-preview.png
 Disallow: /api/
 Disallow: /api_v1/

@@ -1,0 +1,257 @@
+{#- Name this tree / custom URL (job_title_service, job_name_service).
+    Typing a name only *suggests* a URL; nothing is reserved until the owner
+    presses Claim URL / Change URL. Suggestions and availability come from the
+    server (/custom-url/check), so there is no JS copy of the naming rules. -#}
+{% if tree_naming.can_edit_title %}
+<div id="modal-tree-naming" class="fixed inset-0 z-50 hidden" aria-labelledby="tree-naming-title" role="dialog"
+    aria-modal="true">
+    <div class="fixed inset-0 bg-gray-500 bg-opacity-75 transition-opacity" data-backdrop></div>
+    <div class="fixed inset-0 z-10 overflow-y-auto">
+        <div class="flex min-h-full items-end justify-center p-4 text-center sm:items-center sm:p-0">
+            <div class="relative transform overflow-hidden rounded-lg bg-white dark:bg-gray-800 text-left shadow-xl transition-all sm:my-8 sm:w-full sm:max-w-xl">
+                <div class="bg-white dark:bg-gray-800 px-4 pb-4 pt-5 sm:p-6 sm:pb-4">
+                    <h3 class="text-base font-semibold leading-6 text-gray-900 dark:text-gray-100" id="tree-naming-title">
+                        <i class="fas fa-pen text-journal-gold mr-2" aria-hidden="true"></i>Name this tree
+                    </h3>
+
+                    <label for="tree-naming-name" class="mt-4 block text-sm font-medium text-gray-700 dark:text-gray-200">Name</label>
+                    <input id="tree-naming-name" type="text" maxlength="200" autocomplete="off"
+                        value="{{ tree_naming.title }}" placeholder="{{ tree_naming.auto_title }}"
+                        class="mt-1 w-full rounded-md border-0 py-1.5 px-2 text-gray-900 dark:text-gray-100 shadow-sm ring-1 ring-inset ring-gray-300 dark:ring-gray-700 placeholder:text-gray-400 focus:ring-2 focus:ring-inset focus:ring-journal-gold sm:text-sm bg-white dark:bg-gray-900">
+                    <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">Leave empty to use the automatic name, <span class="italic">{{ tree_naming.auto_title }}</span>.</p>
+                    <div class="mt-2 flex justify-end">
+                        <button type="button" id="tree-naming-save-title"
+                            class="inline-flex justify-center rounded-md bg-journal-dark px-3 py-1.5 text-sm font-semibold text-white shadow-sm hover:bg-journal-green dark:bg-journal-green dark:hover:bg-journal-dark">Save name</button>
+                    </div>
+
+                    <div class="mt-4 border-t border-gray-200 dark:border-gray-700 pt-4">
+                        <label for="tree-naming-url" class="block text-sm font-medium text-gray-700 dark:text-gray-200">Custom URL</label>
+                        {% if tree_naming.can_claim_url %}
+                        <div class="mt-1 flex rounded-md shadow-sm ring-1 ring-inset ring-gray-300 dark:ring-gray-700 focus-within:ring-2 focus-within:ring-journal-gold bg-white dark:bg-gray-900">
+                            <span class="flex select-none items-center pl-2 text-gray-500 dark:text-gray-400 sm:text-sm whitespace-nowrap">{{ tree_naming.url_base | replace('https://', '') }}</span>
+                            <input id="tree-naming-url" type="text" maxlength="80" autocomplete="off" spellcheck="false"
+                                value="{{ tree_naming.name }}" aria-describedby="tree-naming-url-status"
+                                class="block flex-1 min-w-0 border-0 bg-transparent py-1.5 pl-0.5 pr-2 font-mono text-gray-900 dark:text-gray-100 focus:ring-0 sm:text-sm">
+                        </div>
+                        <p id="tree-naming-url-status" class="mt-1 min-h-[1.25rem] text-xs text-gray-500 dark:text-gray-400" aria-live="polite"></p>
+                        <p class="text-xs text-gray-500 dark:text-gray-400">Letters, digits, <code>-</code> <code>_</code> <code>.</code>. A URL you give up keeps pointing here and can never go to another tree.</p>
+                        <div class="mt-2 flex flex-wrap justify-end gap-2">
+                            <button type="button" id="tree-naming-remove-url"
+                                class="{{ '' if tree_naming.name else 'hidden ' }}inline-flex justify-center rounded-md bg-white dark:bg-gray-700 px-3 py-1.5 text-sm font-semibold text-gray-900 dark:text-gray-100 shadow-sm ring-1 ring-inset ring-gray-300 dark:ring-gray-600 hover:bg-gray-50 dark:hover:bg-gray-600">Remove URL</button>
+                            <button type="button" id="tree-naming-claim-url" disabled
+                                class="inline-flex justify-center rounded-md bg-journal-gold px-3 py-1.5 text-sm font-semibold text-journal-dark shadow-sm hover:bg-journal-gold-light disabled:opacity-50 disabled:cursor-not-allowed">{{ 'Change URL' if tree_naming.name else 'Claim URL' }}</button>
+                        </div>
+                        {% elif tree_naming.ownerless %}
+                        <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">Custom URLs are for trees made while signed in. This tree's link is <span class="font-mono">{{ tree_naming.id_url | replace('https://', '') }}</span>.</p>
+                        {% else %}
+                        <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">Sign in as the tree's owner to give it a custom URL.</p>
+                        {% endif %}
+                    </div>
+
+                    <div class="mt-4 border-t border-gray-200 dark:border-gray-700 pt-4">
+                        <span class="block text-sm font-medium text-gray-700 dark:text-gray-200">Link</span>
+                        <div class="mt-1 flex items-center gap-2">
+                            <span id="tree-naming-link" class="min-w-0 flex-1 truncate font-mono text-sm text-gray-700 dark:text-gray-200">{{ tree_naming.url }}</span>
+                            <button type="button" data-copy-tree-link
+                                class="inline-flex shrink-0 justify-center rounded-md bg-white dark:bg-gray-700 px-3 py-1.5 text-sm font-semibold text-gray-900 dark:text-gray-100 shadow-sm ring-1 ring-inset ring-gray-300 dark:ring-gray-600 hover:bg-gray-50 dark:hover:bg-gray-600"><i class="fas fa-link mr-1.5" aria-hidden="true"></i>Copy link</button>
+                        </div>
+                    </div>
+                </div>
+                <div class="bg-gray-50 dark:bg-gray-900/50 px-4 py-3 sm:flex sm:flex-row-reverse sm:px-6">
+                    <button type="button" data-close-tree-naming
+                        class="mt-3 inline-flex w-full justify-center rounded-md bg-white dark:bg-gray-700 px-3 py-2 text-sm font-semibold text-gray-900 dark:text-gray-100 shadow-sm ring-1 ring-inset ring-gray-300 dark:ring-gray-600 hover:bg-gray-50 dark:hover:bg-gray-600 sm:mt-0 sm:w-auto">Close</button>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+{% endif %}
+<script>
+(function () {
+    const JOB = {{ job_id|tojson }};
+    const state = {
+        url: {{ tree_naming.url|tojson }},
+        name: {{ tree_naming.name|tojson }},
+        title: {{ tree_naming.title|tojson }},
+        autoTitle: {{ tree_naming.auto_title|tojson }},
+        // The URL box follows the typed name until the owner edits it by hand
+        // or a URL has been claimed; it is only ever a suggestion.
+        urlTouched: {{ (tree_naming.name != '')|tojson }},
+    };
+    const $ = (id) => document.getElementById(id);
+    const csrf = () => document.querySelector('meta[name="csrf-token"]')?.getAttribute('content') || '';
+    const notify = (msg, kind) => (typeof window.showStatus === 'function'
+        ? window.showStatus(msg, kind) : console.log(msg));
+
+    async function copyLink() {
+        try {
+            await navigator.clipboard.writeText(state.url);
+            notify('Link copied: ' + state.url, 'success');
+        } catch (err) {
+            window.prompt('Copy this link:', state.url);
+        }
+    }
+    document.querySelectorAll('[data-copy-tree-link]').forEach((b) => b.addEventListener('click', copyLink));
+
+    const modal = $('modal-tree-naming');
+    if (!modal) return;
+    const nameInput = $('tree-naming-name');
+    const urlInput = $('tree-naming-url');
+    const urlStatus = $('tree-naming-url-status');
+    const claimBtn = $('tree-naming-claim-url');
+    const removeBtn = $('tree-naming-remove-url');
+    let checkSeq = 0;
+    let checkTimer = null;
+
+    function open() {
+        modal.classList.remove('hidden');
+        nameInput.focus();
+        nameInput.select();
+        if (urlInput && !state.urlTouched) suggestFrom(nameInput.value || state.autoTitle);
+        else if (urlInput) checkUrl();
+    }
+    function close() { modal.classList.add('hidden'); }
+    document.querySelectorAll('[data-open-tree-naming]').forEach((b) => b.addEventListener('click', open));
+    modal.querySelectorAll('[data-close-tree-naming], [data-backdrop]').forEach((el) => el.addEventListener('click', close));
+    modal.addEventListener('keydown', (e) => { if (e.key === 'Escape') close(); });
+
+    function applyPayload(data) {
+        state.url = data.url;
+        state.name = data.name || '';
+        state.title = data.title || '';
+        state.autoTitle = data.auto_title || state.autoTitle;
+        const shown = data.display_title || state.autoTitle;
+        const heading = $('tree-title-text');
+        if (heading && shown) heading.textContent = shown;
+        if (shown) document.title = shown + ' — Dikarya';
+        const link = $('tree-naming-link');
+        if (link) link.textContent = state.url;
+        if (claimBtn) claimBtn.textContent = state.name ? 'Change URL' : 'Claim URL';
+        if (removeBtn) removeBtn.classList.toggle('hidden', !state.name);
+        // Keep the address bar on the tree's canonical URL without reloading.
+        try {
+            const path = new URL(state.url).pathname;
+            if (path !== window.location.pathname) {
+                window.history.replaceState(window.history.state, '', path + window.location.search + window.location.hash);
+            }
+        } catch (err) { /* ignore */ }
+    }
+
+    async function send(method, path, body) {
+        const response = await fetch(`/api/job/${encodeURIComponent(JOB)}/${path}`, {
+            method,
+            headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrf() },
+            credentials: 'same-origin',
+            body: body === undefined ? undefined : JSON.stringify(body),
+        });
+        let data = {};
+        try { data = await response.json(); } catch (err) { /* non-JSON */ }
+        if (!response.ok) throw new Error(data.error || `Request failed (${response.status})`);
+        return data;
+    }
+
+    $('tree-naming-save-title').addEventListener('click', async () => {
+        try {
+            applyPayload(await send('POST', 'title', { title: nameInput.value }));
+            notify(state.title ? 'Tree renamed.' : 'Name cleared; the automatic name is back.', 'success');
+        } catch (err) {
+            notify(err.message, 'error');
+        }
+    });
+
+    if (!urlInput) return;
+
+    function showVerdict(data) {
+        urlStatus.className = 'mt-1 min-h-[1.25rem] text-xs';
+        if (!data || data.code === 'empty') {
+            urlStatus.textContent = '';
+            claimBtn.disabled = true;
+            return;
+        }
+        if (data.code === 'current') {
+            urlStatus.classList.add('text-gray-500', 'dark:text-gray-400');
+            urlStatus.textContent = '✓ This is the tree’s URL now.';
+            claimBtn.disabled = true;
+        } else if (data.available) {
+            urlStatus.classList.add('text-green-700', 'dark:text-green-400');
+            urlStatus.textContent = '✓ Available';
+            claimBtn.disabled = false;
+        } else {
+            urlStatus.classList.add('text-red-600', 'dark:text-red-400');
+            urlStatus.textContent = '✗ ' + (data.message || 'Not available');
+            claimBtn.disabled = true;
+        }
+    }
+
+    async function check(params) {
+        const seq = ++checkSeq;
+        try {
+            const response = await fetch(`/api/job/${encodeURIComponent(JOB)}/custom-url/check?${params}`,
+                { credentials: 'same-origin' });
+            const data = await response.json();
+            if (seq !== checkSeq) return null;   // a newer keystroke won
+            if (!response.ok) { showVerdict({ available: false, message: data.error }); return null; }
+            return data;
+        } catch (err) {
+            if (seq === checkSeq) showVerdict({ available: false, message: 'Could not check right now.' });
+            return null;
+        }
+    }
+
+    async function checkUrl() {
+        const value = urlInput.value.trim();
+        if (!value) { showVerdict(null); return; }
+        const data = await check(new URLSearchParams({ name: value }));
+        if (data) showVerdict(data);
+    }
+
+    async function suggestFrom(title) {
+        const data = await check(new URLSearchParams({ title: title || '' }));
+        if (!data || state.urlTouched) return;
+        urlInput.value = data.name || '';
+        showVerdict(data);
+    }
+
+    function schedule(fn) {
+        clearTimeout(checkTimer);
+        checkTimer = setTimeout(fn, 250);
+    }
+
+    nameInput.addEventListener('input', () => {
+        if (!state.urlTouched) schedule(() => suggestFrom(nameInput.value || state.autoTitle));
+    });
+    urlInput.addEventListener('input', () => {
+        state.urlTouched = true;
+        claimBtn.disabled = true;
+        schedule(checkUrl);
+    });
+
+    claimBtn.addEventListener('click', async () => {
+        const value = urlInput.value.trim();
+        if (!value) return;
+        claimBtn.disabled = true;
+        try {
+            applyPayload(await send('PUT', 'custom-url', { name: value }));
+            state.urlTouched = true;
+            urlInput.value = state.name;
+            showVerdict({ code: 'current' });
+            notify('This tree is now at ' + state.url, 'success');
+        } catch (err) {
+            showVerdict({ available: false, message: err.message });
+        }
+    });
+
+    removeBtn.addEventListener('click', async () => {
+        if (!window.confirm('Remove this custom URL? Links already shared keep working, but the name can never be used again, by this tree or any other.')) return;
+        try {
+            applyPayload(await send('DELETE', 'custom-url'));
+            state.urlTouched = false;
+            urlInput.value = '';
+            showVerdict(null);
+            notify('Custom URL removed. The tree is at ' + state.url, 'success');
+        } catch (err) {
+            notify(err.message, 'error');
+        }
+    });
+})();
+</script>

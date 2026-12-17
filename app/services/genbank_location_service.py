@@ -288,8 +288,10 @@ def _fetch_annotation_xml(accessions: List[str],
             max_retries = 1
 
     try:
+        # Alan 12/16/26 - Forward the deadline so the shared pacer's wait and the
+        # retry backoff honour it too, not only the socket timeouts above.
         response = _ncbi_request("POST", NCBI_EFETCH_URL, data=params,
-                                 max_retries=max_retries,
+                                 max_retries=max_retries, deadline=deadline,
                                  timeout=(connect_timeout, read_timeout))
         response.raise_for_status()
         return response.text
@@ -336,9 +338,14 @@ def fetch_annotation_records(accessions: List[str],
             xml_text = _fetch_annotation_xml(batch, deadline=deadline,
                                              raise_unsent=unasked is not None)
         except BudgetExhaustedBeforeSend:
-            unasked.extend(batch)
-            yield batch, None
-            continue
+            # Alan 12/16/26 - The pacer had no slot before the deadline; every
+            # later batch would ask Redis only to be refused the same way, so
+            # report them all as unasked now.
+            for remaining_start in range(start, len(accessions), EFETCH_BATCH_SIZE):
+                rest = accessions[remaining_start:remaining_start + EFETCH_BATCH_SIZE]
+                unasked.extend(rest)
+                yield rest, None
+            return
         if not xml_text:
             yield batch, None
             continue
@@ -478,6 +485,14 @@ def lookup_locations(accessions: List[str], deadline: Optional[float] = None
         if (accession not in locations and base in locations
                 and accession not in answered_versions):
             locations[accession] = locations[base]
+        # Alan 12/16/26 - A bare form cached by an earlier call only reaches
+        # `locations` through bare_answers, which is empty when NCBI had nothing
+        # for this version -- so a warm cache missed the fallback a cold one gave.
+        if (accession not in locations and accession not in answered_versions
+                and base != accession and base not in locations):
+            cached_bare = _cache_get(base)
+            if cached_bare:
+                locations[accession] = cached_bare
         if accession in locations:
             continue
         # Every requested accession that produced no location lands in exactly

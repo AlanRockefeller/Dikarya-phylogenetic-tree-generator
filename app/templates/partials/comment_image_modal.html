@@ -1,0 +1,192 @@
+{#- Alan 12/17/26 - "Comment on iNaturalist / Mushroom Observer": a frozen picture
+    of the tree around one tip, linked to the tree, as a snippet to paste into an
+    observation comment. The image and both snippets come from
+    GET /api/job/<id>/comment-image (comment_image_service); nothing here is
+    posted anywhere -- the user pastes it.
+
+    Opened by any [data-open-comment-image] element (Export menu, the one-click
+    hint) for the sequence of interest, and by the tip node menu through
+    window.DikaryaCommentImage.open(tipName, site). -#}
+<div id="modal-comment-image" class="fixed inset-0 z-50 hidden" aria-labelledby="comment-image-title" role="dialog"
+    aria-modal="true">
+    <div class="fixed inset-0 bg-gray-500 bg-opacity-75 transition-opacity" data-backdrop></div>
+    <div class="fixed inset-0 z-10 overflow-y-auto">
+        <div class="flex min-h-full items-end justify-center p-4 text-center sm:items-center sm:p-0">
+            <div class="relative transform overflow-hidden rounded-lg bg-white dark:bg-gray-800 text-left shadow-xl transition-all sm:my-8 sm:w-full sm:max-w-2xl">
+                <div class="bg-white dark:bg-gray-800 px-4 pb-4 pt-5 sm:p-6 sm:pb-4">
+                    <h3 class="text-base font-semibold leading-6 text-gray-900 dark:text-gray-100" id="comment-image-title">
+                        <i class="far fa-comment text-journal-gold mr-2" aria-hidden="true"></i>Comment with this tree
+                    </h3>
+                    <p class="mt-1 text-sm text-gray-600 dark:text-gray-300">
+                        Paste this as a comment on the observation. The picture shows the tree as it is now;
+                        the link always opens the current tree.
+                    </p>
+
+                    <div class="mt-3 inline-flex rounded-md shadow-sm ring-1 ring-inset ring-gray-300 dark:ring-gray-600 text-sm" role="radiogroup" aria-label="Comment format">
+                        <button type="button" data-comment-site="inat" role="radio" aria-checked="true"
+                            class="comment-site-btn px-3 py-1.5 rounded-l-md font-medium">iNaturalist</button>
+                        <button type="button" data-comment-site="mo" role="radio" aria-checked="false"
+                            class="comment-site-btn px-3 py-1.5 rounded-r-md font-medium border-l border-gray-300 dark:border-gray-600">Mushroom Observer</button>
+                    </div>
+
+                    <div class="mt-3 rounded-md ring-1 ring-gray-200 dark:ring-gray-700 bg-white max-h-[45vh] overflow-y-auto">
+                        <p id="comment-image-status" class="p-4 text-sm text-gray-600" aria-live="polite">Drawing the tree…</p>
+                        <img id="comment-image-preview" class="hidden w-full h-auto" alt="Phylogenetic tree as it will appear in the comment">
+                    </div>
+
+                    <label for="comment-image-snippet" class="mt-3 block text-sm font-medium text-gray-700 dark:text-gray-200">
+                        Comment text <span id="comment-image-format" class="font-normal text-gray-500 dark:text-gray-400">(Markdown)</span>
+                    </label>
+                    <textarea id="comment-image-snippet" rows="4" readonly spellcheck="false"
+                        class="mt-1 w-full rounded-md border-0 py-1.5 px-2 font-mono text-xs text-gray-900 dark:text-gray-100 shadow-sm ring-1 ring-inset ring-gray-300 dark:ring-gray-700 focus:ring-2 focus:ring-inset focus:ring-journal-gold bg-gray-50 dark:bg-gray-900"></textarea>
+                </div>
+                <div class="bg-gray-50 dark:bg-gray-900/50 px-4 py-3 flex flex-col-reverse gap-2 sm:flex-row sm:justify-end sm:px-6">
+                    <button type="button" data-close-comment-image
+                        class="inline-flex w-full justify-center rounded-md bg-white dark:bg-gray-700 px-3 py-2 text-sm font-semibold text-gray-900 dark:text-gray-100 shadow-sm ring-1 ring-inset ring-gray-300 dark:ring-gray-600 hover:bg-gray-50 dark:hover:bg-gray-600 sm:w-auto">Close</button>
+                    <a id="comment-image-observation" href="#" target="_blank" rel="noopener"
+                        class="hidden inline-flex w-full justify-center items-center rounded-md bg-white dark:bg-gray-700 px-3 py-2 text-sm font-semibold text-gray-900 dark:text-gray-100 shadow-sm ring-1 ring-inset ring-gray-300 dark:ring-gray-600 hover:bg-gray-50 dark:hover:bg-gray-600 sm:w-auto">
+                        <i class="fas fa-external-link-alt mr-1.5" aria-hidden="true"></i><span id="comment-image-observation-text">Open observation</span></a>
+                    <button type="button" id="comment-image-copy" disabled
+                        class="inline-flex w-full justify-center items-center rounded-md bg-journal-gold px-3 py-2 text-sm font-semibold text-journal-dark shadow-sm hover:bg-journal-gold-light disabled:opacity-50 disabled:cursor-not-allowed sm:w-auto">
+                        <i class="far fa-copy mr-1.5" aria-hidden="true"></i>Copy comment</button>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+<style>
+    #modal-comment-image .comment-site-btn { background: #fff; color: #374151; }
+    #modal-comment-image .comment-site-btn[aria-checked="true"] { background: #1a2f23; color: #fff; }
+    .dark #modal-comment-image .comment-site-btn { background: #374151; color: #f3f4f6; }
+    .dark #modal-comment-image .comment-site-btn[aria-checked="true"] { background: #c9a962; color: #1a2f23; }
+</style>
+<script>
+(function () {
+    const JOB = {{ job_id|tojson }};
+    const SITE_NAMES = { inat: 'iNaturalist', mo: 'Mushroom Observer' };
+    const $ = (id) => document.getElementById(id);
+    const modal = $('modal-comment-image');
+    if (!modal) return;
+    const statusEl = $('comment-image-status');
+    const img = $('comment-image-preview');
+    const textarea = $('comment-image-snippet');
+    const copyBtn = $('comment-image-copy');
+    const obsLink = $('comment-image-observation');
+    const notify = (msg, kind) => (typeof window.showStatus === 'function'
+        ? window.showStatus(msg, kind) : console.log(msg));
+    const state = { site: 'inat', data: null, seq: 0, siteChosen: false };
+
+    function setSite(site) {
+        state.site = site === 'mo' ? 'mo' : 'inat';
+        modal.querySelectorAll('[data-comment-site]').forEach((b) =>
+            b.setAttribute('aria-checked', String(b.dataset.commentSite === state.site)));
+        $('comment-image-format').textContent = state.site === 'mo' ? '(Textile)' : '(Markdown)';
+        render();
+    }
+
+    function render() {
+        const data = state.data;
+        textarea.value = data ? (state.site === 'mo' ? data.textile : data.markdown) : '';
+        copyBtn.disabled = !data;
+        const obs = data && data.observations ? data.observations[state.site] : null;
+        obsLink.classList.toggle('hidden', !obs);
+        if (obs) {
+            obsLink.href = obs.url;
+            $('comment-image-observation-text').textContent =
+                'Open ' + SITE_NAMES[state.site] + ' ' + obs.id;
+        }
+    }
+
+    // A tip's own records decide the starting format: an MO tip starts on Mushroom Observer.
+    function preferredSite(data, requested) {
+        if (requested) return requested;
+        const obs = (data && data.observations) || {};
+        if (obs.mo && !obs.inat) return 'mo';
+        return 'inat';
+    }
+
+    async function open(tipName, site) {
+        const seq = ++state.seq;
+        state.data = null;
+        modal.classList.remove('hidden');
+        statusEl.textContent = 'Drawing the tree…';
+        statusEl.classList.remove('hidden');
+        img.classList.add('hidden');
+        img.removeAttribute('src');
+        setSite(site || state.site);
+        const params = new URLSearchParams();
+        if (tipName) params.set('tip', tipName);
+        try {
+            const response = await fetch('/api/job/' + encodeURIComponent(JOB) + '/comment-image'
+                + (params.toString() ? '?' + params : ''), { headers: { Accept: 'application/json' } });
+            const data = await response.json().catch(() => ({}));
+            if (seq !== state.seq) return;
+            if (!response.ok || data.status !== 'ok') {
+                statusEl.textContent = data.error || ('Could not draw the tree (HTTP ' + response.status + ').');
+                return;
+            }
+            state.data = data;
+            img.width = data.width;
+            img.height = data.height;
+            img.onload = () => {
+                if (seq !== state.seq) return;
+                statusEl.classList.add('hidden');
+                img.classList.remove('hidden');
+            };
+            img.onerror = () => { if (seq === state.seq) statusEl.textContent = 'The image could not be loaded.'; };
+            img.src = data.image_url;
+            setSite(preferredSite(data, site));
+        } catch (err) {
+            if (seq === state.seq) statusEl.textContent = 'Could not draw the tree: ' + (err && err.message ? err.message : err);
+        }
+    }
+
+    function close() {
+        state.seq++;
+        modal.classList.add('hidden');
+    }
+
+    copyBtn.addEventListener('click', async () => {
+        if (!textarea.value) return;
+        try {
+            await navigator.clipboard.writeText(textarea.value);
+            notify('Comment copied. Paste it on the ' + SITE_NAMES[state.site] + ' observation.', 'success');
+        } catch (err) {
+            textarea.focus();
+            textarea.select();
+            notify('Press Ctrl+C (or Cmd+C) to copy the selected comment.', 'info');
+        }
+    });
+    modal.querySelectorAll('[data-comment-site]').forEach((b) =>
+        b.addEventListener('click', () => setSite(b.dataset.commentSite)));
+    modal.querySelectorAll('[data-close-comment-image], [data-backdrop]').forEach((el) =>
+        el.addEventListener('click', close));
+    modal.addEventListener('keydown', (e) => { if (e.key === 'Escape') { e.stopPropagation(); close(); } });
+
+    const target = $('notice-comment-target');
+    document.querySelectorAll('[data-open-comment-image]').forEach((b) => b.addEventListener('click', () => {
+        const menu = b.closest('details');
+        if (menu) menu.open = false;
+        // The Export menu and the hint draw the sequence of interest; the hint
+        // also knows which site its observation is on.
+        open(null, target && target.contains(b) ? target.dataset.site : null);
+    }));
+
+    if (target) {
+        const key = 'dikarya.commentHintDismissed.' + JOB;
+        let dismissed = false;
+        try { dismissed = window.localStorage.getItem(key) === '1'; } catch (err) { /* private mode */ }
+        if (!dismissed) {
+            target.classList.remove('hidden');
+            target.classList.add('flex');
+        }
+        $('notice-comment-target-dismiss').addEventListener('click', () => {
+            target.classList.add('hidden');
+            target.classList.remove('flex');
+            try { window.localStorage.setItem(key, '1'); } catch (err) { /* ignore */ }
+        });
+    }
+
+    window.DikaryaCommentImage = { open };
+})();
+</script>

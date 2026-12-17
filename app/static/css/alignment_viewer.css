@@ -516,6 +516,17 @@ body.av-col-resizing {
     background: var(--av-diff-bg-c); color: var(--av-diff-fg-c);
 }
 
+/* 12/16/26: a flagged gap (Show gap differences: a gap where the baseline has a base) or a flagged ambiguity
+   code (one that rules out the baseline base, e.g. W against C, or an insertion where the baseline has a gap). */
+.alignment-viewer.alignment-highlight-differences .av-cell.is-diff.av-gap,
+.alignment-viewer.alignment-highlight-differences .av-cell.is-diff.av-amb {
+    background: #f6d6d0; color: #9b2c1c; font-weight: 700;
+}
+.dark .alignment-viewer.alignment-highlight-differences .av-cell.is-diff.av-gap,
+.dark .alignment-viewer.alignment-highlight-differences .av-cell.is-diff.av-amb {
+    background: #4a2420; color: #f5b3a8; font-weight: 700;
+}
+
 /* Match dimming (unchanged). */
 .alignment-viewer.alignment-highlight-differences .av-cell.av-match {
     color: #b6bcc4;

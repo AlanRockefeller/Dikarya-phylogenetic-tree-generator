@@ -26,6 +26,12 @@ class JobStatusClient {
 
     constructor(jobId) {
         this.jobId = jobId;
+        // The tree's canonical page (/job/<name> or /job/<id>), rendered by the
+        // server; a finished job opens its tree there. /view is the fallback
+        // because it redirects to that page and works for a page served before
+        // data-tree-url existed.
+        this.treeUrl = document.getElementById('job-status-container')?.dataset.treeUrl
+            || `/job/${jobId}/view`;
         this.eventSource = null;
         this.autoscroll = true;
         this.startTime = null;
@@ -209,6 +215,9 @@ class JobStatusClient {
                 }
             }
             document.getElementById('dl-mrbayes-heading').style.display = available['dl-mrbayes'] ? '' : 'none';
+            // Alan 12/17/26 - The Tree heading (Newick/NEXUS) appears once the tree exists.
+            const treeHeading = document.getElementById('dl-tree-heading');
+            if (treeHeading) treeHeading.style.display = available['dl-newick'] ? '' : 'none';
             const count = Object.values(available).filter(Boolean).length;
             const badge = document.getElementById('downloads-ready-count');
             badge.textContent = count ? `${count} ready` : '';
@@ -421,7 +430,7 @@ class JobStatusClient {
             const isRecent = endedAt ? ((Date.now() - endedAt.getTime()) / 1000) < 60 : false;
 
             if ((isTransition || isRecent) && !this.isRedirecting) {
-                const targetUrl = `/job/${this.jobId}/view`;
+                const targetUrl = this.treeUrl;
                 this.triggerRedirect(targetUrl);
             }
         } else if (job.status === 'failed') {
@@ -497,7 +506,7 @@ class JobStatusClient {
             // Auto-redirect after delay
             if (!this.isRedirecting) {
                 try {
-                    const targetUrl = event.view_url || `/job/${this.jobId}/view`;
+                    const targetUrl = this.treeUrl || event.view_url;
                     this.triggerRedirect(targetUrl);
                 } catch (err) {
                     console.error('Error calling triggerRedirect:', err);
@@ -982,8 +991,7 @@ class JobStatusClient {
         if (btn && resultFiles) {
             btn.classList.remove('disabled');
             btn.setAttribute('aria-disabled', 'false');
-            btn.href = resultFiles.tree_newick?.replace('/api/job', '/job').replace('/download/tree/newick', '/view')
-                || `/job/${this.jobId}/view`;
+            btn.href = this.treeUrl;
         }
 
         // Add success to overview
@@ -1256,7 +1264,8 @@ document.addEventListener('DOMContentLoaded', () => {
         const count = document.getElementById('sequence-count');
 
         try {
-            const response = await fetch(`/api/job/${jobId}/download/fasta/original`);
+            // Alan 12/17/26 - /download/fasta/original was renamed /processed: it is the processed input, not the submission.
+            const response = await fetch(`/api/job/${jobId}/download/fasta/processed`);
 
             if (!response.ok) {
                 content.textContent = 'Sequences not available yet.';

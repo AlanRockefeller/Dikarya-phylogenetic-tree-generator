@@ -82,6 +82,11 @@ def generate_job_id():
                 row[0] for row in
                 db.session.query(Job.id).filter(Job.id.in_(candidates)).all()
             }
+            # A custom tree URL lives in the same /job/<x> namespace, and a
+            # name like "boletus" is valid id syntax: an id minted equal to a
+            # claimed (or retired) name would make /job/boletus ambiguous.
+            from app.services.job_name_service import claimed_keys
+            taken |= claimed_keys(candidates)
         except Exception:
             logger.debug("job id mint: database not queryable, "
                          "falling back to the on-disk check", exc_info=True)
