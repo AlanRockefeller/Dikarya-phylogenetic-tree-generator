@@ -119,9 +119,10 @@
                     <tr class="hover:bg-gray-50 dark:hover:bg-journal-dark/50 transition-colors">
                         <td class="w-px pl-6 pr-0 py-4">
                             {#- Protect toggle. Unprotecting asks first, since it makes the job deletable by Clear All Jobs. #}
-                            <form action="{{ url_for('user.toggle_job_protection', job_id=job.id) }}" method="POST"
+                            <form action="{{ url_for('user.set_job_protection', job_id=job.id) }}" method="POST"
                                 {% if job.protected %}onsubmit="return confirm('Unprotect this job? Clear All Jobs will then delete it.');"{% endif %}>
                                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}" />
+                                <input type="hidden" name="protected" value="{{ '0' if job.protected else '1' }}" />
                                 {#- A toggle: the name stays the same and aria-pressed carries the state. #}
                                 <button type="submit" aria-pressed="{{ 'true' if job.protected else 'false' }}"
                                     aria-label="Protect {{ job.title or job.auto_title or job.id }}"
@@ -208,8 +209,8 @@
                                 <i class="fas fa-tree mr-1.5"></i> View Tree
                             </a>
                             {% else %}
-                            <a href="{{ url_for('main.job_status', job_id=job.id) }}" class="inline-flex items-center justify-center min-w-[6.75rem] px-3 py-1.5 border border-journal-green text-xs font-medium rounded-lg 
-                                      text-journal-green bg-white hover:bg-journal-green hover:text-white 
+                            <a href="{{ url_for('main.job_status', job_id=job.id) }}" class="inline-flex items-center justify-center min-w-[6.75rem] px-3 py-1.5 border border-journal-green text-xs font-medium rounded-lg
+                                      text-journal-green bg-white hover:bg-journal-green hover:text-white
                                       dark:border-gray-500 dark:text-gray-300 dark:bg-transparent dark:hover:bg-gray-700
                                       transition-colors duration-200">
                                 <i class="fas fa-search mr-1.5"></i> Status
@@ -304,6 +305,23 @@
     (function () {
         const tips = document.querySelectorAll('.dk-time-tip');
         if (!tips.length) return;
+        // The table scrolls horizontally on phones. Keep the full timestamp
+        // inside its visible edges even when the date is near either side.
+        const scroller = tips[0].closest('.overflow-x-auto');
+        function positionTip(tip) {
+            const bubble = tip.querySelector('[data-full-time]');
+            const bounds = scroller.getBoundingClientRect();
+            const anchor = tip.getBoundingClientRect();
+            const half = bubble.offsetWidth / 2;
+            const center = Math.max(bounds.left + half + 4,
+                Math.min(anchor.left + anchor.width / 2, bounds.right - half - 4));
+            bubble.style.left = (center - anchor.left) + 'px';
+        }
+        function repositionVisibleTips() {
+            scroller.querySelectorAll('.dk-time-tip:hover, .dk-time-tip:focus-within').forEach(positionTip);
+        }
+        scroller.addEventListener('scroll', repositionVisibleTips, {passive: true});
+        window.addEventListener('resize', repositionVisibleTips);
         const fullFormat = {year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short'};
         function relative(date, now) {
             const seconds = (now - date) / 1000;
@@ -332,6 +350,8 @@
                 bubble.textContent = date.toLocaleString(undefined, fullFormat);
             }
             const reset = () => tip.classList.remove('is-dismissed');
+            tip.addEventListener('mouseenter', () => positionTip(tip));
+            time.addEventListener('focus', () => positionTip(tip));
             tip.addEventListener('mouseleave', reset);
             time.addEventListener('blur', reset);
         });

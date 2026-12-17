@@ -94,9 +94,15 @@ def clear_jobs():
 
 @bp.route('/jobs/<job_id>/protect', methods=['POST'])
 @login_required
-def toggle_job_protection(job_id):
+def set_job_protection(job_id):
     job = _owned_job_or_404(job_id)
-    job.protected = not job.protected
+    # Two tabs can both offer Protect. A second POST must never undo the first.
+    requested = request.form.get("protected")
+    if requested not in ("0", "1"):
+        # Pages open before this change have no explicit target state.
+        flash('Protection was unchanged. Please try again on the refreshed page.', 'error')
+        return redirect(url_for('user.user_jobs'))
+    job.protected = requested == "1"
     db.session.commit()
     flash('Job protected: it will be kept when you clear your jobs.'
           if job.protected else 'Job unprotected.', 'success')
