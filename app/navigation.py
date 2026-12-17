@@ -46,7 +46,7 @@ JOURNAL_NAV = (
 WORKBENCH_NAV = (
     {'label': 'Overview', 'endpoint': 'main.workbench'},
     {'label': 'Tree Builder', 'endpoint': 'main.sequence_entry',
-     'also': ('main.job_status', 'main.job_viewer'), 'icon': 'fa-tree',
+     'also': ('main.job_page', 'main.job_status', 'main.job_viewer'), 'icon': 'fa-tree',
      'description': 'Build phylogenetic trees from DNA sequences using MAFFT, '
                     'RAxML-NG, IQ-TREE and MrBayes.'},
     {'label': 'iNat Finder', 'endpoint': 'main.inat_finder', 'icon': 'fa-magnifying-glass',

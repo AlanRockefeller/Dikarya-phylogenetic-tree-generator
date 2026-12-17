@@ -86,8 +86,39 @@ class Job(db.Model):
     # treats a deleted job as missing, and `flask purge-deleted-jobs` removes
     # it for good once the grace period is over.
     deleted_at = db.Column(db.DateTime, nullable=True, index=True)
+    # What a person named the tree. Never written automatically: a tree with no
+    # title shows auto_title, which the worker and the tree-edit endpoints keep
+    # current (job_title_service). Clearing `title` brings auto_title back.
+    title = db.Column(db.String(200), nullable=True)
+    auto_title = db.Column(db.String(200), nullable=True)
 
     user = db.relationship("User", backref=db.backref("jobs", lazy=True))
+
+    @property
+    def display_title(self):
+        return self.title or self.auto_title
+
+
+class JobName(db.Model):
+    """A custom URL (/job/<name>) a tree holds or once held.
+
+    The row with retired_at NULL is the tree's current name; every retired row
+    stays forever as a redirect, and name_key (lower-cased) is unique across
+    all rows, so a name once used is never handed to another tree. No foreign
+    key to job on purpose: a purged job's names must stay reserved. See
+    app/services/job_name_service.py.
+    """
+    __tablename__ = 'job_name'
+    id = db.Column(db.Integer, primary_key=True)
+    job_id = db.Column(db.String(64), nullable=False, index=True)
+    name = db.Column(db.String(80), nullable=False)
+    name_key = db.Column(db.String(80), nullable=False, unique=True, index=True)
+    claimed_by = db.Column(db.Integer, nullable=True, index=True)
+    claimed_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    retired_at = db.Column(db.DateTime, nullable=True)
+    retired_by = db.Column(db.Integer, nullable=True, index=True)
+    # "changed" (replaced by a new name) or "removed" (owner pressed Remove URL).
+    retired_reason = db.Column(db.String(16), nullable=True)
 
 class ApiToken(db.Model):
     """A revocable, scoped bearer token tied to a User.

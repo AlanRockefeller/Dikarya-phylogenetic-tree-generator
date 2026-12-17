@@ -260,6 +260,13 @@ def help_page():
     return render_template('help.html')
 
 
+@bp.route('/help/quick-vs-thorough')
+def quick_vs_thorough():
+    # The 2026-12-16 replay of 60 real Quick Tree jobs built both ways, with an
+    # interactive morph of the most different pairs (static/data, short labels).
+    return render_template('quick_vs_thorough.html')
+
+
 @bp.route('/workbench')
 def workbench():
     # Landing page for the Workbench section: one card per tool (from
@@ -272,8 +279,10 @@ def workbench():
                        .filter(Job.deleted_at.is_(None))
                        .order_by(Job.created_at.desc())
                        .limit(5).all())
+    from app.services.job_name_service import current_names
     return render_template('workbench.html', tools=workbench_tools(),
-                           recent_jobs=recent_jobs)
+                           recent_jobs=recent_jobs,
+                           job_names=current_names(job.id for job in recent_jobs))
 
 
 # Alan 8/14/26 - The site had no robots.txt at all, so crawlers had nothing telling
@@ -955,15 +964,99 @@ def whats_new_delete(entry_id):
 def jobredirect():
     return redirect(url_for('user.user_jobs'))
 
-@bp.route('/job/<job_id>')
-def job_status(job_id):
-    # Reject malformed job_ids early so the template never renders a bogus
-    # UUID into the page (defense in depth; Jinja autoescape already covers
-    # the HTML contexts, but this avoids wasted API calls and gives a clean
-    # 400 instead of a status page that 404s on every backend call).
-    if not validate_job_id(job_id):
+def _resolve_job_ref(ref):
+    """Resolve the <x> of /job/<x> (a job id or a custom URL name) or abort.
+
+    400 for a spelling that is neither, 404 for one that names nothing (the
+    decoy id included, so the honeytoken answers like any missing job).
+    """
+    from app.services.job_name_service import looks_like_name, resolve
+    from app.services.security_honeytokens import honeytoken_hit
+
+    if honeytoken_hit(request.path):
+        abort(404)
+    if not validate_job_id(ref) and not looks_like_name(ref):
         abort(400)
-    # Initial status check (optional, could just render template)
+    resolved = resolve(ref)
+    if resolved is None:
+        abort(404)
+    return resolved
+
+
+def _redirect_to_canonical(resolved, suffix=""):
+    """301 to the tree's current URL, keeping the query string."""
+    target = url_for('main.job_page', job_id=resolved.canonical_ref) + suffix
+    query = request.query_string.decode("utf-8", "replace")
+    if query:
+        target = f"{target}?{query}"
+    response = redirect(target, code=301)
+    # The target moves when the owner renames the tree, and a name can come
+    # back to the same tree later (A -> B -> A); a browser that cached A -> B
+    # would then loop. Keep the 301 status for crawlers, but never cache it.
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+def _job_shows_tree(job_id, db_job):
+    """True when /job/<x> should show the viewer rather than the progress page.
+
+    The progress page while a build or a recompute is queued or running (it
+    reloads into the tree when the run finishes), and while no tree exists
+    yet; the viewer otherwise -- including after a failed recompute, which
+    leaves the previous tree in place.
+    """
+    from app.services.social_preview_service import _tree_file
+
+    if db_job is not None and db_job.status in ("queued", "running"):
+        return False
+    try:
+        return _tree_file(Config.JOB_DIR / job_id) is not None
+    except Exception:
+        logger.exception("Could not check for a tree for job %s", job_id)
+        return False
+
+
+@bp.route('/job/<job_id>')
+def job_page(job_id):
+    """A tree's link: /job/<id> or /job/<custom name>.
+
+    Shows whatever state the job is in -- the tree once it is built, the
+    progress page before that or while a recompute runs. A retired custom
+    name redirects to the tree's current URL.
+    """
+    resolved = _resolve_job_ref(job_id)
+    if resolved.retired:
+        return _redirect_to_canonical(resolved)
+    from app.models import Job
+    db_job = db.session.get(Job, resolved.job_id)
+    if db_job is not None and getattr(db_job, "deleted_at", None) is not None:
+        abort(404)
+    if _job_shows_tree(resolved.job_id, db_job):
+        return _render_job_viewer(resolved.job_id, resolved.current_name)
+    return _render_job_status(resolved.job_id, resolved.current_name, db_job)
+
+
+@bp.route('/job/<job_id>/status')
+def job_status(job_id):
+    """The progress page, at its own address once /job/<x> shows the tree.
+
+    Linked from the viewer as "Run details": log downloads, the submission
+    warnings and the pipeline summary live only here.
+    """
+    resolved = _resolve_job_ref(job_id)
+    if resolved.retired:
+        return _redirect_to_canonical(resolved, "/status")
+    from app.models import Job
+    db_job = db.session.get(Job, resolved.job_id)
+    if db_job is not None and getattr(db_job, "deleted_at", None) is not None:
+        abort(404)
+    return _render_job_status(resolved.job_id, resolved.current_name, db_job,
+                              details_page=True)
+
+
+def _render_job_status(job_id, job_name, job_record, details_page=False):
+    from app.services.job_name_service import job_path
+    from app.services.job_title_service import display_title
     from app.workers.queue import get_job_status
     status_info = get_job_status(job_id)
 
@@ -971,17 +1064,16 @@ def job_status(job_id):
     # informative tree (two sequences, or a set that is all one sequence). Shown
     # here because the submit page redirects immediately, so a toast there would
     # be gone before it was read.
-    from app.models import Job
-    job_record = db.session.get(Job, job_id)
-    if job_record is not None and getattr(job_record, "deleted_at", None) is not None:
-        abort(404)
     input_warnings = []
     if job_record and isinstance(job_record.metrics, dict):
         input_warnings = job_record.metrics.get("input_warnings") or []
 
     return render_template('job_status.html', job_id=job_id,
                            status=status_info.get('status', 'unknown'),
-                           input_warnings=input_warnings)
+                           input_warnings=input_warnings,
+                           tree_url=job_path(job_id, job_name or ""),
+                           page_title=display_title(job_record),
+                           details_page=details_page)
 
 
 # Alan 11/8/26 - /job/<id>/ (trailing slash) answered 404 even for jobs that
@@ -989,12 +1081,13 @@ def job_status(job_id):
 # decoy id keeps answering 404 so the honeytoken still trips on this spelling.
 @bp.route('/job/<job_id>/')
 def job_status_trailing_slash(job_id):
-    if not validate_job_id(job_id):
+    from app.services.job_name_service import looks_like_name
+    if not validate_job_id(job_id) and not looks_like_name(job_id):
         abort(400)
     from app.services.security_honeytokens import honeytoken_hit
     if honeytoken_hit(request.path):
         abort(404)
-    return redirect(url_for('main.job_status', job_id=job_id), code=308)
+    return redirect(url_for('main.job_page', job_id=job_id), code=308)
 
 
 @bp.post('/job/<job_id>/retry-mycomap-ncbi')
@@ -1033,7 +1126,7 @@ def retry_mycomap_ncbi(job_id):
     rerun = dict(metrics.get("mycomap_blast_rerun") or {})
     if rerun.get("ncbi_fallback_local_only") or rerun.get("ncbi_recompute_pending"):
         flash("An NCBI follow-up is already scheduled for this tree.", "info")
-        return redirect(url_for("main.job_viewer", job_id=job_id))
+        return redirect(_job_path(job_id))
 
     # A deterministic short lock prevents repeated clicks from queuing parallel
     # appends and recomputes. The existing recheck is still idempotent if a
@@ -1047,7 +1140,7 @@ def retry_mycomap_ncbi(job_id):
         abort(503)
     if not acquired:
         flash("An NCBI retry has already been requested.", "info")
-        return redirect(url_for("main.job_viewer", job_id=job_id))
+        return redirect(_job_path(job_id))
     previous_metrics = dict(metrics)
     try:
         rerun["ncbi_fallback_local_only"] = True
@@ -1083,13 +1176,28 @@ def retry_mycomap_ncbi(job_id):
             logger.exception("Could not release NCBI retry lock for job %s", job_id)
         abort(503)
     flash("MycoMap NCBI retry queued. The tree will rebuild if new sequences arrive.", "success")
-    return redirect(url_for("main.job_viewer", job_id=job_id))
+    return redirect(_job_path(job_id))
 
 from app.config import Config
 import json
 
+def _job_path(job_id):
+    from app.services.job_name_service import job_path
+    return job_path(job_id)
+
+
 @bp.route('/job/<job_id>/view')
 def job_viewer(job_id):
+    """The viewer's old address: every /view link redirects to /job/<x>."""
+    resolved = _resolve_job_ref(job_id)
+    from app.models import Job
+    db_job = db.session.get(Job, resolved.job_id)
+    if db_job is not None and getattr(db_job, "deleted_at", None) is not None:
+        abort(404)
+    return _redirect_to_canonical(resolved)
+
+
+def _render_job_viewer(job_id, job_name=None):
     # Check access control (View Mode)
     db_job, error_msg, status_code = check_job_access(job_id, mode="view")
     if error_msg:
@@ -1107,6 +1215,15 @@ def job_viewer(job_id):
     if db_job and db_job.user_id is not None:
         if not current_user.is_authenticated or current_user.id != db_job.user_id:
             view_only = True
+
+    # Jobs finished before automatic titles existed get theirs on first view.
+    from app.models import Job as _Job
+    if isinstance(db_job, _Job) and not db_job.auto_title:
+        # Through the row lock, like the tree-edit hooks, so an edit landing
+        # meanwhile cannot have its newer title overwritten by this one.
+        from app.services.job_title_service import refresh_auto_title_for
+        refresh_auto_title_for(job_id)
+        db.session.refresh(db_job)
 
     # Fetch job details for display
     job_dir = Config.JOB_DIR / job_id
@@ -1234,9 +1351,67 @@ def job_viewer(job_id):
         and not rerun_state.get("ncbi_recompute_pending")
     )
 
+    # Alan 12/16/26 - When the tree was built and when the BLAST searches behind
+    # it ran (job_dates_service.py). Display only; never stops the render.
+    try:
+        from app.services.job_dates_service import stamped_blast_searches, tree_build_dates
+        tree_dates = tree_build_dates(job_dir, db_job)
+        blast_searches = stamped_blast_searches(job_details.get("sequence_metadata"))
+    except Exception:
+        logger.exception("Could not resolve tree/BLAST dates for job %s", job_id)
+        tree_dates, blast_searches = {}, []
+
+    social = _job_social_meta(job_id, job_dir, job_name)
+    from app.services.job_title_service import SITE_SUFFIX, display_title
+    shown_title = display_title(db_job)
+    if shown_title:
+        social["title"] = shown_title + SITE_SUFFIX
+    else:
+        shown_title = social["title"].removesuffix(SITE_SUFFIX)
+    owner_signed_in = bool(
+        db_job is not None and db_job.user_id is not None
+        and current_user.is_authenticated and current_user.id == db_job.user_id
+    )
+    tree_naming = {
+        "title": getattr(db_job, "title", None) or "",
+        "auto_title": getattr(db_job, "auto_title", None) or shown_title,
+        "display_title": shown_title,
+        "name": job_name or "",
+        "url": social["url"],
+        "url_base": url_for("main.job_page", job_id="x", _external=True,
+                            _scheme="https")[:-1],
+        "id_url": url_for("main.job_page", job_id=job_id, _external=True, _scheme="https"),
+        # A title follows the ordinary edit rule; a custom URL is a claim on a
+        # shared namespace, so only the signed-in owner of an owned tree.
+        "can_edit_title": bool(not view_only and db_job is not None),
+        "can_claim_url": owner_signed_in,
+        "ownerless": bool(db_job is None or db_job.user_id is None),
+        "status_url": url_for("main.job_status", job_id=job_name or job_id),
+        # The tree as plain text, by id so the link survives a rename.
+        "newick_url": url_for("main.job_tree_newick", job_id=job_id, _external=True,
+                              _scheme="https"),
+    }
+
+    # Alan 12/17/26 - A one-click tree for a single observation: the viewer
+    # offers a ready-made comment for that observation (comment_image_modal).
+    comment_target = None
+    job_metrics = db_job.metrics if db_job and isinstance(db_job.metrics, dict) else {}
+    for site, key in (("inat", "inat_observation_id"), ("mo", "mo_observation_id")):
+        try:
+            observation_id = int(job_metrics.get(key) or 0)
+        except (TypeError, ValueError):
+            observation_id = 0
+        if observation_id > 0:
+            comment_target = {"site": site, "id": observation_id}
+            break
+
     return render_template(
         'job_viewer.html', job_id=job_id, job_details=job_details, view_only=view_only,
-        social=_job_social_meta(job_id, job_dir),
+        social=social,
+        tree_naming=tree_naming,
+        comment_target=comment_target,
+        tree_dates=tree_dates,
+        blast_searches=blast_searches,
         type_specimens=type_specimens,
         tip_record_refs=tip_record_refs,
         dirty_reads=dirty_reads,
@@ -1249,7 +1424,7 @@ def job_viewer(job_id):
     )
 
 
-def _job_social_meta(job_id, job_dir):
+def _job_social_meta(job_id, job_dir, job_name=None):
     """Open Graph / Twitter card values for the viewer's <head>.
 
     Server-rendered because link-preview crawlers do not run JavaScript. The
@@ -1275,7 +1450,9 @@ def _job_social_meta(job_id, job_dir):
                             _external=True, _scheme="https")
     return {
         **meta,
-        "url": url_for("main.job_viewer", job_id=job_id, _external=True, _scheme="https"),
+        # Canonical: the custom URL when the tree has one, else /job/<id>.
+        "url": url_for("main.job_page", job_id=job_name or job_id, _external=True,
+                       _scheme="https"),
         "image_url": image_url,
         "image_width": PREVIEW_WIDTH,
         "image_height": PREVIEW_HEIGHT,
@@ -1310,6 +1487,64 @@ def job_social_preview(job_id):
     response = send_file(BytesIO(data), mimetype="image/png", etag=signature,
                          max_age=3600, conditional=True)
     response.headers["Cache-Control"] = "public, max-age=3600"
+    return response
+
+
+@bp.route('/job/<job_id>/comment-image/<key>.png')
+@limiter.limit("240 per minute")
+def job_comment_image(job_id, key):
+    """A frozen comment image (comment_image_service), hot-linked from
+    iNaturalist / Mushroom Observer comments. Never redrawn, so it is served as
+    immutable; a deleted job answers 404 like every other job URL."""
+    _, error_msg, status_code = check_job_access(job_id, mode="view")
+    if error_msg:
+        abort(404 if status_code in (401, 403) else status_code)
+    from app.services.comment_image_service import image_path
+
+    path = image_path(Config.JOB_DIR / job_id, key)
+    if path is None or not path.is_file():
+        abort(404)
+    response = send_file(str(path), mimetype="image/png", max_age=31536000, conditional=True)
+    response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+    return response
+
+
+@bp.route('/job/<job_id>/tree.newick')
+@limiter.limit("120 per minute")
+def job_tree_newick(job_id):
+    """The tree as it is shown, as plain Newick text served inline.
+
+    For people and AI tools handed a tree link: the viewer draws the tree with
+    JavaScript, so a fetcher that reads only HTML (ChatGPT, scripts) saw the
+    run details and no topology, and the /api/ downloads are attachments of
+    unknown type. Same public "view" access as the viewer; pruning, rerooting,
+    renames and (unless ?type_labels=0) type status as in Current Newick.
+    """
+    resolved = _resolve_job_ref(job_id)
+    if resolved.retired:
+        return _redirect_to_canonical(resolved, "/tree.newick")
+    _, error_msg, status_code = check_job_access(resolved.job_id, mode="view")
+    if error_msg:
+        abort(404 if status_code in (401, 403) else status_code)
+
+    from app.services.tree_io import current_tree_newick_text
+
+    type_labels = request.args.get("type_labels") not in ("0", "false")
+    try:
+        text = current_tree_newick_text(Config.JOB_DIR / resolved.job_id, type_labels=type_labels)
+    except Exception:
+        logger.exception("Could not read the current tree for job %s", resolved.job_id)
+        abort(500)
+    if text is None:
+        return Response("No tree has been built for this job yet.\n", status=404,
+                        mimetype="text/plain")
+    if not text.endswith("\n"):
+        text += "\n"
+    response = Response(text, mimetype="text/plain")
+    filename = f"{resolved.current_name or resolved.job_id}.newick"
+    response.headers["Content-Disposition"] = f'inline; filename="{filename}"'
+    response.headers["Cache-Control"] = "no-cache"
+    response.headers["X-Robots-Tag"] = "noindex"
     return response
 
 

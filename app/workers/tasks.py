@@ -54,6 +54,19 @@ from app.workers.events import (
 logger = logging.getLogger(__name__)
 
 
+def _tree_page_path(job_id):
+    """/job/<name or id> for the completed event (a recomputed tree may have a name)."""
+    from flask import has_app_context
+    if not has_app_context():
+        return f"/job/{job_id}"
+    try:
+        from app.services.job_name_service import current_name
+        return f"/job/{current_name(job_id) or job_id}"
+    except Exception:
+        logger.exception("Could not look up the custom URL of job %s", job_id)
+        return f"/job/{job_id}"
+
+
 def _publish_org_refresh_progress(job, wait_details):
     """Share each MycoMap.org rerun's state with the browser that polls this job.
 
@@ -1024,15 +1037,17 @@ def run_recompute_job(job_id: str, params_dict: dict) -> dict:
                 metrics["recompute_completed_at"] = datetime.now(timezone.utc).isoformat()
                 db_job.metrics = metrics
                 db_job.status = "completed"
+                from app.services.job_title_service import refresh_auto_title
+                refresh_auto_title(db_job)
                 db.session.commit()
 
         publish_job_completed(
             job_id,
-            view_url=f"/job/{job_id}/view",
+            view_url=_tree_page_path(job_id),
             result_files={
                 "tree_newick": f"/api/job/{job_id}/download/tree/newick",
                 "tree_nexus": f"/api/job/{job_id}/download/tree/nexus",
-                "fasta_original": f"/api/job/{job_id}/download/fasta/original",
+                "fasta_processed": f"/api/job/{job_id}/download/fasta/processed",
                 **({"mrbayes": f"/api/job/{job_id}/download/mrbayes"}
                    if (job_dir / "tree" / "mrbayes_input.nex").is_file() else {}),
                 **({"alignment_inspection": f"/api/job/{job_id}/download/alignment/inspection"}
@@ -2871,6 +2886,8 @@ def run_phylo_job(job_params: dict) -> dict:
                 metrics["trimming_details"] = job_params.get("trimming_details")
                 db_job.metrics = metrics
                 db_job.status = "completed"
+                from app.services.job_title_service import refresh_auto_title
+                refresh_auto_title(db_job)
                 db.session.commit()
 
                 # If this tree was built from local-only MycoMap results
@@ -3055,11 +3072,11 @@ def run_phylo_job(job_params: dict) -> dict:
             # Publish completion
             publish_job_completed(
                 job_id,
-                view_url=f"/job/{job_id}/view",
+                view_url=_tree_page_path(job_id),
                 result_files={
                     "tree_newick": f"/api/job/{job_id}/download/tree/newick",
                     "tree_nexus": f"/api/job/{job_id}/download/tree/nexus",
-                    "fasta_original": f"/api/job/{job_id}/download/fasta/original",
+                    "fasta_processed": f"/api/job/{job_id}/download/fasta/processed",
                     **({"mrbayes": f"/api/job/{job_id}/download/mrbayes"}
                        if (job_dir / "tree" / "mrbayes_input.nex").is_file() else {}),
                     **({"alignment_inspection": f"/api/job/{job_id}/download/alignment/inspection"}

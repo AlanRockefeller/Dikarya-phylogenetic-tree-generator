@@ -336,6 +336,47 @@ does not give the user their tree back.
 
 Do not attempt to use sudo for anything else. The tree user is intentionally restricted and should not be able to open a root shell, run arbitrary systemctl commands, edit sudoers, or restart unrelated services.
 
+## Running a MycoMap BLAST yourself (agents)
+
+For sequence-identification work, **use MycoMap BLAST rather than NCBI BLAST
+directly**. MycoMap.org returns MycoMap's own database (iNaturalist/Mushroom
+Observer sequences, many never deposited in GenBank) *and* an NCBI search in
+one result, and NCBI's own URL API can sit in `WAITING` for half an hour.
+
+The `tree` account has its own copy of the MycoMap.org key in
+`~/.dikarya/mycomap_org.env` (mode 600, one line `MYCOMAP_ORG_API_KEY=...`;
+added 2026-12-17). The production copy in
+`/etc/dikarya/dikarya.environment.live` is root-only. Load the key into the
+environment and call the same service function the Tree Builder uses. Never
+echo, log or paste the key:
+
+```bash
+set -a; . ~/.dikarya/mycomap_org.env; set +a
+.venv/bin/python - query.fasta <<'EOF'
+import sys, json; sys.path.insert(0, '.')
+from app.services.mycomap_org_service import search_from_query
+r = search_from_query(open(sys.argv[1]).read(), min_identity=75, max_sequences=250,
+                      time_budget=300)
+print(r['result_url'], r['local_count'], r['ncbi_count'], r['pending_sources'], r['errors'])
+json.dump(r, open('hits.json', 'w'), default=str)
+EOF
+```
+
+- One query sequence per call, 50-20,000 bp. `max_sequences` is rounded up
+  to 50/100/250/500.
+- Each hit in `r['sequences']` has `name`, `sequence`, `hit_source` (`local`
+  or `ncbi`), `accession`, `identity`, `query_cover`, `taxon` and `location`.
+  `identity` is BLAST identity over the aligned region only, so read it
+  together with `query_cover`.
+  `r['result_url']` is the mycomap.org page for the same search.
+- Inside the sandbox, list `mycomap.org` and `eutils.ncbi.nlm.nih.gov` in
+  `allowed_domains`.
+- A `DEGRADED ncbi_pacing_unavailable` warning only means Redis is
+  unreachable from the sandbox. It falls back to local pacing and is harmless.
+- `search_availability()` refuses for 10 minutes after a 401/403. If the key
+  is refused, it has been revoked or disabled at mycomap.org/admin/api-keys.
+  Tell the user; do not retry in a loop.
+
 ## What's New / Changelog System
 
 The "What's New" page at `/whats-new` shows changelog entries stored in PostgreSQL, linked from the global bar's What's New menu and the footer (both defined in `app/navigation.py`; see "Site navigation" below).
@@ -871,6 +912,26 @@ When a new CLI version is published:
   view page and this image: Twitterbot honours robots.txt, so without it no
   tree link showed a card on X. Inspect or redraw one job's card with
   `scripts/dikarya_social_preview.py <job_id> [--out f.png | --force]`.
+- **Comment images (added 2026-12-17) are frozen, not cached.**
+  `app/services/comment_image_service.py` draws a 900 px-wide PNG of the tree
+  around one tip (the link preview's tip selection, about 25 tips) for pasting
+  into an iNaturalist (Markdown) or Mushroom Observer (Textile) comment; both
+  sites hot-link it and shrink it to their column, so legibility is the label
+  size as a share of the width (`LABEL_WIDTH_SHARE`), not pixels. It breaks
+  long branches earlier than the viewer (15% / 4x, tuned on 400 recent trees);
+  the viewer's 25% / 6x stays as it is. Images live in
+  `var/jobs/<id>/comment_images/comment-<key>.png`, keyed on the tree state
+  plus focal tip, are never redrawn or pruned, and are served immutable from
+  `/job/<id>/comment-image/<key>.png`; unlike `social/` they are **not** safe
+  to delete, because posted comments point at them. `GET
+  /api/job/<id>/comment-image?tip=` (view access) returns the URL and both
+  snippets; the viewer's modal is `partials/comment_image_modal.html`, opened
+  from the tip node menu, Download -> Share, and a hint on one-click
+  single-observation trees. Dikarya never posts to iNaturalist; the only
+  comment it posts is the existing automatic one on a one-click Mushroom
+  Observer tree, which now carries the image (`_comment_image_url()`, best
+  effort, `DEGRADED mo_comment_image_failed` without it). Bump
+  `COMMENT_RENDER_VERSION` when the drawing changes; old images keep theirs.
 - **MycoMap BLAST can be limited to MycoMap.com projects** (the optional
   project box in the Tree Builder's MycoMap BLAST panel, added 2026-12-06).
   `app/services/mycomap_project_blast_service.py` resolves names/IDs against
@@ -1092,6 +1153,40 @@ When a new CLI version is published:
   two both earns a warning and invalidates any existing one. The worker
   refreshes `job_params` *and* the `Job.metrics` copy, because
   `app/main/routes.py` renders the status page from the latter.
+- **A tree's link is `/job/<id>` or `/job/<name>`, never `/view` (since
+  2026-12-15).** `main.job_page` shows whatever state the job is in: the
+  progress page while a build or recompute is `queued`/`running` or no tree
+  exists yet (it reloads into the tree when the run finishes), the viewer
+  otherwise. The progress page also lives at `/job/<x>/status` ("Run details"
+  in the viewer, the only home of the log downloads and input warnings), and
+  `/job/<x>/view` 301s to the canonical URL with its query string. Build links
+  with `job_path()` / `job_url()` / `current_names()` from
+  `app/services/job_name_service.py`, not `url_for('main.job_viewer')`.
+  - **Custom names** (`job_name` table) share the `/job/` namespace with ids:
+    `A-Z a-z 0-9 - _ .`, 1-80, letter/digit at both ends, no `..`, capitals
+    kept but unique case-insensitively (`name_key`). First come first served,
+    no word list; refused only when it is a job id (existing, UUID-shaped,
+    or the honeytoken) or held/once held by another tree. A retired name (owner
+    changed or removed it, or the tree was deleted) is never freed and 301s to
+    the tree's current URL -- do not add a "release" path. No foreign key to
+    `job` on purpose, so a purge keeps the names reserved.
+  - `generate_job_id()` skips claimed names, because `boletus` is valid id
+    syntax. Names only ever resolve to an id; a file path still comes from the
+    id through `validate_job_id()`.
+  - Only the signed-in owner of an owned tree claims a name (20 changes/hour,
+    counted from `job_name` rows); anyone who can edit the tree sets its
+    `title`. Typing a name only *suggests* a URL (`/custom-url/check`); nothing
+    is reserved until `PUT /api/job/<id>/custom-url`.
+  - **`job.title` is only ever typed; `job.auto_title` is never typed.**
+    `job_title_service.compute_auto_title()`: the observation for iNat/MO
+    one-click trees, else the most common genus over every tip (a tip whose
+    label names no genus is read through its submitted FASTA header). Written
+    by the worker on completion/recompute, by the tip-changing tree edits (an
+    `after_request` on the api and api_v1 blueprints), on first view of a tree
+    that has none, and by `scripts/dikarya_backfill_auto_titles.py`.
+  - A name-shaped miss under `/job/` is scored like a missing id
+    (`job_enumeration`), not `job_id_malformed`. robots.txt allows link-preview
+    bots the whole `/job/` prefix; every other crawler stays on `Disallow: /job`.
 - **Job IDs come in two shapes and both stay valid forever.** Jobs minted
   before 2026-09-09 are UUID4; new ones are a short lowercase base36 string
   (`/job/aq7c/view`), minted by `generate_job_id()` in

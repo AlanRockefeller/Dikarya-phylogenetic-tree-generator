@@ -9,11 +9,11 @@
         scroll-margin-top: 6rem;
     }
 
-    .help-page .help-copy p + p {
+    .help-page.help-copy p + p {
         margin-top: .85rem;
     }
 
-    .help-page .help-copy a:not(.help-action) {
+    .help-page.help-copy a:not(.help-action) {
         color: #9a7a33;
         font-weight: 600;
         text-decoration: underline;
@@ -21,15 +21,15 @@
         text-underline-offset: 3px;
     }
 
-    .dark .help-page .help-copy a:not(.help-action) {
+    .dark .help-page.help-copy a:not(.help-action) {
         color: var(--journal-gold-light);
     }
 
-    .help-page .help-copy li + li {
+    .help-page.help-copy li + li {
         margin-top: .45rem;
     }
 
-    .help-page .help-copy code {
+    .help-page.help-copy code {
         font-family: var(--mono);
     }
 </style>
@@ -141,6 +141,14 @@
                     unknown collection falls, checking relationships quickly, and deciding what deserves closer
                     investigation. It is much faster, and for routine identification the slower methods usually do
                     not add enough practical benefit to justify running them every time.
+                </p>
+                <p class="mt-3 leading-relaxed">
+                    Wondering whether the Tree Builder's <strong>Thorough Tree</strong> button would change your answer?
+                    We rebuilt 60 real trees both ways:
+                    <a href="{{ url_for('main.quick_vs_thorough') }}">Quick Tree or Thorough Tree? What actually changes</a>.
+                    To compare for yourself, open the same 151-sequence <em>Rhizomarasmius</em> dataset built as a
+                    <a href="{{ url_for('main.job_page', job_id='0xh6') }}">Quick Tree</a> and as a
+                    <a href="{{ url_for('main.job_page', job_id='74zw') }}">Thorough Tree</a>.
                 </p>
                 <div class="mt-5 border-l-4 border-amber-500 bg-amber-50 p-4 text-amber-950 dark:bg-amber-900/20 dark:text-amber-100">
                     <p class="font-semibold">
@@ -295,6 +303,18 @@
                             <strong>Show N selected tips on map</strong>. Click <strong>Show all</strong> in the map's
                             header to bring every pin back. With nothing selected, a tip's <strong>Show on map</strong>
                             just moves the map to that tip's pin.
+                        </p>
+                    </div>
+                    <div>
+                        <h3 class="dk-h3 text-journal-dark dark:text-journal-gold-light">Commenting on an observation with the tree</h3>
+                        <p class="mt-2 leading-relaxed">
+                            Right-click a tip that is an iNaturalist or Mushroom Observer observation and choose
+                            <strong>Copy iNat comment</strong> (or <strong>Copy MO comment</strong>), or use
+                            <strong>Download &rarr; Comment on iNaturalist / MO</strong> for the highlighted sequence.
+                            You get a picture of the tree around that sequence, linked to the tree, as text to paste
+                            into a comment: Markdown for iNaturalist, Textile for Mushroom Observer. The picture shows
+                            the tree as it was when you copied it, so later edits do not change what the comment shows;
+                            the link always opens the current tree. You paste the comment yourself; the only comment Dikarya posts is the one a one-click Mushroom Observer tree adds to its own observation, which now carries the same picture.
                         </p>
                     </div>
                     <div>
@@ -713,9 +733,15 @@ ACGTACGTACGT...</code></pre>
 
             <section id="downloads" aria-labelledby="downloads-title">
                 <h2 id="downloads-title" class="dk-h2 text-journal-dark dark:text-gray-100">Downloads</h2>
-                <p class="mt-3">The finished tree toolbar exposes the files that exist for that analysis:</p>
+                <p class="mt-3">The tree viewer's <strong>Download</strong> menu lists the files that exist for that analysis.
+                    The same files, plus the pipeline logs, are under <strong>Downloads</strong> on the tree's
+                    <strong>Run details</strong> page:</p>
                 <ul class="mt-4 list-disc pl-6 leading-relaxed">
                     <li><strong>Original Newick</strong> and <strong>Current Newick</strong> for the untouched and currently displayed trees.</li>
+                    <li><strong>Newick as plain text</strong>, the current tree at its own address,
+                        <code>https://dikarya.us/job/&lt;id&gt;/tree.newick</code>, shown in the browser rather than downloaded.
+                        Give that link to ChatGPT, Claude or a script when you want it to read the tree itself: the tree page
+                        draws the tree with JavaScript, which those tools do not run.</li>
                     <li><strong>NEXUS Tree</strong>, using the edited/pruned NEXUS tree when one exists.</li>
                     <li><strong>Processed Input FASTA</strong>, the processed unaligned sequence set used to build the tree, and
                         <strong>Edited FASTA</strong>, that same sequence set with your pruning and tip

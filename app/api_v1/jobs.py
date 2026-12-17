@@ -86,6 +86,11 @@ def _serialized_bool(info, job, field):
 def serialize_job(job):
     """Build the v1 job resource for a Job row."""
     info = _load_input_info(job.id)
+    try:
+        from app.services.job_name_service import current_name
+        name = current_name(job.id)
+    except Exception:
+        name = None
     return {
         "id": job.id,
         "status": job.status,
@@ -129,11 +134,17 @@ def serialize_job(job):
             "mcmc_stop_early":  coerce_bool(info.get("mcmc_stop_early"), default=False)[0],
         },
         "metrics": job.metrics or {},
+        # Read-only here: a tree is named, and its custom URL claimed, in the
+        # viewer. `title` is the typed one, else the automatic one.
+        "title": getattr(job, "title", None) or getattr(job, "auto_title", None) or None,
+        "custom_url": (url_for("main.job_page", job_id=name, _external=True)
+                       if name else None),
         "links": {
             "self":   url_for("api_v1.get_job", job_id=job.id, _external=False),
             "events": url_for("api_v1.job_events", job_id=job.id, _external=False),
             "files":  url_for("api_v1.list_job_files", job_id=job.id, _external=False),
-            "view":   url_for("main.job_viewer", job_id=job.id, _external=True),
+            # The tree's canonical page: its custom URL, else /job/<id>.
+            "view":   url_for("main.job_page", job_id=name or job.id, _external=True),
         },
     }
 

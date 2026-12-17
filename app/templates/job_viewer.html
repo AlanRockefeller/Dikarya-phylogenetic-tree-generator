@@ -8,8 +8,19 @@
 
 {# The tree, its toolbar and the settings panel use the whole window width. #}
 {% block main_width %}max-w-none{% endblock %}
+{#- Pages rendered without the naming context (tests, older callers) get a
+    read-only default: the plain heading and no naming panel. -#}
+{% if tree_naming is not defined %}
+{% set tree_naming = {"title": "", "auto_title": "Tree Viewer", "display_title": "Tree Viewer",
+    "name": "", "url": "", "url_base": "", "id_url": "", "can_edit_title": False,
+    "can_claim_url": False, "ownerless": True, "status_url": "/job/" ~ job_id ~ "/status",
+    "newick_url": "/job/" ~ job_id ~ "/tree.newick"} %}
+{% endif %}
 
 {% block head %}
+{# The tree is drawn by JavaScript, so a reader that fetches only the HTML (ChatGPT,
+   scripts) finds the topology here, and in the Download menu's plain-text link. #}
+<link rel="alternate" type="text/plain" title="This tree in Newick format" href="{{ tree_naming.newick_url }}">
 <link rel="stylesheet" href="{{ url_for('static', filename='vendor/viewer-fonts.css') }}">
 {# Reserve the scrollbar's space from the start. The tree is fitted to the pane's width,
    so a scrollbar appearing once the tall tree had drawn narrowed the pane and set off a
@@ -143,7 +154,7 @@
 <link rel="stylesheet" href="{{ url_for('static', filename='css/tree_viewer.css') }}?v=33">
 <link rel="stylesheet" href="{{ url_for('static', filename='css/phylotree.css') }}?v=4">
 <link rel="stylesheet" href="{{ url_for('static', filename='css/phylotree-menus.css') }}?v=3">
-<link rel="stylesheet" href="{{ url_for('static', filename='css/alignment_viewer.css') }}?v=23">
+<link rel="stylesheet" href="{{ url_for('static', filename='css/alignment_viewer.css') }}?v=25">
 {% endblock %}
 
 {% block content %}
@@ -178,13 +189,19 @@
 <div class="mb-4">
     <div class="flex flex-col lg:flex-row lg:items-end gap-3">
         <div class="min-w-0">
-            <h1 class="dk-h1 text-journal-dark dark:text-gray-100 flex items-center">
-                <i class="fas fa-tree text-journal-gold mr-3"></i>
+            <h1 class="dk-h1 text-journal-dark dark:text-gray-100 flex items-center min-w-0">
+                <i class="fas fa-tree text-journal-gold mr-3 shrink-0"></i>
+                <span id="tree-title-text" class="min-w-0 break-words">{{ tree_naming.display_title }}</span>
                 {% if view_only %}
-                Tree Viewer <span class="ml-3 text-lg font-normal text-gray-400 dark:text-gray-500">(Viewing
+                <span class="ml-3 text-lg font-normal text-gray-400 dark:text-gray-500 shrink-0">(Viewing
                     Only)</span>
-                {% else %}
-                Tree Viewer
+                {% endif %}
+                {% if tree_naming.can_edit_title %}
+                <button type="button" data-open-tree-naming id="btn-edit-tree-name"
+                    class="ml-2 shrink-0 rounded p-1.5 text-base text-gray-400 hover:text-journal-gold focus:outline-none focus:ring-2 focus:ring-journal-gold dark:text-gray-500"
+                    title="Name this tree and set its URL" aria-label="Name this tree and set its URL">
+                    <i class="fas fa-pen" aria-hidden="true"></i>
+                </button>
                 {% endif %}
             </h1>
             {% set align_raw = job_details.get('alignment_method', 'mafft') %}
@@ -232,6 +249,18 @@
                 <span class="px-2 py-0.5 rounded border border-gray-300 dark:border-gray-600">{{ trim_display }}</span>
                 {% endif %}
                 <span class="px-2 py-0.5 rounded border border-gray-300 dark:border-gray-600">{{ tree }}</span>
+                <a href="{{ tree_naming.status_url }}"
+                    class="px-2 py-0.5 rounded border border-gray-300 dark:border-gray-600 underline decoration-dotted hover:text-journal-gold hover:border-journal-gold transition-colors"
+                    title="Pipeline progress, log downloads and submission notes">Run details</a>
+                {% if tree_dates and tree_dates.get('built_at') %}
+                {% set shown_date = tree_dates.get('recomputed_at') or tree_dates.get('built_at') %}
+                <span id="tree-built-date"
+                    class="px-2 py-0.5 rounded border border-gray-300 dark:border-gray-600"
+                    title="{% if tree_dates.get('recomputed_at') %}Tree built {{ tree_dates.built_at|replace('T', ' ')|replace('Z', ' UTC') }}; recomputed {{ tree_dates.recomputed_at|replace('T', ' ')|replace('Z', ' UTC') }}{% else %}Tree built {{ tree_dates.built_at|replace('T', ' ')|replace('Z', ' UTC') }}{% endif %}"><i class="far fa-calendar mr-1" aria-hidden="true"></i>{{ 'Recomputed' if tree_dates.get('recomputed_at') else 'Built' }} <time data-local-date datetime="{{ shown_date }}">{{ shown_date[:10] }}</time></span>
+                {% endif %}
+                <button type="button" data-copy-tree-link
+                    class="px-2 py-0.5 rounded border border-gray-300 dark:border-gray-600 hover:text-journal-gold hover:border-journal-gold transition-colors"
+                    title="Copy this tree's link"><i class="fas fa-link mr-1" aria-hidden="true"></i>Copy link</button>
                 <span id="notice-rooting"
                     class="hidden min-w-0 max-w-full sm:max-w-[32rem] items-center gap-1.5 px-2 py-0.5 rounded border border-journal-gold/60 bg-journal-gold/10 text-journal-dark dark:text-gray-100">
                     <i class="fas fa-anchor text-journal-gold shrink-0"></i>
@@ -273,21 +302,28 @@
                 <summary id="btn-export-menu"
                     class="px-3 py-2 text-sm font-medium rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-journal-panel text-gray-700 dark:text-gray-100 hover:border-journal-gold transition-colors flex items-center gap-2 cursor-pointer select-none"
                     title="Download the tree, a figure, or the sequences">
-                    <i class="fas fa-download"></i> Export <i class="fas fa-chevron-down text-[10px] opacity-70"></i>
+                    <i class="fas fa-download"></i> Download <i class="fas fa-chevron-down text-[10px] opacity-70"></i>
                 </summary>
                 <div id="export-menu"
-                    class="absolute right-0 top-full mt-1 z-40 w-72 max-w-[calc(100vw-2rem)] rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 shadow-lg py-1 text-sm">
+                    class="absolute right-0 top-full mt-1 z-40 w-80 max-w-[calc(100vw-2rem)] rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 shadow-lg py-1 text-sm">
                     <p class="tree-menu-heading">Tree</p>
+                    {# Real hrefs from the server, so the links work before (or without) the
+                       viewer's JavaScript; the controller adds ?type_labels=1 to two of them. #}
                     <button type="button" id="newick-link-pruned" class="tree-menu-item"
                         title="The tree as currently displayed, with pruning, renames and rooting applied">
-                        Current Newick
+                        Current Newick <span class="tree-menu-hint">as shown</span>
                     </button>
-                    <a id="newick-link-original" href="#" target="_blank" class="tree-menu-item"
-                        title="The tree exactly as the tree builder produced it">
-                        Original Newick
+                    <a id="newick-link-original" href="/api/job/{{ job_id }}/download/tree/newick/original" target="_blank" class="tree-menu-item"
+                        title="The tree exactly as the tree builder produced it, before any pruning, rerooting or renaming">
+                        Original Newick <span class="tree-menu-hint">as built</span>
                     </a>
-                    <a id="nexus-link" href="#" target="_blank" class="tree-menu-item">
-                        NEXUS tree
+                    <a id="nexus-link" href="/api/job/{{ job_id }}/download/tree/nexus" target="_blank" class="tree-menu-item"
+                        title="The current tree in NEXUS format, for FigTree, PAUP* and similar programs">
+                        NEXUS tree <span class="tree-menu-hint">FigTree, PAUP*</span>
+                    </a>
+                    <a id="newick-plain-text-link" href="{{ tree_naming.newick_url }}" target="_blank" rel="noopener" class="tree-menu-item"
+                        title="The current tree as plain text at its own address, {{ tree_naming.newick_url }}. Opens in the browser; paste the link into ChatGPT, Claude or a script to let it read the tree">
+                        Newick as plain text <span class="tree-menu-hint">link for AI &amp; scripts</span>
                     </a>
                     <label id="export-type-labels-row" class="tree-menu-item cursor-pointer" style="justify-content: flex-start; align-items: center; gap: 0.5rem;"
                         title="Append each type specimen's status to its label in the Newick and NEXUS downloads, e.g. &quot;NR_131851 Cortinarius rubrobrunneus (holotype)&quot;">
@@ -307,6 +343,12 @@
                     <button type="button" id="btn-save-png" class="tree-menu-item">PNG</button>
                     <button type="button" id="btn-save-jpg" class="tree-menu-item">JPG</button>
 
+                    <p class="tree-menu-heading">Share</p>
+                    <button type="button" id="btn-comment-image" data-open-comment-image class="tree-menu-item"
+                        title="A picture of the tree around the highlighted sequence, linked to this tree, ready to paste into an iNaturalist or Mushroom Observer comment">
+                        Comment on iNaturalist / MO
+                    </button>
+
                     <p class="tree-menu-heading">Sequences</p>
                     <a id="fasta-edited" download class="tree-menu-item edited-fasta-link is-unavailable" aria-disabled="true"
                         tabindex="-1" title="Available after pruning or renaming sequences.">
@@ -314,9 +356,9 @@
                         <span class="tree-menu-hint edited-fasta-hint-unavailable">after prune or rename</span>
                         <span class="tree-menu-hint edited-fasta-hint-available">edits applied</span>
                     </a>
-                    <a id="fasta-original" href="#" target="_blank" class="tree-menu-item"
-                        title="Unaligned processed sequence set used to build this tree">
-                        Processed input FASTA
+                    <a id="fasta-original" href="/api/job/{{ job_id }}/download/fasta/processed" target="_blank" class="tree-menu-item"
+                        title="The unaligned sequences the tree was built from, after duplicate removal, orientation and any BLAST additions">
+                        Processed input FASTA <span class="tree-menu-hint">unaligned</span>
                     </a>
                     <a id="export-aligned-fasta" href="/api/job/{{ job_id }}/download/fasta/aligned" download class="tree-menu-item"
                         title="Aligned FASTA before trimming; this is also the tree input when trimming is disabled">
@@ -338,6 +380,11 @@
                         Trimming inspection <span class="tree-menu-hint">.zip</span>
                     </a>
                     {% endif %}
+
+                    <a id="export-run-details" href="{{ tree_naming.status_url }}" class="tree-menu-item"
+                        title="Pipeline, alignment and tree-builder logs are on the Run details page">
+                        Logs <span class="tree-menu-hint">on Run details</span>
+                    </a>
                 </div>
             </details>
 
@@ -1003,6 +1050,22 @@
                 </button>
             </div>
             {% endif %}
+            {# Alan 12/17/26 - One-click tree of a single observation: offer the ready-made
+               comment for it (partials/comment_image_modal.html). Dismissed per job in
+               localStorage; the modal's script shows it. #}
+            {% if comment_target %}
+            <div id="notice-comment-target" role="status" data-site="{{ comment_target.site }}"
+                data-observation-id="{{ comment_target.id }}"
+                class="hidden items-center gap-2 text-sm rounded-lg px-3 py-1.5 bg-blue-50 dark:bg-blue-900/20 text-gray-800 dark:text-gray-100 ring-1 ring-blue-300/60 dark:ring-blue-700/60">
+                <i class="far fa-comment shrink-0 text-blue-600 dark:text-blue-300" aria-hidden="true"></i>
+                <button type="button" data-open-comment-image
+                    class="min-w-0 flex-1 text-left font-medium underline decoration-dotted underline-offset-2 hover:text-journal-gold">
+                    Copy a comment with this tree for {{ 'iNaturalist' if comment_target.site == 'inat' else 'Mushroom Observer' }} observation {{ comment_target.id }}
+                </button>
+                <button type="button" id="notice-comment-target-dismiss" title="Dismiss" aria-label="Dismiss"
+                    class="shrink-0 px-1 text-gray-500 hover:text-gray-800 dark:hover:text-gray-200"><i class="fas fa-times" aria-hidden="true"></i></button>
+            </div>
+            {% endif %}
             {# Filled by refreshClosestTypeNotice() in tree_viewer_controller.js from
                /api/job/<id>/closest-type (closest_type_service), via textContent only. #}
             <div id="notice-closest-type" role="status"
@@ -1428,6 +1491,7 @@
                     <button type="button" data-mobile-trigger="newick-link-pruned">Newick (current)</button>
                     <button type="button" data-mobile-trigger="newick-link-original">Newick (original)</button>
                     <button type="button" data-mobile-trigger="nexus-link">NEXUS</button>
+                    <button type="button" data-mobile-trigger="newick-plain-text-link">Newick (text link)</button>
                     {% if job_details.get('tree_method', '')|lower == 'mrbayes' %}
                     <button type="button" data-mobile-trigger="export-mrbayes">MrBayes files</button>
                     {% endif %}
@@ -1766,6 +1830,21 @@
                 <i class="fas fa-external-link-alt ml-1 text-xs"></i>
             </a>
             {% endif %}
+            {# Alan 12/16/26 - When each BLAST behind this tree ran, so a reader can see how
+               recent the reference data is. Tree Builder searches are stamped on their
+               records; MycoMap's own dates for an imported result are fetched below. #}
+            <div id="blast-dates" class="mt-2{% if not blast_searches and not job_details.get('mycomap_blast_url') %} hidden{% endif %}">
+                <span class="font-semibold">BLAST searches</span>
+                <ul id="blast-dates-list" class="mt-1 space-y-0.5">
+                    {% for search in blast_searches %}
+                    <li>{{ search.label }}: <time data-local-date data-with-time datetime="{{ search.searched_at }}">{{ search.searched_at|replace('T', ' ')|replace('Z', ' UTC') }}</time>
+                        <span class="text-gray-400 dark:text-gray-500">({{ search.records }} record{{ '' if search.records == 1 else 's' }})</span></li>
+                    {% endfor %}
+                    {% if job_details.get('mycomap_blast_url') %}
+                    <li id="blast-dates-mycomap-pending" class="text-gray-400 dark:text-gray-500">MycoMap BLAST: checking dates&hellip;</li>
+                    {% endif %}
+                </ul>
+            </div>
         </div>
         <span>© 2026 Dikarya Project. CC BY 4.0.</span>
     </div>
@@ -1797,6 +1876,83 @@
     // {names: {input header: ["inat:N" | "mo:N" | "gb:ACC", ...]}}. Cards are fetched on demand.
     window.TIP_RECORD_REFS = {{ tip_record_refs|default({}, true)|tojson }};
 </script>
+<script>
+    // Alan 12/16/26 - Tree build date and BLAST dates (job_dates_service.py): shown in
+    // the reader's own time zone, and MycoMap's dates fetched after load.
+    (function () {
+        const BUILT_AT = {{ ((tree_dates or {}).get('recomputed_at') or (tree_dates or {}).get('built_at') or '')|tojson }};
+        const HAS_MYCOMAP = {{ 'true' if job_details.get('mycomap_blast_url') else 'false' }};
+        function formatDate(iso, withTime) {
+            const date = new Date(iso);
+            if (Number.isNaN(date.getTime())) return null;
+            const options = {year: 'numeric', month: 'short', day: 'numeric'};
+            if (withTime) Object.assign(options, {hour: 'numeric', minute: '2-digit'});
+            return date.toLocaleString(undefined, options);
+        }
+        function localize(root) {
+            root.querySelectorAll('time[data-local-date]').forEach(el => {
+                const text = formatDate(el.getAttribute('datetime'), el.hasAttribute('data-with-time'));
+                if (text) el.textContent = text;
+            });
+        }
+        function addSearch(list, label, iso, note) {
+            const item = document.createElement('li');
+            item.append(label + ': ');
+            const time = document.createElement('time');
+            time.setAttribute('datetime', iso);
+            time.setAttribute('data-local-date', '');
+            time.setAttribute('data-with-time', '');
+            time.textContent = iso;
+            item.appendChild(time);
+            if (note) {
+                const span = document.createElement('span');
+                span.className = 'text-gray-400 dark:text-gray-500';
+                span.textContent = ' (' + note + ')';
+                item.appendChild(span);
+            }
+            list.appendChild(item);
+            return item;
+        }
+        async function loadMycomapDates() {
+            const pending = document.getElementById('blast-dates-mycomap-pending');
+            const list = document.getElementById('blast-dates-list');
+            if (!pending || !list) return;
+            let data = null;
+            try {
+                const resp = await fetch(`/api/job/${encodeURIComponent(window.JOB_ID)}/mycomap-blast-dates`,
+                    {headers: {'Accept': 'application/json'}});
+                if (resp.ok) data = await resp.json();
+            } catch (_) { data = null; }
+            const mycomap = data && data.mycomap;
+            pending.remove();
+            if (!mycomap) {
+                const item = document.createElement('li');
+                item.className = 'text-gray-400 dark:text-gray-500';
+                item.textContent = 'MycoMap BLAST: date not available from MycoMap';
+                list.appendChild(item);
+                return;
+            }
+            const built = BUILT_AT ? new Date(BUILT_AT) : null;
+            const searches = Array.isArray(mycomap.searches) ? mycomap.searches : [];
+            searches.forEach(search => {
+                if (!search || typeof search.searched_at !== 'string') return;
+                const later = built && new Date(search.searched_at) > built;
+                const item = addSearch(list, String(search.label || 'MycoMap BLAST'), search.searched_at,
+                    later ? 're-run on MycoMap after this tree was built' : '');
+                localize(item);
+            });
+            if (!searches.length && typeof mycomap.created_at === 'string') {
+                localize(addSearch(list, `${mycomap.site || 'MycoMap'} BLAST created`, mycomap.created_at, ''));
+            }
+        }
+        function init() {
+            localize(document);
+            if (HAS_MYCOMAP) loadMycomapDates();
+        }
+        if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+        else init();
+    })();
+</script>
 
 <script data-viewer-critical="true" src="{{ url_for('static', filename='vendor/d3.v7.min.js') }}"></script>
 <script>
@@ -1814,19 +1970,21 @@
 
 <script data-viewer-critical="true" src="{{ url_for('static', filename='js/phylotree.js') }}?v=28"></script>
 
-<script data-viewer-critical="true" src="{{ url_for('static', filename='js/tree_viewer_phylotree_v2.js') }}?v=138"></script>
+<script data-viewer-critical="true" src="{{ url_for('static', filename='js/tree_viewer_phylotree_v2.js') }}?v=140"></script>
 
 <script data-viewer-critical="true" src="{{ url_for('static', filename='js/tree_viewer_api.js') }}?v=10"></script>
 
 <script src="{{ url_for('static', filename='js/tree_tip_records.js') }}?v=8"></script>
 
-<script src="{{ url_for('static', filename='js/tree_map_view.js') }}?v=11"></script>
+<script src="{{ url_for('static', filename='js/tree_map_view.js') }}?v=12"></script>
 
-<script data-viewer-critical="true" src="{{ url_for('static', filename='js/tree_viewer_controller.js') }}?v=132"></script>
+<script data-viewer-critical="true" src="{{ url_for('static', filename='js/tree_viewer_controller.js') }}?v=133"></script>
 
 {% include 'partials/alignment_viewer_modal.html' %}
+{% include 'partials/tree_naming_modal.html' %}
+{% include 'partials/comment_image_modal.html' %}
 
-<script src="{{ url_for('static', filename='js/alignment_viewer.js') }}?v=30"></script>
+<script src="{{ url_for('static', filename='js/alignment_viewer.js') }}?v=34"></script>
 
 
 

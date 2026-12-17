@@ -416,6 +416,14 @@ def _normalize_sequence_metadata(raw_items):
         # worker makes that tip the tree's sequence of interest. Stored only when set.
         if raw.get("blast_query") is True:
             row["blast_query"] = True
+        # Alan 12/16/26 - Which Tree Builder BLAST search found this record and
+        # when it answered; the viewer lists each search's date in its footer.
+        from app.services.job_dates_service import MAX_BLAST_LABEL, normalize_searched_at
+        blast_label = " ".join(str(raw.get("blast_label") or "").split())[:MAX_BLAST_LABEL]
+        blast_searched_at = normalize_searched_at(raw.get("blast_searched_at"))
+        if blast_label and blast_searched_at:
+            row["blast_label"] = blast_label
+            row["blast_searched_at"] = blast_searched_at
         row["blast_metrics_available"] = bool(raw.get("blast_metrics_available")) or any(
             row[field] is not None
             for field in ("identity", "query_cover", "subject_cover")
@@ -4653,6 +4661,98 @@ def closest_type_specimen(job_id):
         return _server_error(e, where="closest_type")
 
 
+# Alan 12/17/26 - A frozen picture of the tree around one tip, plus Markdown
+# (iNaturalist) and Textile (Mushroom Observer) snippets that link it to the
+# tree, for pasting into an observation comment (comment_image_service).
+# View access: an identifier commenting on someone else's observation is the
+# point. GET because the result is deterministic for (tree state, tip) and
+# drawn at most once.
+@bp.route('/job/<job_id>/comment-image', methods=['GET'])
+@limiter.limit("20 per minute; 200 per hour")
+def job_comment_image_snippet(job_id):
+    if not validate_job_id(job_id):
+        return jsonify({"status": "error", "error": "Invalid job ID format"}), 400
+    _, error_msg, status_code = check_job_access(job_id, mode="view")
+    if error_msg:
+        return jsonify({"status": "error", "error": error_msg}), status_code
+    tip = (request.args.get("tip") or "").strip() or None
+    if tip is not None and len(tip) > 1000:
+        return jsonify({"status": "error", "error": "Tip name is too long."}), 400
+    try:
+        from app.services.comment_image_service import (
+            caption_text, ensure_comment_image, observation_for_tip, snippets,
+        )
+        from app.services.job_name_service import job_url
+        from app.services.social_preview_service import PreviewUnavailable
+
+        job_dir = Config.JOB_DIR / job_id
+        try:
+            image = ensure_comment_image(job_dir, tip)
+        except LookupError:
+            return jsonify({"status": "error",
+                            "error": "That sequence is not in the current tree."}), 404
+        except PreviewUnavailable:
+            return jsonify({"status": "error",
+                            "error": "This job has no tree to draw yet."}), 409
+        image_url = url_for("main.job_comment_image", job_id=job_id, key=image.key,
+                            _external=True, _scheme="https")
+        tree_url = job_url(job_id)
+        caption = caption_text(image)
+        response = jsonify({
+            "status": "ok",
+            "image_url": image_url,
+            "tree_url": tree_url,
+            "caption": caption,
+            "width": image.width,
+            "height": image.height,
+            "focal": image.focal_name,
+            "shown": image.shown,
+            "total": image.total,
+            "observations": observation_for_tip(job_dir, image.focal_name),
+            **snippets(image_url, tree_url, caption),
+        })
+        response.headers["Cache-Control"] = "no-store"
+        return response
+    except Exception as e:
+        return _server_error(e, where="comment_image")
+
+
+# Alan 12/16/26 - MycoMap's own dates for the job's MycoMap BLAST (local and
+# NCBI halves), for the viewer footer. Fetched lazily so page render never
+# waits on MycoMap; the answer is cached in Redis (job_dates_service).
+@bp.route('/job/<job_id>/mycomap-blast-dates', methods=['GET'])
+@limiter.limit("20 per minute; 300 per hour")
+def job_mycomap_blast_dates(job_id):
+    """When MycoMap ran the BLAST this tree imported."""
+    if not validate_job_id(job_id):
+        return jsonify({"status": "error", "error": "Invalid job ID format"}), 400
+    db_job, error_msg, status_code = check_job_access(job_id, mode="view")
+    if error_msg:
+        return jsonify({"status": "error", "error": error_msg}), status_code
+    try:
+        import json  # module-level import is deliberately avoided in this file
+        from app.services.job_dates_service import mycomap_blast_dates
+        job_dir = Config.JOB_DIR / job_id
+        input_info_path = job_dir / "input_info.json"
+        url = ""
+        if validate_safe_file_path(input_info_path, job_dir) and input_info_path.exists():
+            try:
+                with open(input_info_path, "r") as handle:
+                    stored = json.load(handle)
+                if isinstance(stored, dict):
+                    url = str(stored.get("mycomap_blast_url") or "")
+            except (OSError, ValueError):
+                url = ""
+        if not url and db_job is not None and isinstance(db_job.metrics, dict):
+            url = str(db_job.metrics.get("mycomap_blast_url") or "")
+        dates = mycomap_blast_dates(url) if url else None
+        response = jsonify({"status": "ok", "mycomap": dates})
+        response.headers["Cache-Control"] = "no-store"
+        return response
+    except Exception as e:
+        return _server_error(e, where="mycomap_blast_dates")
+
+
 # Alan 12/12/26 - Record cards and map points for the tree viewer's tips
 # (tip_record_service.py). Public like the viewer itself (check_job_access
 # "view"), and it resolves only the references the job's own headers name, so
@@ -5262,7 +5362,7 @@ def rebuild_with_duplicates(job_id):
             "status": "queued",
             "job_id": new_job_id,
             "restored_count": len(restored),
-            "view_url": f"/job/{new_job_id}/view",
+            "view_url": f"/job/{new_job_id}",
             "status_url": f"/job/{new_job_id}",
         }), 202
     except Exception as e:
@@ -5379,7 +5479,7 @@ def rebuild_with_import_filtered(job_id):
             "status": "queued",
             "job_id": new_job_id,
             "restored_count": len(restored),
-            "view_url": f"/job/{new_job_id}/view",
+            "view_url": f"/job/{new_job_id}",
             "status_url": f"/job/{new_job_id}",
         }), 202
     except Exception as e:
@@ -5455,6 +5555,184 @@ def get_job_pipeline_params(job_id):
         "model_selected": selected_model,
         "model_selector": model_selector,
     })
+
+
+# ---------------------------------------------------------------------------
+# Tree title and custom URL (job_title_service / job_name_service)
+# ---------------------------------------------------------------------------
+
+def _naming_payload(db_job):
+    from app.services.job_name_service import current_name, job_url
+    name = current_name(db_job.id)
+    return {
+        "status": "ok",
+        "title": db_job.title or "",
+        "auto_title": db_job.auto_title or "",
+        "display_title": db_job.title or db_job.auto_title or "",
+        "name": name or "",
+        "url": job_url(db_job.id, name or ""),
+    }
+
+
+def _owner_for_custom_url(job_id):
+    """(db_job, None) when the signed-in owner of an owned tree asks, else (None, response)."""
+    db_job, error_msg, status_code = check_job_access(job_id, mode="edit")
+    if error_msg:
+        return None, (jsonify({"status": "error", "error": error_msg}), status_code)
+    if db_job is None or db_job.user_id is None:
+        return None, (jsonify({
+            "status": "error", "code": "ownerless",
+            "error": "Custom URLs are for trees made while signed in.",
+        }), 403)
+    if not current_user.is_authenticated or current_user.id != db_job.user_id:
+        return None, (jsonify({"status": "error",
+                               "error": "Only the tree's owner can set its URL."}), 403)
+    return db_job, None
+
+
+@bp.route('/job/<job_id>/title', methods=['POST'])
+@limiter.limit("60 per minute")
+def set_job_title(job_id):
+    """Set or clear the tree's typed title. Same edit rule as tip renames."""
+    db_job, error_msg, status_code = check_job_access(job_id, mode="edit")
+    if error_msg:
+        return jsonify({"status": "error", "error": error_msg}), status_code
+    if db_job is None:
+        return jsonify({"status": "error",
+                        "error": "This tree predates titles and cannot be named."}), 409
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict) or not isinstance(data.get("title", ""), (str, type(None))):
+        return jsonify({"status": "error", "error": "`title` must be a string."}), 400
+    from app.services.job_title_service import clean_title, refresh_auto_title
+    db_job.title = clean_title(data.get("title"))
+    if not db_job.auto_title:
+        refresh_auto_title(db_job)
+    db.session.commit()
+    logger.info("event=job_title.set job=%s title=%s", job_id,
+                sanitize_log_text(db_job.title or ""))
+    return jsonify(_naming_payload(db_job))
+
+
+@bp.route('/job/<job_id>/custom-url/check', methods=['GET'])
+@limiter.limit("240 per minute")
+def check_custom_url(job_id):
+    """Live availability for the URL box; ?title= returns a suggestion too.
+
+    Nothing is reserved here: a name is claimed only by PUT /custom-url.
+    """
+    db_job, error = _owner_for_custom_url(job_id)
+    if error:
+        return error
+    from app.services.job_name_service import availability, suggest_name
+    name = request.args.get("name")
+    if name is None:
+        name = suggest_name(request.args.get("title") or "")
+        if not name:
+            return jsonify({"status": "ok", "name": "", "available": False,
+                            "code": "empty", "message": ""})
+    verdict = availability(name.strip(), db_job.id)
+    return jsonify({"status": "ok", **verdict})
+
+
+from flask_limiter.util import get_remote_address  # noqa: E402
+from app.services.job_name_service import (  # noqa: E402
+    MAX_CHANGES_PER_HOUR as JOB_NAME_MAX_CHANGES_PER_HOUR,
+)
+
+
+def _custom_url_rate_key():
+    """Per signed-in user: the hourly change limit belongs to the person."""
+    if current_user.is_authenticated:
+        return f"custom-url-user:{current_user.id}"
+    return f"custom-url-ip:{get_remote_address()}"
+
+
+def _custom_url_change_counts(response):
+    """Only a claim or removal that changed the tree's URL uses up a change."""
+    return 200 <= response.status_code < 300 and bool(g.get("custom_url_changed"))
+
+
+def _custom_url_request_is_noop():
+    """Resubmitting the tree's current name exactly changes nothing and is
+    answered even at the hourly limit (the limiter checks before the route)."""
+    if request.method != 'PUT':
+        return False
+    try:
+        data = request.get_json(silent=True) or {}
+        name = data.get("name") if isinstance(data, dict) else None
+        job_id = (request.view_args or {}).get("job_id")
+        if not isinstance(name, str) or not job_id or not validate_job_id(job_id):
+            return False
+        from app.services.job_name_service import current_name
+        return current_name(job_id) == name.strip()
+    except Exception:
+        return False
+
+
+@bp.route('/job/<job_id>/custom-url', methods=['PUT', 'DELETE'])
+@limiter.limit("30 per minute")
+# The job_name rows cannot count changes on their own: alternating between two
+# names reuses the same two rows, so their timestamps undercount. This counter
+# sees every change; the row count in job_name_service stays as a backstop.
+@limiter.limit(f"{JOB_NAME_MAX_CHANGES_PER_HOUR} per hour", key_func=_custom_url_rate_key,
+               deduct_when=_custom_url_change_counts,
+               exempt_when=_custom_url_request_is_noop)
+def set_custom_url(job_id):
+    """Claim (PUT {name}) or remove (DELETE) the tree's custom URL.
+
+    The previous name is retired, never freed: it keeps redirecting here.
+    """
+    db_job, error = _owner_for_custom_url(job_id)
+    if error:
+        return error
+    from app.services.job_name_service import JobNameError, claim, current_name, remove
+    before = current_name(db_job.id)
+    try:
+        if request.method == 'DELETE':
+            remove(db_job.id, current_user.id)
+        else:
+            data = request.get_json(silent=True) or {}
+            name = data.get("name") if isinstance(data, dict) else None
+            if not isinstance(name, str):
+                return jsonify({"status": "error", "code": "invalid",
+                                "error": "`name` must be a string."}), 400
+            claim(db_job.id, name, current_user.id)
+    except JobNameError as exc:
+        response = jsonify({"status": "error", "code": exc.code, "error": exc.message})
+        response.status_code = exc.status
+        if exc.status == 429:
+            response.headers["Retry-After"] = "600"
+        return response
+    g.custom_url_changed = current_name(db_job.id) != before
+    return jsonify(_naming_payload(db_job))
+
+
+# Tree edits that change which tips exist, what they are called or which is
+# the sequence of interest: each can change the most common genus.
+_AUTO_TITLE_EDIT_ENDPOINTS = frozenset({
+    "api.prune_tree", "api.rename_tree_tip", "api.undo_tree_edit",
+    "api.refresh_tree_mycomap_records", "api.set_sequence_of_interest_endpoint",
+})
+
+
+@bp.after_request
+def _refresh_auto_title_after_tree_edit(response):
+    try:
+        if (request.method == "POST" and 200 <= response.status_code < 300
+                and request.endpoint in _AUTO_TITLE_EDIT_ENDPOINTS):
+            job_id = (request.view_args or {}).get("job_id")
+            if job_id and validate_job_id(job_id):
+                from app.services.job_title_service import refresh_auto_title_for
+                refresh_auto_title_for(job_id)
+    except Exception:
+        logger.exception("event=job_title.after_edit_failed")
+    return response
+
+
+def _job_page_path(job_id):
+    """/job/<name or id>: the tree's link, which shows its progress while it runs."""
+    from app.services.job_name_service import job_path
+    return job_path(job_id)
 
 
 @bp.route('/job/<job_id>/tree/recompute', methods=['POST'])
@@ -5577,7 +5855,7 @@ def recompute_tree_job(job_id):
                 ),
                 "job_id": job_id,
                 "rq_job_id": recompute_job_id,
-                "redirect_url": url_for('main.job_status', job_id=job_id),
+                "redirect_url": _job_page_path(job_id),
             }), 409
         if created:
             # Recompute is not undoable, and it replaces the topology outright:
@@ -5605,7 +5883,7 @@ def recompute_tree_job(job_id):
             "status": "queued" if created else "already_queued",
             "job_id": job_id,
             "rq_job_id": recompute_job_id,
-            "redirect_url": url_for('main.job_status', job_id=job_id),
+            "redirect_url": _job_page_path(job_id),
             "message": (
                 "Tree recompute queued."
                 if created else "A recompute for this tree is already in progress."
@@ -6049,6 +6327,9 @@ def available_job_downloads(job_id):
         "dl-tree-log": exists("logs/tree_builder.log"),
         "dl-mrbayes": exists("tree/mrbayes_input.nex"),
     }
+    # The tree itself: /job/<id>/tree.newick reads tree_pruned, else tree_original.
+    available["dl-newick"] = exists("tree/tree_original.newick") or exists("tree/tree_pruned.newick")
+    available["dl-nexus"] = available["dl-newick"]
     available["dl-alignment-inspection"] = (
         available["dl-aligned"] and available["dl-trimmed"]
         and exists(report_path.relative_to(job_dir))
@@ -6058,8 +6339,12 @@ def available_job_downloads(job_id):
     return response
 
 
-@bp.route('/job/<job_id>/download/fasta/original', methods=['GET'])
-def download_fasta_original(job_id):
+@bp.route('/job/<job_id>/download/fasta/processed', methods=['GET'])
+# The old name stays as an alias: a page left open across the deploy (Run
+# details, clone, add-and-recompute) still asks for it.
+@bp.route('/job/<job_id>/download/fasta/original', methods=['GET'],
+          endpoint='download_fasta_original')
+def download_fasta_processed(job_id):
     # Check authorization
     _, error_msg, status_code = check_job_access(job_id)
     if error_msg:
@@ -6069,8 +6354,12 @@ def download_fasta_original(job_id):
     path = job_dir / "input" / "input_raw.fasta"
     if not validate_safe_file_path(path, job_dir):
         return jsonify({"status": "error", "error": "FASTA file not found or invalid"}), 404
-        
-    return send_file(path, as_attachment=True, download_name="sequences_original.fasta")
+
+    # input_raw.fasta is the PROCESSED input (dedup, orientation, BLAST
+    # additions), not what was submitted. Until 2026-12-17 this route was
+    # /download/fasta/original and the file sequences_original.fasta, which
+    # read as the submission; only the app's own pages ever called it.
+    return send_file(path, as_attachment=True, download_name="sequences_processed.fasta")
 
 @bp.route('/job/<job_id>/download/fasta/edited', methods=['GET'])
 def download_fasta_edited(job_id):
@@ -6134,7 +6423,7 @@ def download_fasta_pruned(job_id):
     # Alan 8/24/26 - "nothing pruned" is the normal state, not an error: with an
     # empty pruned_taxa the pruned set IS the processed input, so serve that
     # rather than 404ing. The 404 sent /tree?edit= down its fallback to
-    # /download/fasta/original, which is the sequences the user SUBMITTED --
+    # /download/fasta/original (now /processed), wrongly read here as the sequences the user SUBMITTED --
     # a different set from input_raw.fasta (dedup/orient/BLAST augmentation) in
     # 43% of jobs, so add-and-recompute silently lost those changes. Serving
     # input_raw also discards a stale alignment_pruned.fasta left behind by an
@@ -6967,7 +7256,7 @@ def _build_snapshot(job_id: str) -> dict:
         job_info["result_files"] = {
             "tree_newick": f"/api/job/{job_id}/download/tree/newick",
             "tree_nexus": f"/api/job/{job_id}/download/tree/nexus",
-            "fasta_original": f"/api/job/{job_id}/download/fasta/original",
+            "fasta_processed": f"/api/job/{job_id}/download/fasta/processed",
         }
         if (job_dir / "tree" / "mrbayes_input.nex").is_file():
             job_info["result_files"]["mrbayes"] = f"/api/job/{job_id}/download/mrbayes"

@@ -1,0 +1,253 @@
+{% extends "base_modern.html" %}
+
+{% block title %}Quick Tree or Thorough Tree? What actually changes - Dikarya{% endblock %}
+{% block description %}We rebuilt 60 real Dikarya trees both ways. The thorough search scores slightly better, but the groups you would rely on almost never change. See the evidence and compare the trees yourself.{% endblock %}
+
+{% block head %}
+<link rel="stylesheet" href="{{ url_for('static', filename='css/tree_compare_demo.css') }}?v=3">
+<style>
+    .qvt-page section[id] { scroll-margin-top: 6rem; }
+    .qvt-page.qvt-copy p + p { margin-top: .85rem; }
+    .qvt-page.qvt-copy a { color: #7a5f1a; font-weight: 600; text-decoration: underline; text-underline-offset: 3px; }
+    .dark .qvt-page.qvt-copy a { color: var(--journal-gold-light); }
+    .qvt-page table { border-collapse: collapse; width: 100%; font-size: .92rem; }
+    .qvt-page th, .qvt-page td { padding: .55rem .7rem; border-bottom: 1px solid rgb(229 231 235); text-align: left; vertical-align: top; }
+    .dark .qvt-page th, .dark .qvt-page td { border-color: rgb(47 67 56); }
+    .qvt-page td.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+    .qvt-page thead th { font-size: .75rem; letter-spacing: .06em; text-transform: uppercase; color: rgb(107 114 128); }
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="qvt-page qvt-copy mx-auto max-w-6xl text-gray-700 dark:text-gray-200">
+    <header class="mb-10 border-b border-gray-200 pb-8 dark:border-journal-green">
+        <p class="text-xs font-bold uppercase tracking-[0.18em] text-journal-gold-ink dark:text-journal-gold">Tree Builder · how the two buttons differ</p>
+        <h1 class="dk-h1 mt-2 text-journal-dark dark:text-gray-100">Quick Tree or Thorough Tree? What actually changes</h1>
+        <p class="mt-4 max-w-3xl text-lg leading-relaxed text-gray-600 dark:text-gray-300">
+            We took 60 real Dikarya trees and rebuilt each one both ways, from the same alignment. The thorough
+            search usually finds a slightly better-scoring tree, and it never found a worse one. But the
+            differences are almost entirely in branches that neither tree supports. The groups you would actually
+            rely on, the well-supported ones, came out the same.
+        </p>
+    </header>
+
+    <section aria-labelledby="qvt-short" class="mb-12">
+        <h2 id="qvt-short" class="sr-only">The short answer</h2>
+        <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+            <div class="rounded-xl border border-gray-200 bg-white p-4 shadow-sm dark:border-journal-green dark:bg-journal-green/30">
+                <p class="text-xs font-bold uppercase tracking-wider text-gray-500 dark:text-gray-400">Same alignment</p>
+                <p class="mt-2 text-sm leading-relaxed">Both buttons run the same careful MAFFT alignment and the same trimming. Only the tree search differs.</p>
+            </div>
+            <div class="rounded-xl border border-gray-200 bg-white p-4 shadow-sm dark:border-journal-green dark:bg-journal-green/30">
+                <p class="text-xs font-bold uppercase tracking-wider text-gray-500 dark:text-gray-400">Slightly better fit</p>
+                <p class="mt-2 text-sm leading-relaxed"><strong>35 of 60</strong> thorough trees scored better; none scored worse. The difference was statistically significant in <strong>1 of 60</strong>.</p>
+            </div>
+            <div class="rounded-xl border border-gray-200 bg-white p-4 shadow-sm dark:border-journal-green dark:bg-journal-green/30">
+                <p class="text-xs font-bold uppercase tracking-wider text-gray-500 dark:text-gray-400">Same strong groups</p>
+                <p class="mt-2 text-sm leading-relaxed"><strong>All 1,013</strong> groups the thorough trees strongly supported were also in the quick trees.</p>
+            </div>
+            <div class="rounded-xl border border-gray-200 bg-white p-4 shadow-sm dark:border-journal-green dark:bg-journal-green/30">
+                <p class="text-xs font-bold uppercase tracking-wider text-gray-500 dark:text-gray-400">What you get for the wait</p>
+                <p class="mt-2 text-sm leading-relaxed">Stricter support values (ultrafast bootstrap). A typical tree took <strong>2 seconds</strong> quick and <strong>about 1½ minutes</strong> thorough on a quiet server.</p>
+            </div>
+        </div>
+    </section>
+
+    <section id="compare" aria-labelledby="qvt-compare-title" class="mb-14">
+        <h2 id="qvt-compare-title" class="dk-h2 text-journal-dark dark:text-gray-100">See it for yourself</h2>
+        <p class="mt-3 max-w-3xl leading-relaxed">
+            Each example below is one real dataset built both ways. Press <strong>Animate</strong>, or drag the slider,
+            to morph the Quick Tree into the Thorough Tree. Groups found by both trees slide into place; a group found
+            by only one tree fades in or out. <span class="font-semibold" style="color:#d1352b">Red branches</span> are
+            groups the other tree contradicts; dashed grey ones are groups the other tree simply leaves unresolved.
+        </p>
+        <p class="mt-3 max-w-3xl leading-relaxed">
+            <strong>These are the worst cases, not the usual ones.</strong> Six are the datasets that differed most
+            among the 60, picked by different measures; the last is a typical tree for comparison. Watch the filled
+            dots (strongly supported groups): in nearly every case the changes happen where there are none.
+        </p>
+        <div class="mt-5 max-w-3xl rounded-xl border border-gray-200 bg-white p-4 shadow-sm dark:border-journal-green dark:bg-journal-green/30">
+            <p class="font-semibold text-journal-dark dark:text-gray-100">Open the first example as real Dikarya trees</p>
+            <p class="mt-1 text-sm leading-relaxed">
+                The <em>Rhizomarasmius</em> dataset (151 sequences) built with each button from the same alignment, in the
+                normal tree viewer, where you can inspect support values and download the trees:
+                <a href="{{ url_for('main.job_page', job_id='0xh6') }}">Quick Tree</a> ·
+                <a href="{{ url_for('main.job_page', job_id='74zw') }}">Thorough Tree</a>.
+                These are fresh runs, so they differ in detail from the animation below. Each search starts from a
+                different random seed, which is exactly the run-to-run variation described further down.
+            </p>
+        </div>
+        <div id="qvt-demo" class="mt-6">
+            <noscript><p class="rounded-lg border border-gray-200 p-4 dark:border-journal-green">The interactive comparison needs JavaScript.</p></noscript>
+        </div>
+        <p class="mt-3 text-sm text-gray-500 dark:text-gray-400">
+            Labels are shortened to the record ID and name. Both trees are drawn with their real branch lengths, as
+            in the tree viewer (a very long branch is shortened and marked //), and rooted on the same branch: the
+            shared branch nearest the Thorough Tree's midpoint. Branches IQ-TREE reports as zero length are drawn as
+            unresolved in both. Untick <strong>Branch lengths</strong> for a cladogram, where every branch is one
+            step long.
+        </p>
+    </section>
+
+    <section id="what-runs" aria-labelledby="qvt-runs-title" class="mb-14">
+        <h2 id="qvt-runs-title" class="dk-h2 text-journal-dark dark:text-gray-100">What each button runs</h2>
+        <div class="mt-5 overflow-x-auto rounded-xl border border-gray-200 bg-white shadow-sm dark:border-journal-green dark:bg-journal-green/20">
+            <table>
+                <thead>
+                    <tr><th scope="col">Step</th><th scope="col">Quick Tree</th><th scope="col">Thorough Tree</th></tr>
+                </thead>
+                <tbody>
+                    <tr><th scope="row">Alignment</th><td colspan="2">Identical: MAFFT L-INS-i (its most careful mode) for up to 200 sequences under 3,000 bp, MAFFT <code>--auto</code> beyond that</td></tr>
+                    <tr><th scope="row">Trimming</th><td colspan="2">Identical: trimAl gap threshold</td></tr>
+                    <tr><th scope="row">Substitution model</th><td>GTR+G, fixed</td><td>Best fit chosen by ModelFinder (BIC)</td></tr>
+                    <tr><th scope="row">Tree search</th><td>IQ-TREE, 5 search iterations</td><td>IQ-TREE, full search (stops after 100 iterations without improvement)</td></tr>
+                    <tr><th scope="row">Support</th><td>1,000 SH-aLRT</td><td>1,000 SH-aLRT plus 1,000 ultrafast bootstraps (with <code>--bnni</code>)</td></tr>
+                    <tr><th scope="row">Typical time</th><td>Seconds</td><td>1–4 minutes for about 130 sequences; longer for big sets</td></tr>
+                </tbody>
+            </table>
+        </div>
+    </section>
+
+    <section id="how-tested" aria-labelledby="qvt-how-title" class="mb-14">
+        <h2 id="qvt-how-title" class="dk-h2 text-journal-dark dark:text-gray-100">How we tested it</h2>
+        <p class="mt-3 max-w-3xl leading-relaxed">
+            We drew 60 Quick Tree jobs at random from those submitted to Dikarya (11 to 182 sequences, median 133;
+            mostly ITS barcodes) and took each job's trimmed alignment. On that exact file we ran Dikarya's own
+            IQ-TREE build with the exact command lines both buttons use. Then we compared the pairs three ways:
+        </p>
+        <ul class="mt-4 max-w-3xl list-disc space-y-2 pl-6 leading-relaxed">
+            <li><strong>Which tree fits the data better.</strong> Both topologies were scored under the same model
+                (the one the thorough run selected), and an AU test asked whether the Quick topology is significantly
+                worse.</li>
+            <li><strong>How much the shape changed.</strong> The share of branches that differ, and the share of
+                four-sequence groupings that the two trees arrange differently.</li>
+            <li><strong>Whether the groups you would trust changed.</strong> We checked whether each
+                well-supported group in one tree is contradicted by the other.</li>
+        </ul>
+        <p class="mt-4 max-w-3xl leading-relaxed">
+            To tell real differences from chance, we also re-ran each method with a different random seed. Neither
+            method gives exactly the same tree every time, so a difference between Quick and Thorough only matters if
+            it is larger than the difference between two runs of the same method.
+        </p>
+    </section>
+
+    <section id="results" aria-labelledby="qvt-results-title" class="mb-14">
+        <h2 id="qvt-results-title" class="dk-h2 text-journal-dark dark:text-gray-100">What we found</h2>
+
+        <h3 class="dk-h3 mt-6 text-journal-dark dark:text-gray-100">1. The thorough search finds slightly better trees</h3>
+        <p class="mt-2 max-w-3xl leading-relaxed">
+            Under the same model, the thorough topology scored better than the quick one in 35 of 60 datasets and
+            was essentially tied (within half a log-likelihood unit) in the other 25. The quick tree was never better. The gains are small: a median of 1.0
+            log-likelihood unit, more than 2 units in 20 datasets, more than 5 in 5, and 11.3 at most. Only once
+            (1 of 60) did the AU test say the quick topology fits the data significantly worse (p = 0.03). In the
+            other 59, the data cannot statistically tell the two trees apart.
+        </p>
+
+        <h3 class="dk-h3 mt-8 text-journal-dark dark:text-gray-100">2. The trees usually differ somewhere, mostly where it does not matter</h3>
+        <div class="mt-4 overflow-x-auto rounded-xl border border-gray-200 bg-white shadow-sm dark:border-journal-green dark:bg-journal-green/20">
+            <table>
+                <thead>
+                    <tr><th scope="col">Comparison</th><th scope="col" class="num">Identical topology</th><th scope="col" class="num">Branches that differ (median)</th><th scope="col" class="num">4-sequence groupings that differ (mean)</th></tr>
+                </thead>
+                <tbody>
+                    <tr><th scope="row">Quick vs Thorough</th><td class="num">7 of 60</td><td class="num">9.5%</td><td class="num">2.9%</td></tr>
+                    <tr><th scope="row">Thorough vs Thorough (new seed)</th><td class="num">8 of 25</td><td class="num">4%</td><td class="num">0.4%</td></tr>
+                    <tr><th scope="row">Quick vs Quick (new seed)</th><td class="num">40 of 60</td><td class="num">0%</td><td class="num">0.3%</td></tr>
+                </tbody>
+            </table>
+        </div>
+        <p class="mt-4 max-w-3xl leading-relaxed">
+            The branches that change are the weak ones. Of the 361 branches found only in a quick tree, 77% had
+            SH-aLRT below 80 and half had it below 50; of the 390 found only in a thorough tree, not one was
+            strongly supported. Many sit inside clusters of near-identical sequences, often many records of one
+            species, where the data say almost nothing about the order. Even two thorough runs often disagree
+            there. Ask instead about four sequences at a time ("which two of these four go together?")
+            and the trees disagree on fewer than 3 in 100 such questions on average, and in half the datasets on
+            fewer than 1 in 300.
+        </p>
+
+        <h3 class="dk-h3 mt-8 text-journal-dark dark:text-gray-100">3. Well-supported groups do not change</h3>
+        <ul class="mt-3 max-w-3xl list-disc space-y-2 pl-6 leading-relaxed">
+            <li>The thorough trees strongly supported <strong>1,013 groups</strong> (SH-aLRT ≥ 80 and UFBoot ≥ 95).
+                <strong>Every one</strong> was also in the quick tree, and none was contradicted.</li>
+            <li>The quick trees marked <strong>1,889 groups</strong> as supported (SH-aLRT ≥ 80). The thorough tree
+                broke up <strong>59 of them (3.1%)</strong>, in 26 of the 60 datasets. In none of those 59 cases did
+                the thorough tree strongly support a different grouping. It was just as unsure.</li>
+            <li>For the <strong>sequence of interest</strong> (the query a tree was built around, in 38 datasets),
+                the smallest supported group containing it was contradicted by the thorough tree once.</li>
+        </ul>
+        <div class="mt-5 max-w-3xl rounded-xl bg-journal-gold/15 p-4 text-journal-dark ring-1 ring-journal-gold/50 dark:text-gray-100">
+            <strong>For identification, the answer to "what does my sequence group with?" almost never depended on
+            which button was pressed.</strong> When it did, the thorough tree did not strongly support the
+            alternative either: both trees were unsure about that group.
+        </div>
+
+        <h3 class="dk-h3 mt-8 text-journal-dark dark:text-gray-100">4. The real difference is how support is measured</h3>
+        <p class="mt-2 max-w-3xl leading-relaxed">
+            The quick trees marked 1,889 groups as supported; the thorough trees, by their stricter standard, marked
+            1,013, about half as many. Quick Tree reports SH-aLRT alone, and SH-aLRT ≥ 80 is a more generous bar than
+            the pair SH-aLRT ≥ 80 <em>and</em> UFBoot ≥ 95 that IQ-TREE's authors recommend. That is also where the
+            3% of contradicted groups come from, and the risk falls steeply as SH-aLRT rises: the thorough tree
+            broke up 6.5% of quick groups at SH-aLRT 80–90, 2.6% at 90–95, and 2 of 781 (0.3%) at 95 or above.
+            An SH-aLRT in the 80s is a good sign, not a guarantee. If a conclusion rests on one such branch, run
+            the Thorough Tree and look at its bootstrap.
+        </p>
+    </section>
+
+    <section id="choose" aria-labelledby="qvt-choose-title" class="mb-14">
+        <h2 id="qvt-choose-title" class="dk-h2 text-journal-dark dark:text-gray-100">Which should I choose?</h2>
+        <div class="mt-5 grid gap-4 md:grid-cols-2">
+            <div class="rounded-xl border border-gray-200 bg-white p-5 shadow-sm dark:border-journal-green dark:bg-journal-green/30">
+                <h3 class="dk-h3 text-journal-dark dark:text-gray-100">Quick Tree is enough when…</h3>
+                <ul class="mt-3 list-disc space-y-2 pl-5 text-sm leading-relaxed">
+                    <li>you want to see where a collection falls and which sequences it groups with;</li>
+                    <li>the groups you care about have SH-aLRT well above 80, or the answer is obvious from the tree;</li>
+                    <li>you are exploring BLAST results or deciding what deserves a closer look.</li>
+                </ul>
+            </div>
+            <div class="rounded-xl border border-gray-200 bg-white p-5 shadow-sm dark:border-journal-green dark:bg-journal-green/30">
+                <h3 class="dk-h3 text-journal-dark dark:text-gray-100">Use Thorough Tree when…</h3>
+                <ul class="mt-3 list-disc space-y-2 pl-5 text-sm leading-relaxed">
+                    <li>you will report or share support values, so they should be bootstrap values under a fitted model;</li>
+                    <li>a decision rests on one group whose SH-aLRT is near 80;</li>
+                    <li>you want the best-scoring tree, and a minute or two is no trouble.</li>
+                </ul>
+            </div>
+        </div>
+        <p class="mt-5 max-w-3xl text-sm leading-relaxed">
+            For a publication, neither button replaces a deliberate analysis: inspect the alignment, choose a
+            biologically meaningful outgroup and report what you ran. See
+            <a href="{{ url_for('main.help_page') }}#quick-versus-publication">Quick trees and publication trees</a>.
+        </p>
+    </section>
+
+    <section id="limits" aria-labelledby="qvt-limits-title" class="mb-6">
+        <h2 id="qvt-limits-title" class="dk-h2 text-journal-dark dark:text-gray-100">Limits of this test</h2>
+        <ul class="mt-3 max-w-3xl list-disc space-y-2 pl-6 text-sm leading-relaxed">
+            <li>60 datasets, mostly fungal ITS barcodes of 11 to 182 sequences, tested on 16 December 2026.
+                Longer markers, multi-gene data or much larger trees may behave differently.</li>
+            <li>The likelihood comparison and AU test used the model the thorough run selected, which may
+                favour the thorough topology slightly.</li>
+            <li>In production, the thorough run first sets aside sequences that are exactly identical and adds them
+                back afterwards. Here IQ-TREE handled them itself, which places them the same way.</li>
+            <li>Branches IQ-TREE reports at its zero-length floor were treated as unresolved in both trees. How
+                identical sequences are ordered carries no information.</li>
+        </ul>
+    </section>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', filename='js/tree_compare_demo.js') }}?v=3"></script>
+<script>
+    (function () {
+        const mountPoint = document.getElementById('qvt-demo');
+        fetch("{{ url_for('static', filename='data/quick_vs_thorough_examples.json') }}?v=2")
+            .then((r) => { if (!r.ok) throw new Error(r.status); return r.json(); })
+            .then((data) => window.TreeCompareDemo.mount(mountPoint, data, { autoplay: true }))
+            .catch(() => {
+                mountPoint.textContent = 'The example trees could not be loaded. Please reload the page.';
+            });
+    })();
+</script>
+{% endblock %}

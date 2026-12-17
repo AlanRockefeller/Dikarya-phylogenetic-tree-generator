@@ -68,10 +68,10 @@
         <ul class="dk-card divide-y divide-gray-200 overflow-hidden dark:divide-journal-green">
             {%- for job in recent_jobs %}
             <li class="flex flex-wrap items-center gap-x-4 gap-y-2 px-5 py-3">
-                <a href="{{ url_for('main.job_viewer', job_id=job.id) if job.status == 'completed' else url_for('main.job_status', job_id=job.id) }}"
-                    class="font-mono text-sm text-journal-green hover:underline dark:text-journal-gold">{{ job.id }}</a>
+                <a href="{{ url_for('main.job_page', job_id=job_names.get(job.id, job.id)) }}"
+                    class="font-mono text-sm text-journal-green hover:underline dark:text-journal-gold">{{ job_names.get(job.id, job.id) }}</a>
                 {{ status_badge(job.status) }}
-                {%- set notes = job.metrics.get('notes') if job.metrics else None %}
+                {%- set notes = job.title or job.auto_title or (job.metrics.get('notes') if job.metrics else None) %}
                 {%- if notes %}
                 <span class="min-w-0 flex-1 truncate text-sm text-gray-600 dark:text-gray-300">{{ notes }}</span>
                 {%- else %}

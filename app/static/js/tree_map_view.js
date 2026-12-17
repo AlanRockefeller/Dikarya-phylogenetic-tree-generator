@@ -834,6 +834,9 @@
     // map to its own tips until "Show all".
     // Alan 12/12/26 - Also takes an array of tips (a selection), filtered like a clade; label
     // names what the filter is for the header chip.
+    // Alan 12/16/26 - Bumped by every showNodes() call, so a call still waiting for the map
+    // to open cannot apply its focus over a later one's.
+    let showNodesRequest = 0;
     function showNodes(target, label) {
         const api = records();
         const roots = Array.isArray(target) ? target.filter(Boolean) : [target].filter(Boolean);
@@ -861,7 +864,11 @@
         // Alan 12/12/26 - A tip whose record has not arrived yet stays the requested focus
         // (onRecordsChanged pans to it) instead of being dropped for the full fit.
         state.pendingFocus = null;
+        // Alan 12/16/26 - Clicking tip B while tip A's map was still loading let A's
+        // once('load') callback run last and pan back to A.
+        const request = ++showNodesRequest;
         const after = () => {
+            if (request !== showNodesRequest) return;
             refresh(!single);
             if (single) {
                 const key = api.originalName(node);

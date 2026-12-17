@@ -61,6 +61,8 @@
     const diffsChk = $('alignment-highlight-diffs');
     const variableChk = $('alignment-variable-only');
     const compactChk = $('alignment-compact-gaps');
+    // Alan 12/16/26 - Opt-in: count internal gaps (indels) as differences. Off by default.
+    const gapDiffsChk = $('alignment-gap-diffs');
     // Alan 5/13/26 - Uppercase nucleotide toggle; pure CSS class flip on the viewer root.
     const uppercaseChk = $('alignment-uppercase');
     const copyBtn = $('alignment-copy-fasta');
@@ -77,8 +79,7 @@
     };
     const AMBIG = new Set(['N', 'R', 'Y', 'S', 'W', 'K', 'M', 'B', 'D', 'H', 'V']);
     // Alan 12/12/26 - '?' is missing data (fasta_utils.VALID_DNA_SYMBOLS accepts it): unknown when comparing,
-    // like N, which is how comparableBase() and the coverage counts already treat it.
-    const UNKNOWN_BASES = new Set([...AMBIG, '?']);
+    // like N (BASE_MASK gives both every base, so neither ever conflicts).
 
     // Alan 5/12/26 - Persistent state for the currently open viewer session.
     const state = {
@@ -100,6 +101,9 @@
         highlightDiffs: false,
         variableOnly: false,
         compactGaps: true,
+        // Alan 12/16/26 - Show gap differences: when on, gapProfile holds the per-column gap/base baseline.
+        showGapDiffs: false,
+        gapProfile: null,
         displayedRows: [],
         visibleColumnIndexes: null,
         gapOnlyHidden: 0,
@@ -288,8 +292,9 @@
 
     // Alan 12/11/26 - Per-row comparability against the active baseline, over ALL columns (so the numbers do
     // not move with the column toggles). A position is shared when the row and the baseline both hold an
-    // unambiguous base; against the consensus, when at least one other displayed row does. Ambiguity codes
-    // and N are unknown, never a difference, matching cellClass(). Returns Map name -> stats.
+    // unambiguous base; against the consensus, when at least one other displayed row does. N and a
+    // compatible ambiguity code are unknown; a code that rules out the baseline base is a shared position that
+    // differs (12/16/26), matching cellClass(). Returns Map name -> stats.
     const UNAMBIGUOUS = { A: 1, C: 2, G: 3, T: 4, U: 4 };
     // Alan 12/12/26 - The one base policy every comparison uses (column selection, consensus, cells, coverage):
     // uppercase, U is T, and a gap or ambiguity code (N included) is no base at all -- unknown, never a difference.
@@ -298,9 +303,75 @@
         if (!UNAMBIGUOUS[up]) return null;
         return up === 'U' ? 'T' : up;
     }
+    // Alan 12/16/26 - IUPAC codes as base sets (A=1 C=2 G=4 T/U=8). An ambiguity code is no longer simply
+    // unknown: it differs from a base it rules out (W vs C) or a code it shares no base with (W vs S), and is
+    // unknown only where it is compatible (W vs T, anything vs N). A compatible pair is never counted as a
+    // match either -- it is neither shown as a difference nor counted as a shared position.
+    const BASE_MASK = {
+        A: 1, C: 2, G: 4, T: 8, U: 8, R: 5, Y: 10, S: 6, W: 9, K: 12, M: 3,
+        B: 14, D: 13, H: 11, V: 7, N: 15, '?': 15,
+    };
+    function baseMask(ch) { return BASE_MASK[(ch || '-').toUpperCase()] || 0; }
+    function isSingleBase(m) { return m === 1 || m === 2 || m === 4 || m === 8; }
+    // Two symbols that are both bases but cannot be the same base.
+    function basesConflict(ma, mb) { return !!ma && !!mb && !(ma & mb); }
+    // Alan 12/16/26 - Show gap differences. Base comparisons ignore gaps, so a 1-bp indel between two otherwise
+    // identical sequences showed nothing (job fe0b: HQ222008 vs iNat386988688, which BLAST reports as a gap).
+    // This layer compares presence only -- base or gap -- inside each sequence's own data span; a gap before a
+    // read starts or after it ends is missing data, never an indel. Any non-gap symbol is a base here, an
+    // ambiguity code included: a W opposite a gap is an insertion whatever W stands for.
+    // baseline[i]: 0 = nothing to compare, 1 = base, 2 = gap, 3 = tie (as many gaps as bases: every row differs,
+    // the same rule as a tied consensus base). Against a reference, baseline is the reference's own state.
+    const GAP_NONE = 0, GAP_BASE = 1, GAP_GAP = 2, GAP_TIE = 3;
+    function computeGapProfile(rows, refSeq) {
+        const L = state.alignmentLength;
+        const spans = new Map();
+        for (const r of rows) spans.set(r, dataSpan(r.sequence));
+        const baseline = new Uint8Array(L);
+        const varied = new Uint8Array(L);
+        if (refSeq) {
+            const rs = dataSpan(refSeq);
+            for (let i = rs[0]; i < rs[1]; i++) baseline[i] = isGap(refSeq[i]) ? GAP_GAP : GAP_BASE;
+            for (const r of rows) {
+                const sp = spans.get(r);
+                const seq = r.sequence;
+                const lo = Math.max(sp[0], rs[0]), hi = Math.min(sp[1], rs[1]);
+                for (let i = lo; i < hi; i++) {
+                    if ((isGap(seq[i] || '-') ? GAP_GAP : GAP_BASE) !== baseline[i]) varied[i] = 1;
+                }
+            }
+        } else {
+            const bases = new Uint32Array(L), gaps = new Uint32Array(L);
+            for (const r of rows) {
+                const sp = spans.get(r);
+                const seq = r.sequence;
+                for (let i = sp[0]; i < sp[1]; i++) {
+                    if (isGap(seq[i] || '-')) gaps[i]++;
+                    else bases[i]++;
+                }
+            }
+            for (let i = 0; i < L; i++) {
+                const b = bases[i], g = gaps[i];
+                // A row is never compared with itself alone: at least two rows must cover the column.
+                if (b + g < 2) continue;
+                baseline[i] = b > g ? GAP_BASE : (g > b ? GAP_GAP : GAP_TIE);
+                if (b && g) varied[i] = 1;
+            }
+        }
+        return { spans, baseline, varied };
+    }
+    // True when this row's base-or-gap state at column i disagrees with the gap baseline.
+    function gapDiffAt(gp, span, i, ch) {
+        if (!gp || !span || i < span[0] || i >= span[1]) return false;
+        const g = gp.baseline[i];
+        if (g === GAP_NONE) return false;
+        if (g === GAP_TIE) return true;
+        return (isGap(ch) ? GAP_GAP : GAP_BASE) !== g;
+    }
+
     // Alan 12/12/26 - Columns per coverage-bar bin: the bar draws shared stretches at this resolution.
     const COVERAGE_BINS = 120;
-    function computeRowCoverage(rows, refSeq) {
+    function computeRowCoverage(rows, refSeq, gp) {
         const L = state.alignmentLength || (rows[0] ? rows[0].sequence.length : 0);
         const out = new Map();
         let support = null;
@@ -336,19 +407,46 @@
             const seq = r.sequence;
             const bins = new Uint16Array(nBins);
             let shared = 0, diffs = 0, lo = -1, hi = -1, slo = -1, shi = -1;
+            const gspan = gp ? gp.spans.get(r) : null;
             for (let i = 0; i < L; i++) {
                 const ch = (seq[i] || '-').toUpperCase();
                 if (!isGap(ch)) { if (lo < 0) lo = i; hi = i + 1; }
+                // Alan 12/16/26 - With Show gap differences on, an indel is one shared position that differs.
+                if (gp && gapDiffAt(gp, gspan, i, ch)) {
+                    shared++;
+                    diffs++;
+                    bins[Math.min(nBins - 1, Math.floor(i * nBins / L))]++;
+                    if (slo < 0) slo = i;
+                    shi = i + 1;
+                    continue;
+                }
                 const code = UNAMBIGUOUS[ch];
-                if (!code) continue;
+                const m = baseMask(ch);
+                if (!m) continue;
                 const bch = (baseline[i] || '-').toUpperCase();
-                const bcode = bch === '*' ? -1 : UNAMBIGUOUS[bch];
-                if (!bcode || (support && support[i] < 2)) continue;
+                let differs;
+                if (code) {
+                    const bcode = bch === '*' ? -1 : UNAMBIGUOUS[bch];
+                    if (bcode) {
+                        // A row's own base is part of the consensus, so another row must have one too.
+                        if (support && support[i] < 2) continue;
+                        differs = code !== bcode;
+                    } else {
+                        // Alan 12/16/26 - Against an ambiguous reference base: only a base it rules out counts.
+                        if (!basesConflict(m, baseMask(bch))) continue;
+                        differs = true;
+                    }
+                } else {
+                    // Alan 12/16/26 - An ambiguity code counts only where it rules out the baseline base. It adds
+                    // nothing to the consensus, so the baseline came from other rows: no support check needed.
+                    if (bch === '*' || !basesConflict(m, baseMask(bch))) continue;
+                    differs = true;
+                }
                 shared++;
                 bins[Math.min(nBins - 1, Math.floor(i * nBins / L))]++;
                 if (slo < 0) slo = i;
                 shi = i + 1;
-                if (code !== bcode) diffs++;
+                if (differs) diffs++;
             }
             // Alan 12/12/26 - Keyed by the row object, not its name: after a viewer rename two different
             // sequences can share a display name, and the second would overwrite the first's statistics.
@@ -436,24 +534,39 @@
             // ambiguous reference base falls back like N did, and A,A,R,R or T,U is not a variable column.
             const refBase = refCh ? comparableBase(refCh) : null;
             const useRef = !!refBase;
+            // Alan 12/16/26 - Any reference base, ambiguous included; N never conflicts with anything.
+            const refMask = refCh ? baseMask(refCh) : 0;
+            // Alan 12/16/26 - Bases ruled out by some ambiguity code in this column (consensus mode): the column
+            // varies when its one unambiguous base is among them, as cellClass() would mark that code.
+            let excluded = 0;
             // Alan 10/5/26 - Against a reference: outside its data span nothing is comparable; an internal
             // reference gap is an indel, so any base in another row there is a difference.
             const outsideRef = !!refSeq && (i < span[0] || i >= span[1]);
-            const refIndel = !!refCh && isGap(refCh) && !outsideRef;
+            // Alan 12/17/26 - Only with Show gap differences on: off, gaps are not counted anywhere (coverage
+            // already excluded them), so a base opposite a reference gap no longer makes the column variable.
+            const refIndel = state.showGapDiffs && !!refCh && isGap(refCh) && !outsideRef;
+            // Alan 12/17/26 - Off, a reference-gap column is not compared at all (coverage excludes it), so the
+            // rows' own bases must not make it variable through the distinct-base fallback either.
+            const refGapIgnored = !state.showGapDiffs && !!refCh && isGap(refCh) && !outsideRef;
             if (useRef) firstBase = refBase;
             for (let r = 0; r < rows.length; r++) {
                 const ch = rows[r].sequence[i] || '-';
                 const gap = isGap(ch);
                 if (!hasNonGap && !gap) hasNonGap = true;
-                if (state.variableOnly && !varied && !gap && !outsideRef) {
+                if (state.variableOnly && !varied && !gap && !outsideRef && !refGapIgnored) {
+                    const m = baseMask(ch);
+                    if (refSeq && basesConflict(m, refMask)) { varied = true; continue; }
                     const up = comparableBase(ch);
-                    if (!up) continue;
+                    if (!up) { if (!refSeq && m) excluded |= (~m & 15); continue; }
                     if (refIndel) { varied = true; continue; }
                     if (firstBase === null) firstBase = up;
                     else if (up !== firstBase) varied = true;
                 }
             }
+            if (!refSeq && !varied && firstBase !== null && (baseMask(firstBase) & excluded)) varied = true;
             if (state.compactGaps && !hasNonGap) { gapOnly++; continue; }
+            // Alan 12/16/26 - An indel makes the column variable when Show gap differences is on.
+            if (state.variableOnly && !varied && state.gapProfile && state.gapProfile.varied[i]) varied = true;
             if (state.variableOnly && !varied) continue;
             indexes.push(i);
         }
@@ -481,18 +594,30 @@
             // codes are unknown. hasAmbig only decides whether an all-ambiguous column reads N rather than gap.
             const refBase = refCh ? comparableBase(refCh) : null;
             const useRef = !!refBase;
+            const outsideRef = !!refSeq && (i < span[0] || i >= span[1]);
+            // Alan 12/16/26 - Ambiguity codes that rule out the reference base, or (consensus mode) the bases
+            // they rule out, so the count matches buildVisibleColumnIndexes().
+            const refMask = refCh ? baseMask(refCh) : 0;
+            let conflictsRef = false;
+            let excluded = 0;
             let differsFromRef = false;
             let hasAmbig = false;
             for (let r = 0; r < rows.length; r++) {
                 const raw = (rows[r].sequence[i] || '-').toUpperCase();
+                const m = baseMask(raw);
+                if (refSeq && !outsideRef && basesConflict(m, refMask)) conflictsRef = true;
                 const c = comparableBase(raw);
-                if (!c) { if (!isGap(raw)) hasAmbig = true; continue; }
+                if (!c) {
+                    if (!isGap(raw)) hasAmbig = true;
+                    if (!refSeq && m) excluded |= (~m & 15);
+                    continue;
+                }
                 if (counts[c] === undefined) { counts[c] = 1; distinct++; }
                 else counts[c]++;
                 if (useRef && c !== refBase) differsFromRef = true;
             }
-            const outsideRef = !!refSeq && (i < span[0] || i >= span[1]);
-            const refIndel = !!refCh && (refCh === '-' || refCh === '.') && !outsideRef && distinct > 0;
+            // Alan 12/17/26 - Gated on Show gap differences, as in buildVisibleColumnIndexes().
+            const refIndel = state.showGapDiffs && !!refCh && (refCh === '-' || refCh === '.') && !outsideRef && distinct > 0;
             // Alan 12/12/26 - Majority and ties over unambiguous bases only, as computeRowCoverage() counts
             // them: A,A,R,R is an A column, not a tie. A column of only ambiguity codes is unknown (N).
             let best = (distinct > 0 || hasAmbig) ? 'N' : '-';
@@ -506,8 +631,14 @@
             if (atBest > 1) ties[i] = 1;
             // Alan 12/12/26 - An ambiguous or N reference base falls back to the distinct-base rule inside the
             // reference's span, exactly as buildVisibleColumnIndexes() does, so the count matches the columns shown.
-            const fallback = !outsideRef && !refIndel && distinct > 1;
-            if (refSeq ? (useRef ? differsFromRef : (refIndel || fallback)) : distinct > 1) variable++;
+            // Alan 12/17/26 - Not over a reference gap with Show gap differences off (see buildVisibleColumnIndexes).
+            const refGapIgnored = !state.showGapDiffs && !!refCh && (refCh === '-' || refCh === '.') && !outsideRef;
+            const fallback = !outsideRef && !refIndel && !refGapIgnored && distinct > 1;
+            const baseVaried = refSeq
+                ? (useRef ? (differsFromRef || conflictsRef) : (refIndel || fallback || conflictsRef))
+                : (distinct > 1 || (distinct === 1 && !!(baseMask(best) & excluded)));
+            // Alan 12/16/26 - Same column rule as buildVisibleColumnIndexes(), so the corner count matches.
+            if (baseVaried || (state.gapProfile && state.gapProfile.varied[i])) variable++;
         }
         state.variableColumnCount = variable;
         state.consensusTies = ties;
@@ -739,14 +870,24 @@
         cls += NUC_CLASS[up] || (AMBIG.has(up) ? 'av-amb' : 'av-amb');
         // Alan 8/4/26 - An N in the baseline is unknown, not a mismatch, so it never marks a whole column diff.
         // Alan 12/12/26 - Ambiguity codes on either side are unknown too, as in computeRowCoverage().
-        // Alan 12/12/26 - '?' included (UNKNOWN_BASES), so a cell never marks a difference coverage excludes.
-        if (consensusCh && !UNKNOWN_BASES.has(consensusCh.toUpperCase()) && !UNKNOWN_BASES.has(up)) {
-            // Alan 12/12/26 - U and T are the same base here, as in comparableBase().
-            const consUp = consensusCh.toUpperCase().replace('U', 'T');
-            const cmp = up.replace('U', 'T');
-            if (cmp === consUp && up !== '-') cls += ' av-match';
-            else if (cmp !== consUp && !isGap(ch)) cls += ' is-diff';
+        // Alan 12/12/26 - '?' is N here, so a cell never marks a difference coverage excludes.
+        // Alan 12/16/26 - Bases compared as IUPAC sets: two plain bases match or differ; an ambiguity code on
+        // either side differs only when it rules the other out (C vs W) and is otherwise left unmarked (T vs W).
+        if (!consensusCh || isGap(ch)) return cls;
+        const m = baseMask(up);
+        if (!m) return cls;
+        const cons = consensusCh.toUpperCase();
+        // Alan 12/17/26 - An internal reference gap marks a base only with Show gap differences on; off, gaps
+        // are not counted, so the cell agrees with the coverage numbers. A tie still marks every plain base.
+        if (cons === '*' || isGap(cons)) {
+            // No majority base (tie) or an internal reference gap: a plain base differs.
+            if (isSingleBase(m) && (cons === '*' || state.showGapDiffs)) cls += ' is-diff';
+            return cls;
         }
+        const cm = baseMask(cons);
+        if (!cm) return cls;
+        if (isSingleBase(m) && isSingleBase(cm)) cls += m === cm ? ' av-match' : ' is-diff';
+        else if (basesConflict(m, cm)) cls += ' is-diff';
         return cls;
     }
 
@@ -755,6 +896,7 @@
         const names = rows.map(r => r.name).slice().sort();
         return names.join('\x1f')
             + '|cg=' + (state.compactGaps ? 1 : 0)
+            + '|gd=' + (state.showGapDiffs ? 1 : 0)
             + '|vo=' + (state.variableOnly ? 1 : 0)
             + '|ip=' + (state.includePruned ? 1 : 0)
             // Alan 8/4/26 - The reference changes both the baseline and the variable-column set.
@@ -1041,12 +1183,20 @@
             const i = idx[k];
             // Alan 12/12/26 - A tied consensus column has no baseline base: show '*' rather than whichever
             // base happened to be counted first, since every row there is marked as differing.
-            const tied = !state.baselineIsRef && state.consensusTies && state.consensusTies[i];
-            const ch = tied ? '*' : (consensus[i] || '-');
+            let tied = !state.baselineIsRef && state.consensusTies && state.consensusTies[i];
+            // Alan 12/16/26 - With Show gap differences on, the consensus is a gap where most rows have one,
+            // and a tie where as many rows have a gap as a base.
+            const g = (!state.baselineIsRef && state.gapProfile) ? state.gapProfile.baseline[i] : GAP_NONE;
+            const gapTie = g === GAP_TIE;
+            // Alan 12/17/26 - A gap majority is the baseline: a tie among the minority's bases is not shown as '*'.
+            if (g === GAP_GAP) tied = false;
+            if (gapTie) tied = true;
+            const ch = tied ? '*' : (g === GAP_GAP ? '-' : (consensus[i] || '-'));
             const span = document.createElement('span');
             span.className = cellClass(ch, null) + ' av-consensus-cell' + (tied ? ' av-consensus-tie' : '');
             span.style.cssText = `position:absolute;left:${k * CELL_WIDTH}px;width:${CELL_WIDTH}px;`;
-            if (tied) span.title = `Column ${i + 1}: no majority base (tie), so every sequence counts as differing here.`;
+            if (gapTie) span.title = `Column ${i + 1}: as many sequences have a gap here as have a base (tie), so every sequence counts as differing here.`;
+            else if (tied) span.title = `Column ${i + 1}: no majority base (tie), so every sequence counts as differing here.`;
             span.textContent = ch;
             frag.appendChild(span);
         }
@@ -1108,7 +1258,9 @@
             text.textContent = `${cov.diffs}/${cov.shared}`;
             const ident = ((cov.shared - cov.diffs) / cov.shared * 100).toFixed(1);
             wrap.title = `${cov.diffs} difference${cov.diffs === 1 ? '' : 's'} ${diffAgainst} over ${cov.shared} positions `
-                + `shared with ${baselineName} (${ident}% identity; gaps, N and ambiguity codes not counted`
+                + `shared with ${baselineName} (${ident}% identity; `
+                + `${state.showGapDiffs ? 'internal gaps counted as differences' : 'gaps not counted'}; N not counted, `
+                + 'and an ambiguity code counted only where it rules out the other base'
                 + `${state.referenceName ? '' : '; a column with no majority base counts as a difference for every sequence'}). `
                 + `Sequence spans ${span}; green marks the comparable stretches.`;
             if (isLowOverlap(cov)) {
@@ -1217,6 +1369,8 @@
             rowDiv.style.cssText = `position:absolute;top:${r * ROW_HEIGHT}px;left:${cs * CELL_WIDTH}px;height:${ROW_HEIGHT}px;`;
             const seq = rows[r].sequence;
             const dirtyInfo = state.dirtyEnds.get(rows[r].name);
+            const gp = state.gapProfile;
+            const gspan = gp ? gp.spans.get(rows[r]) : null;
             for (let k = cs; k < ce; k++) {
                 const i = idx[k];
                 const ch = seq[i] || '-';
@@ -1224,7 +1378,12 @@
                 // Alan 10/5/26 - Past the reference's ends there is no baseline: compare against N (= unknown).
                 // Alan 12/11/26 - Against the consensus, a tied column has no majority: '*' marks every base a diff.
                 const tied = !state.baselineIsRef && state.consensusTies && state.consensusTies[i];
-                const cls = cellClass(ch, refSpan && (i < refSpan[0] || i >= refSpan[1]) ? 'N' : (tied ? '*' : consensus[i]));
+                let cls = cellClass(ch, refSpan && (i < refSpan[0] || i >= refSpan[1]) ? 'N' : (tied ? '*' : consensus[i]));
+                // Alan 12/16/26 - An indel against the baseline is a difference even where the bases agree.
+                if (gp && gapDiffAt(gp, gspan, i, ch)) {
+                    cls = cls.replace(' av-match', '');
+                    if (cls.indexOf(' is-diff') === -1) cls += ' is-diff';
+                }
                 span.className = dirtyInfo && inDirtyEnd(dirtyInfo, i) ? cls + ' av-dirty' : cls;
                 // Alan 5/13/26 - Replace matches with · only when highlight-differences is on; gaps are unaffected.
                 if (diffMode && !isRef && cls.indexOf('av-match') !== -1) {
@@ -1280,6 +1439,8 @@
         const fp = rowSetFingerprint(rows);
         const rowSetChanged = fp !== state._diffComputedFor;
         if (rowSetChanged) {
+            // Alan 12/16/26 - Before the column set: Variable Columns Only and the corner count read it.
+            state.gapProfile = state.showGapDiffs ? computeGapProfile(rows, refSeq) : null;
             state.visibleColumnIndexes = buildVisibleColumnIndexes(rows, refSeq);
             state.consensus = computeConsensus(rows, state.visibleColumnIndexes, refSeq);
             state._diffComputedFor = fp;
@@ -1288,9 +1449,10 @@
             // Compact Gaps) must not recompute it: at the endpoint's size limit that is ~0.65 s of blocked UI
             // per toggle. Keyed on the fetched row set (array identity, since the Map is keyed by row object),
             // the displayed names and the reference.
-            const covKey = rows.map(r => r.name).sort().join('\x1f') + '|ref=' + (state.referenceName || '');
+            const covKey = rows.map(r => r.name).sort().join('\x1f') + '|ref=' + (state.referenceName || '')
+                + '|gd=' + (state.showGapDiffs ? 1 : 0);
             if (state._coverageSeqs !== state.sequences || state._coverageKey !== covKey) {
-                state.rowCoverage = computeRowCoverage(rows, refSeq);
+                state.rowCoverage = computeRowCoverage(rows, refSeq, state.gapProfile);
                 state._coverageSeqs = state.sequences;
                 state._coverageKey = covKey;
             }
@@ -1514,6 +1676,8 @@
         state.highlightDiffs = true;
         state.variableOnly = true;
         state.compactGaps = true;
+        state.showGapDiffs = false;
+        state.gapProfile = null;
         state.referenceName = null;
         // Alan 8/4/26 - Start each session on the consensus baseline.
         state.baselineSeq = '';
@@ -1526,6 +1690,7 @@
         if (diffsChk) diffsChk.checked = true;
         if (variableChk) variableChk.checked = true;
         if (compactChk) compactChk.checked = true;
+        if (gapDiffsChk) gapDiffsChk.checked = false;
         if (includeChk) includeChk.checked = false;
         bodyEl.classList.add('alignment-highlight-differences');
         bodyEl.classList.remove('alignment-large-grid');
@@ -1690,6 +1855,12 @@
         state._diffComputedFor = '';
         renderAlignmentGrid();
     });
+    // Alan 12/16/26 - Gap differences change the variable columns, the cell flags and the coverage counts.
+    if (gapDiffsChk) gapDiffsChk.addEventListener('change', () => {
+        state.showGapDiffs = gapDiffsChk.checked;
+        state._diffComputedFor = '';
+        renderAlignmentGrid();
+    });
     copyBtn.addEventListener('click', copyFasta);
     downloadBtn.addEventListener('click', downloadFasta);
 
@@ -1750,7 +1921,7 @@
                 visibleColumns: (state.visibleColumnIndexes || []).length,
                 alignmentLength: state.alignmentLength,
                 computedFromDOM: false,
-                gapsIgnored: true,
+                gapsIgnored: !state.showGapDiffs,
                 nIgnored: true,
             };
         },

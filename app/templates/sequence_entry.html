@@ -914,7 +914,7 @@
                     <button id="inaturalist_thorough_tree_btn"
                             class="hidden btn btn-outline-gold flex-1 min-w-[150px]"
                             aria-describedby="inaturalist_thorough_tree_note"
-                            title="The same one-click tree, built with a full IQ-TREE search and ultrafast bootstrap support. Takes a few minutes longer.">
+                            title="The same one-click flow, with a full IQ-TREE search and ultrafast bootstrap support. Takes a few minutes longer.">
                         <i class="fas fa-tree mr-2"></i>
                         Thorough Tree
                     </button>
@@ -922,7 +922,10 @@
                 <p id="inaturalist_thorough_tree_note" class="hidden text-xs text-gray-500 dark:text-gray-400">
                     Thorough Tree is slower and adds <strong>bootstrap support</strong> on every branch:
                     a full IQ-TREE search under the best-fitting model, with 1000 ultrafast bootstraps beside
-                    SH-aLRT. Building it usually takes 1–4 minutes for a typical result of about 130 sequences.
+                    SH-aLRT. It uses the same alignment as One-Click Tree, but the tree itself can come out
+                    somewhat different: most branches usually match, while a few may be placed differently.
+                    <a href="{{ url_for('main.quick_vs_thorough') }}" target="_blank" rel="noopener" class="underline font-semibold">How different are they?</a>
+                    Building it usually takes 1–4 minutes for a typical result of about 130 sequences.
                 </p>
 
                 <!-- Results Display Area (initially hidden) -->
@@ -1057,7 +1060,7 @@
                     </button>
                     <button id="mycomap_thorough_tree_btn" data-active-style="outline" class="btn flex-1 min-w-[150px]"
                             aria-describedby="mycomap_thorough_tree_note"
-                            title="The same one-click tree, built with a full IQ-TREE search and ultrafast bootstrap support. Takes a few minutes longer.">
+                            title="The same one-click flow, with a full IQ-TREE search and ultrafast bootstrap support. Takes a few minutes longer.">
                         <i class="fas fa-tree mr-2"></i> Thorough Tree
                     </button>
                     <button id="mycomap_refresh_stop_btn" type="button" class="btn btn-outline-gold" hidden
@@ -1068,7 +1071,10 @@
                 <p id="mycomap_thorough_tree_note" class="mt-2 text-xs text-gray-500 dark:text-gray-400">
                     Thorough Tree is slower and adds <strong>bootstrap support</strong> on every branch:
                     a full IQ-TREE search under the best-fitting model, with 1000 ultrafast bootstraps beside
-                    SH-aLRT. Building it usually takes 1–4 minutes for a typical result of about 130 sequences.
+                    SH-aLRT. It uses the same alignment as One-Click Tree, but the tree itself can come out
+                    somewhat different: most branches usually match, while a few may be placed differently.
+                    <a href="{{ url_for('main.quick_vs_thorough') }}" target="_blank" rel="noopener" class="underline font-semibold">How different are they?</a>
+                    Building it usually takes 1–4 minutes for a typical result of about 130 sequences.
                 </p>
             </div>
             </div>
@@ -1403,14 +1409,17 @@
                         </button>
                         <button id="mushroom_observer_thorough_tree_btn" class="btn btn-outline-gold flex-1 min-w-[140px]" disabled
                                 aria-describedby="mushroom_observer_thorough_tree_note"
-                                title="The same one-click tree, built with a full IQ-TREE search and ultrafast bootstrap support. Takes a few minutes longer.">
+                                title="The same one-click flow, with a full IQ-TREE search and ultrafast bootstrap support. Takes a few minutes longer.">
                             <i class="fas fa-tree mr-2"></i> Thorough Tree
                         </button>
                     </div>
                     <p id="mushroom_observer_thorough_tree_note" class="hidden text-xs text-gray-500 dark:text-gray-400">
                         Thorough Tree is slower and adds <strong>bootstrap support</strong> on every branch:
                         a full IQ-TREE search under the best-fitting model, with 1000 ultrafast bootstraps beside
-                        SH-aLRT. Building it usually takes 1–4 minutes for a typical result of about 130 sequences.
+                        SH-aLRT. It uses the same alignment as One-Click Tree, but the tree itself can come out
+                        somewhat different: most branches usually match, while a few may be placed differently.
+                        <a href="{{ url_for('main.quick_vs_thorough') }}" target="_blank" rel="noopener" class="underline font-semibold">How different are they?</a>
+                        Building it usually takes 1–4 minutes for a typical result of about 130 sequences.
                     </p>
                 </div>
             </div>
@@ -1467,7 +1476,9 @@
                     <p class="thorough-tree-tagline" id="thorough_tree_tagline">
                         Slower, with <strong>bootstrap support</strong> on every branch: a full IQ-TREE
                         search under the best-fitting model, with 1000 ultrafast bootstraps beside
-                        SH-aLRT. Quick Tree reports SH-aLRT only.
+                        SH-aLRT. Quick Tree reports SH-aLRT only. Both start from the same alignment,
+                        but the trees are not always identical: most branches usually match, while a few
+                        may be placed differently. <a href="{{ url_for('main.quick_vs_thorough') }}" target="_blank" rel="noopener" class="underline font-semibold">How different are they?</a>
                         <span id="thorough_tree_estimate">Usually 1–4 minutes for a typical 130-sequence tree.</span>
                     </p>
                 </div>
@@ -3910,6 +3921,15 @@
             // Alan 12/3/26 - The sequence the user searched with belongs in the tree
             // beside its hits (job d9a0 was built from the hits alone). Added first, so
             // an identical hit collapses into it rather than replacing it.
+            // Alan 12/16/26 - Stamp each hit with this search and when it answered; the
+            // tree viewer lists the date of every BLAST behind the tree.
+            const searchedAt = new Date().toISOString();
+            (Array.isArray(data.sequences) ? data.sequences : []).forEach(seq => {
+                if (seq && typeof seq === 'object') {
+                    seq.blast_label = label;
+                    seq.blast_searched_at = searchedAt;
+                }
+            });
             const queryRecord = await blastQueryRecord(text, source, data.sequences);
             const queryAdded = queryRecord ? addSequences([queryRecord]) : 0;
             const added = addSequences(data.sequences) + queryAdded;
@@ -8251,13 +8271,16 @@
                 identity: seq.identity ?? null,
                 blast_metrics_available: hasMetrics,
                 // Alan 12/3/26 - Marks the BLAST query, which the tree makes its sequence of interest.
-                ...(seq.blast_query === true ? {blast_query: true} : {})
+                ...(seq.blast_query === true ? {blast_query: true} : {}),
+                // Alan 12/16/26 - The search that found this record, and when (viewer footer).
+                ...(seq.blast_label && seq.blast_searched_at
+                    ? {blast_label: seq.blast_label, blast_searched_at: seq.blast_searched_at} : {})
             };
         });
         return metadata.some(item => item.location)
             ? metadata
             : metadata.filter(item => item.blast_metrics_available || item.source || item.hit_source
-                || item.blast_query);
+                || item.blast_query || item.blast_searched_at);
     }
 
     // =========================================================================
@@ -8284,8 +8307,8 @@
         (async () => {
             showStatus(`Loading sequences from Job ${CLONE_JOB_ID}...`, 'info');
             try {
-                // Fetch original FASTA from the source job
-                const resp = await fetch(`/api/job/${CLONE_JOB_ID}/download/fasta/original`);
+                // Alan 12/17/26 - The source job's processed input (route renamed from /download/fasta/original).
+                const resp = await fetch(`/api/job/${CLONE_JOB_ID}/download/fasta/processed`);
                 if (!resp.ok) throw new Error(`Failed to fetch source data (Status ${resp.status})`);
 
                 const text = await resp.text();
@@ -8524,7 +8547,8 @@
                     let resp = await fetch(`/api/job/${EDIT_JOB_ID}/download/fasta/pruned`);
                     let loadedCurrentFasta = resp.ok;
                     if (!resp.ok) {
-                        resp = await fetch(`/api/job/${EDIT_JOB_ID}/download/fasta/original`);
+                        // Alan 12/17/26 - Route renamed from /download/fasta/original.
+                        resp = await fetch(`/api/job/${EDIT_JOB_ID}/download/fasta/processed`);
                         loadedCurrentFasta = false;
                     }
                     if (!resp.ok) throw new Error(`Failed to fetch job data (Status ${resp.status})`);

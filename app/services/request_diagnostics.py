@@ -209,11 +209,22 @@ def _hides_semicolon_credential(raw_value):
 
     from app.services.log_context import is_credential_name
 
-    if not raw_value or ";" not in raw_value:
+    if not raw_value:
         return False
+    # Alan 12/16/26 - Test every decoding, as _hides_encoded_credential() does:
+    # "1%3Bkey=SECRET" and "1;key%3DSECRET" hid the shape from a raw-only check,
+    # and a bare "key" is not one contains_credential() catches in free text.
+    candidates = [raw_value]
+    decoded = raw_value
+    for _ in range(3):
+        if "%" not in decoded and "+" not in decoded:
+            break
+        decoded = unquote_plus(decoded)
+        candidates.append(decoded)
     return any(
         is_credential_name(unquote_plus(segment.partition("=")[0]))
-        for segment in raw_value.split(";")[1:]
+        for candidate in candidates if ";" in candidate
+        for segment in candidate.split(";")[1:]
         if "=" in segment
     )
 
@@ -293,7 +304,15 @@ def _job_id_validity():
         return None
     try:
         from app.services.security_utils import validate_job_id
-        return bool(validate_job_id(job_id))
+        if validate_job_id(job_id):
+            return True
+        # A tree page is also reachable by its custom URL name (/job/Boletus-ITS,
+        # job_name_service), so a name-shaped miss there is a stale or mistyped
+        # link like a missing id, not a malformed one. /api/job/ takes ids only.
+        if (request.path or "").startswith("/job/"):
+            from app.services.job_name_service import looks_like_name
+            return bool(looks_like_name(job_id))
+        return False
     except Exception:
         return None
 

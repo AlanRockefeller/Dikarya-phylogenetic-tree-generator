@@ -70,7 +70,7 @@
 
             <!-- Difference toggles -->
             <label class="flex items-center gap-1.5 text-xs font-medium text-gray-700 dark:text-gray-200 cursor-pointer select-none"
-                title="Highlights any non-gap base that doesn't match the reference. With Compare to: Consensus that is the most frequent non-gap, non-N base in each column over the displayed sequences; otherwise it is the sequence you selected.">
+                title="Highlights any non-gap base that doesn't match the reference. With Compare to: Consensus that is the most frequent non-gap, non-N base in each column over the displayed sequences; otherwise it is the sequence you selected. An ambiguity code (e.g. W = A or T) is highlighted only when it rules out the base it is compared with: W against C, not W against T.">
                 <input type="checkbox" id="alignment-highlight-diffs" checked
                     class="rounded border-gray-300 text-journal-gold focus:ring-journal-gold w-3.5 h-3.5">
                 Highlight differences
@@ -86,6 +86,12 @@
                 <input type="checkbox" id="alignment-compact-gaps" checked
                     class="rounded border-gray-300 text-journal-gold focus:ring-journal-gold w-3.5 h-3.5">
                 Compact gap-only columns
+            </label>
+            <label class="flex items-center gap-1.5 text-xs font-medium text-gray-700 dark:text-gray-200 cursor-pointer select-none"
+                title="Also count indels as differences: a gap inside a sequence where the comparison has a base, or a base where the comparison has a gap. Gaps before a sequence starts or after it ends are missing data (a shorter read) and never count.">
+                <input type="checkbox" id="alignment-gap-diffs"
+                    class="rounded border-gray-300 text-journal-gold focus:ring-journal-gold w-3.5 h-3.5">
+                Show gap differences
             </label>
             <label class="flex items-center gap-1.5 text-xs font-medium text-gray-700 dark:text-gray-200 cursor-pointer select-none"
                 title="Display all nucleotide letters in uppercase">

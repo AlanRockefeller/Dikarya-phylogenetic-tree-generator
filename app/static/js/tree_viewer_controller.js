@@ -3616,7 +3616,8 @@ document.addEventListener('DOMContentLoaded', async () => {
         // Alan 9/24/26 - Original Newick and NEXUS links carry the type-label choice.
         syncTreeDownloadLinks();
         // 'newick-link-pruned' is now a client-side export, wired below
-        setupLink('fasta-original', `/api/job/${JOB_ID}/download/fasta/original`);
+        // Alan 12/17/26 - /download/fasta/original was renamed /processed: it is the processed input, not the submission.
+        setupLink('fasta-original', `/api/job/${JOB_ID}/download/fasta/processed`);
     }
 
     // Alan 8/15/26 - Edited FASTA only exists once the tree state prunes or renames
