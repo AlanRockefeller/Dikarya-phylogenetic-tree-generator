@@ -989,7 +989,12 @@ def _redirect_to_canonical(resolved, suffix=""):
     query = request.query_string.decode("utf-8", "replace")
     if query:
         target = f"{target}?{query}"
-    return redirect(target, code=301)
+    response = redirect(target, code=301)
+    # The target moves when the owner renames the tree, and a name can come
+    # back to the same tree later (A -> B -> A); a browser that cached A -> B
+    # would then loop. Keep the 301 status for crawlers, but never cache it.
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 def _job_shows_tree(job_id, db_job):
