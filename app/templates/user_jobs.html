@@ -186,25 +186,26 @@
                         </td>
                         <td class="px-6 py-4 text-right">
                             <div class="flex flex-nowrap items-center justify-end gap-2 whitespace-nowrap">
-                            <a href="{{ url_for('main.job_status', job_id=job.id) }}" class="inline-flex items-center px-3 py-1.5 border border-journal-green text-xs font-medium rounded-lg 
+                            {#- One button that follows the job: the tree once it is built, its progress page until then. Same width either way, so Protect lines up. #}
+                            {% if job.status == 'completed' %}
+                            <a href="{{ url_for('main.job_page', job_id=job_names.get(job.id, job.id)) }}" class="inline-flex items-center justify-center min-w-[6.75rem] px-3 py-1.5 border border-transparent text-xs font-medium rounded-lg
+                                      text-journal-dark bg-journal-gold hover:bg-journal-gold-light 
+                                      shadow-sm hover:shadow transition-colors duration-200">
+                                <i class="fas fa-tree mr-1.5"></i> View Tree
+                            </a>
+                            {% else %}
+                            <a href="{{ url_for('main.job_status', job_id=job.id) }}" class="inline-flex items-center justify-center min-w-[6.75rem] px-3 py-1.5 border border-journal-green text-xs font-medium rounded-lg 
                                       text-journal-green bg-white hover:bg-journal-green hover:text-white 
                                       dark:border-gray-500 dark:text-gray-300 dark:bg-transparent dark:hover:bg-gray-700
                                       transition-colors duration-200">
                                 <i class="fas fa-search mr-1.5"></i> Status
-                            </a>
-
-                            {% if job.status == 'completed' %}
-                            <a href="{{ url_for('main.job_page', job_id=job_names.get(job.id, job.id)) }}" class="inline-flex items-center px-3 py-1.5 border border-transparent text-xs font-medium rounded-lg
-                                      text-journal-dark bg-journal-gold hover:bg-journal-gold-light 
-                                      shadow-sm hover:shadow transition-colors duration-200">
-                                <i class="fas fa-tree mr-1.5"></i> View Tree
                             </a>
                             {% endif %}
 
                             <form action="{{ url_for('user.toggle_job_protection', job_id=job.id) }}" method="POST" class="inline">
                                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}" />
                                 <button type="submit" title="{{ 'Unprotect this job' if job.protected else 'Protect this job from Clear All and API deletion' }}"
-                                    class="inline-flex items-center px-3 py-1.5 border text-xs font-medium rounded-lg transition-colors duration-200
+                                    class="inline-flex items-center justify-center min-w-[7.5rem] px-3 py-1.5 border text-xs font-medium rounded-lg transition-colors duration-200
                                            {% if job.protected %}border-journal-gold text-journal-dark bg-journal-gold/20 hover:bg-journal-gold/40 dark:text-journal-gold{% else %}border-gray-300 text-gray-600 bg-white hover:bg-gray-100 dark:border-gray-500 dark:text-gray-300 dark:bg-transparent dark:hover:bg-gray-700{% endif %}">
                                     <i class="fas {{ 'fa-lock' if job.protected else 'fa-lock-open' }} mr-1.5"></i>{{ 'Protected' if job.protected else 'Protect' }}
                                 </button>
