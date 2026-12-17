@@ -2,6 +2,54 @@
 
 {% block title %}Dikarya - My Jobs{% endblock %}
 
+{% block head %}
+<style>
+    /* Created column: relative time, full timestamp on hover and on keyboard focus. */
+    .dk-time-tip { position: relative; display: inline-block; }
+    .dk-time-tip time {
+        cursor: help;
+        border-bottom: 1px dotted currentColor;
+        border-radius: 2px;
+    }
+    .dk-time-tip time:focus { outline: none; }
+    .dk-time-tip time:focus-visible { outline: 2px solid #7a5f1a; outline-offset: 2px; }
+    .dark .dk-time-tip time:focus-visible { outline-color: #c9a962; }
+    .dk-time-tip__bubble {
+        position: absolute;
+        left: 50%;
+        bottom: 100%;
+        transform: translateX(-50%);
+        margin-bottom: 6px;
+        padding: 4px 8px;
+        border-radius: 6px;
+        background: #1f2937;
+        color: #f9fafb;
+        font-size: 0.75rem;
+        line-height: 1rem;
+        white-space: nowrap;
+        box-shadow: 0 2px 6px rgba(0, 0, 0, 0.2);
+        z-index: 20;
+        visibility: hidden;
+        opacity: 0;
+        transition: opacity 120ms ease;
+    }
+    /* Bridges the gap so the pointer can move onto the bubble without it closing. */
+    .dk-time-tip__bubble::after {
+        content: "";
+        position: absolute;
+        left: 0;
+        right: 0;
+        top: 100%;
+        height: 6px;
+    }
+    .dark .dk-time-tip__bubble { background: #f3f4f6; color: #111827; }
+    .dk-time-tip:hover .dk-time-tip__bubble,
+    .dk-time-tip:focus-within .dk-time-tip__bubble { visibility: visible; opacity: 1; }
+    .dk-time-tip.is-dismissed .dk-time-tip__bubble { visibility: hidden; opacity: 0; }
+    @media (prefers-reduced-motion: reduce) { .dk-time-tip__bubble { transition: none; } }
+</style>
+{% endblock %}
+
 {% block content %}
 <div class="max-w-7xl mx-auto">
     <!-- Header -->
@@ -42,21 +90,25 @@
             <table class="w-full text-left border-collapse">
                 <thead>
                     <tr class="bg-gray-50 dark:bg-journal-dark border-b border-gray-200 dark:border-journal-green">
-                        <th
-                            class="px-6 py-4 text-xs font-semibold text-gray-500 dark:text-gray-400 uppercase tracking-wider">
-                            Job ID</th>
-                        <th
-                            class="px-6 py-4 text-xs font-semibold text-gray-500 dark:text-gray-400 uppercase tracking-wider">
-                            Status</th>
-                        <th
-                            class="px-6 py-4 text-xs font-semibold text-gray-500 dark:text-gray-400 uppercase tracking-wider">
-                            Method</th>
+                        <th scope="col" class="w-px pl-6 pr-0 py-4 text-xs font-semibold text-gray-500 dark:text-gray-400">
+                            <span class="inline-flex justify-center w-8" title="Protected: kept when you clear your jobs"><i class="fas fa-lock" aria-hidden="true"></i></span>
+                            <span class="sr-only">Protected</span>
+                        </th>
                         <th
                             class="px-6 py-4 text-xs font-semibold text-gray-500 dark:text-gray-400 uppercase tracking-wider">
                             Name</th>
                         <th
                             class="px-6 py-4 text-xs font-semibold text-gray-500 dark:text-gray-400 uppercase tracking-wider">
+                            Status</th>
+                        <th
+                            class="px-6 py-4 text-xs font-semibold text-gray-500 dark:text-gray-400 uppercase tracking-wider">
                             Created</th>
+                        <th
+                            class="px-6 py-4 text-xs font-semibold text-gray-500 dark:text-gray-400 uppercase tracking-wider">
+                            Method</th>
+                        <th
+                            class="px-6 py-4 text-xs font-semibold text-gray-500 dark:text-gray-400 uppercase tracking-wider">
+                            Job ID</th>
                         <th
                             class="px-6 py-4 text-xs font-semibold text-gray-500 dark:text-gray-400 uppercase tracking-wider text-right">
                             Actions</th>
@@ -65,13 +117,36 @@
                 <tbody class="divide-y divide-gray-100 dark:divide-journal-dark">
                     {% for job in jobs %}
                     <tr class="hover:bg-gray-50 dark:hover:bg-journal-dark/50 transition-colors">
-                        <td class="px-6 py-4">
-                            <span class="font-mono text-sm break-all text-journal-dark dark:text-gray-200">
-                                {{ job.id }}
-                            </span>
-                            {% if job.protected %}
-                            <i class="fas fa-lock text-journal-gold ml-1" title="Protected: kept when you clear your jobs"></i>
-                            {% endif %}
+                        <td class="w-px pl-6 pr-0 py-4">
+                            {#- Protect toggle. Unprotecting asks first, since it makes the job deletable by Clear All Jobs. #}
+                            <form action="{{ url_for('user.toggle_job_protection', job_id=job.id) }}" method="POST"
+                                {% if job.protected %}onsubmit="return confirm('Unprotect this job? Clear All Jobs will then delete it.');"{% endif %}>
+                                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}" />
+                                {#- A toggle: the name stays the same and aria-pressed carries the state. #}
+                                <button type="submit" aria-pressed="{{ 'true' if job.protected else 'false' }}"
+                                    aria-label="Protect {{ job.title or job.auto_title or job.id }}"
+                                    title="{{ 'Protected. Click to unprotect.' if job.protected else 'Not protected. Click to protect it from Clear All Jobs and API deletion.' }}"
+                                    class="inline-flex items-center justify-center w-8 h-8 rounded-lg transition-colors duration-200
+                                           focus:outline-none focus-visible:ring-2 focus-visible:ring-journal-gold-ink dark:focus-visible:ring-journal-gold
+                                           {% if job.protected %}text-journal-gold-ink hover:bg-journal-gold/20 dark:text-journal-gold{% else %}text-gray-500 hover:text-gray-700 hover:bg-gray-100 dark:text-gray-400 dark:hover:text-gray-200 dark:hover:bg-gray-700{% endif %}">
+                                    <i class="fas {{ 'fa-lock' if job.protected else 'fa-lock-open' }}" aria-hidden="true"></i>
+                                </button>
+                            </form>
+                        </td>
+                        <td class="px-6 py-4 text-sm text-gray-600 dark:text-gray-300">
+                            {%- set job_notes = job.metrics.get('notes') if job.metrics else None %}
+                            {%- set job_title = job.title or job.auto_title %}
+                            {%- if job_title %}
+                            <a href="{{ url_for('main.job_page', job_id=job_names.get(job.id, job.id)) }}" class="font-medium text-journal-dark hover:underline dark:text-gray-100">{{ job_title }}</a>
+                            {%- if job.id in job_names %}
+                            <div class="font-mono text-xs text-journal-green dark:text-journal-gold">/job/{{ job_names[job.id] }}</div>
+                            {%- endif %}
+                            {%- if job_notes and job_notes != job_title %}
+                            <div class="mt-0.5 text-xs text-gray-500 dark:text-gray-400">{{ job_notes }}</div>
+                            {%- endif %}
+                            {%- else %}
+                            {{ job_notes or '-' }}
+                            {%- endif %}
                         </td>
                         <td class="px-6 py-4">
                             {% if job.status == 'completed' %}
@@ -100,6 +175,16 @@
                             </span>
                             {% endif %}
                         </td>
+                        <td class="px-6 py-4 text-sm text-gray-600 dark:text-gray-300 whitespace-nowrap">
+                            {%- if job.created_iso %}
+                            <span class="dk-time-tip">
+                                <time datetime="{{ job.created_iso }}" tabindex="0" data-relative-time
+                                      aria-describedby="job-created-full-{{ loop.index }}">{{ job.created_relative }}</time>
+                                <span role="tooltip" id="job-created-full-{{ loop.index }}" class="dk-time-tip__bubble"
+                                      data-full-time>{{ job.created_at.strftime('%b') }} {{ job.created_at.day }}, {{ job.created_at.strftime('%Y, %H:%M') }} UTC</span>
+                            </span>
+                            {%- else %}-{%- endif %}
+                        </td>
                         <td class="px-6 py-4 text-sm text-gray-600 dark:text-gray-300">
                             {% if job.metrics and job.metrics.get('tree_method') %}
                             <span class="font-medium text-journal-dark dark:text-gray-200">
@@ -109,51 +194,28 @@
                             {{ job.input_type|title }}
                             {% endif %}
                         </td>
-                        <td class="px-6 py-4 text-sm text-gray-600 dark:text-gray-300">
-                            {%- set job_notes = job.metrics.get('notes') if job.metrics else None %}
-                            {%- set job_title = job.title or job.auto_title %}
-                            {%- if job_title %}
-                            <a href="{{ url_for('main.job_page', job_id=job_names.get(job.id, job.id)) }}" class="font-medium text-journal-dark hover:underline dark:text-gray-100">{{ job_title }}</a>
-                            {%- if job.id in job_names %}
-                            <div class="font-mono text-xs text-journal-green dark:text-journal-gold">/job/{{ job_names[job.id] }}</div>
-                            {%- endif %}
-                            {%- if job_notes and job_notes != job_title %}
-                            <div class="mt-0.5 text-xs text-gray-500 dark:text-gray-400">{{ job_notes }}</div>
-                            {%- endif %}
-                            {%- else %}
-                            {{ job_notes or '-' }}
-                            {%- endif %}
+                        <td class="px-6 py-4">
+                            {#- Short ids stay on one line; old 36-character UUIDs may still wrap. #}
+                            <span class="font-mono text-xs {{ 'break-all' if job.id|length > 12 else 'whitespace-nowrap' }} text-gray-500 dark:text-gray-400">{{ job.id }}</span>
                         </td>
-
-                        <td class="px-6 py-4 text-sm text-gray-600 dark:text-gray-300">
-                            {{ job.created_at.strftime('%b %d %Y %H:%M') }}
-                        </td>
-                        <td class="px-6 py-4 text-right space-x-2">
-                            <a href="{{ url_for('main.job_status', job_id=job.id) }}" class="inline-flex items-center px-3 py-1.5 border border-journal-green text-xs font-medium rounded-lg 
-                                      text-journal-green bg-white hover:bg-journal-green hover:text-white 
-                                      dark:border-gray-500 dark:text-gray-300 dark:bg-transparent dark:hover:bg-gray-700
-                                      transition-colors duration-200">
-                                <i class="fas fa-search mr-1.5"></i> Status
-                            </a>
-
+                        <td class="px-6 py-4 text-right">
+                            <div class="flex flex-nowrap items-center justify-end gap-2 whitespace-nowrap">
+                            {#- One button that follows the job: the tree once it is built, its progress page until then. Same width either way, so the buttons line up. #}
                             {% if job.status == 'completed' %}
-                            <a href="{{ url_for('main.job_page', job_id=job_names.get(job.id, job.id)) }}" class="inline-flex items-center px-3 py-1.5 border border-transparent text-xs font-medium rounded-lg
+                            <a href="{{ url_for('main.job_page', job_id=job_names.get(job.id, job.id)) }}" class="inline-flex items-center justify-center min-w-[6.75rem] px-3 py-1.5 border border-transparent text-xs font-medium rounded-lg
                                       text-journal-dark bg-journal-gold hover:bg-journal-gold-light 
                                       shadow-sm hover:shadow transition-colors duration-200">
                                 <i class="fas fa-tree mr-1.5"></i> View Tree
                             </a>
                             {% else %}
-                            <span class="inline-block w-[95px]"></span> <!-- Spacer to keep alignment -->
+                            <a href="{{ url_for('main.job_status', job_id=job.id) }}" class="inline-flex items-center justify-center min-w-[6.75rem] px-3 py-1.5 border border-journal-green text-xs font-medium rounded-lg 
+                                      text-journal-green bg-white hover:bg-journal-green hover:text-white 
+                                      dark:border-gray-500 dark:text-gray-300 dark:bg-transparent dark:hover:bg-gray-700
+                                      transition-colors duration-200">
+                                <i class="fas fa-search mr-1.5"></i> Status
+                            </a>
                             {% endif %}
-
-                            <form action="{{ url_for('user.toggle_job_protection', job_id=job.id) }}" method="POST" class="inline">
-                                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}" />
-                                <button type="submit" title="{{ 'Unprotect this job' if job.protected else 'Protect this job from Clear All and API deletion' }}"
-                                    class="inline-flex items-center px-3 py-1.5 border text-xs font-medium rounded-lg transition-colors duration-200
-                                           {% if job.protected %}border-journal-gold text-journal-dark bg-journal-gold/20 hover:bg-journal-gold/40 dark:text-journal-gold{% else %}border-gray-300 text-gray-600 bg-white hover:bg-gray-100 dark:border-gray-500 dark:text-gray-300 dark:bg-transparent dark:hover:bg-gray-700{% endif %}">
-                                    <i class="fas {{ 'fa-lock' if job.protected else 'fa-lock-open' }} mr-1.5"></i>{{ 'Protected' if job.protected else 'Protect' }}
-                                </button>
-                            </form>
+                            </div>
                         </td>
                     </tr>
                     {% endfor %}
@@ -233,4 +295,54 @@
     </div>
     {% endif %}
 </div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+    // My Jobs, Created column: keep the relative label current, show the full
+    // timestamp in the reader's own time zone, and let Escape close the tooltip.
+    (function () {
+        const tips = document.querySelectorAll('.dk-time-tip');
+        if (!tips.length) return;
+        const fullFormat = {year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short'};
+        function relative(date, now) {
+            const seconds = (now - date) / 1000;
+            if (seconds < 60) return 'just now';
+            if (seconds < 3600) return Math.floor(seconds / 60) + 'm ago';
+            if (seconds < 86400) return Math.floor(seconds / 3600) + 'h ago';
+            if (seconds < 7 * 86400) return Math.floor(seconds / 86400) + 'd ago';
+            const options = {month: 'short', day: 'numeric'};
+            if (date.getFullYear() !== now.getFullYear()) options.year = 'numeric';
+            return date.toLocaleDateString(undefined, options);
+        }
+        function refresh() {
+            const now = new Date();
+            tips.forEach(tip => {
+                const time = tip.querySelector('time[data-relative-time]');
+                const date = new Date(time.getAttribute('datetime'));
+                if (Number.isNaN(date.getTime())) return;
+                time.textContent = relative(date, now);
+            });
+        }
+        tips.forEach(tip => {
+            const time = tip.querySelector('time[data-relative-time]');
+            const bubble = tip.querySelector('[data-full-time]');
+            const date = new Date(time.getAttribute('datetime'));
+            if (bubble && !Number.isNaN(date.getTime())) {
+                bubble.textContent = date.toLocaleString(undefined, fullFormat);
+            }
+            const reset = () => tip.classList.remove('is-dismissed');
+            tip.addEventListener('mouseleave', reset);
+            time.addEventListener('blur', reset);
+        });
+        document.addEventListener('keydown', event => {
+            if (event.key !== 'Escape') return;
+            tips.forEach(tip => {
+                if (tip.matches(':hover') || tip.contains(document.activeElement)) tip.classList.add('is-dismissed');
+            });
+        });
+        refresh();
+        setInterval(refresh, 60000);
+    })();
+</script>
 {% endblock %}

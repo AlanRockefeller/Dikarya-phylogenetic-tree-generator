@@ -2,7 +2,7 @@ import json
 import logging
 import re
 import secrets
-from datetime import datetime
+from datetime import datetime, timezone
 from flask import (
     abort, flash, make_response, redirect, render_template, request, url_for,
 )
@@ -40,6 +40,10 @@ def user_jobs():
     cutoff = purge_cutoff()
     for job in deleted_jobs:
         job.days_left = max(0, (job.deleted_at - cutoff).days)
+    from app.services.job_dates_service import iso_utc, relative_age
+    for job in jobs:
+        job.created_iso = iso_utc(job.created_at.replace(tzinfo=timezone.utc)) if job.created_at else None
+        job.created_relative = relative_age(job.created_at)
     from app.services.job_name_service import current_names
     return render_template('user_jobs.html', jobs=jobs, deleted_jobs=deleted_jobs,
                            grace_days=JOB_DELETE_GRACE_DAYS,
