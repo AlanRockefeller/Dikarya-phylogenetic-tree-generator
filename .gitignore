@@ -55,6 +55,7 @@ test_sanitized.fasta
 test_tree.newick
 .claude/
 CLAUDE.md
+AGENTS.md
 ARCHITECTURE.md
 temp_jobs/
 *.out
