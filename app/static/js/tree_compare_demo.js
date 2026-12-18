@@ -213,6 +213,7 @@
         const scroll = h('div', { class: 'tcd-scroll' });
         stage.append(state, why, scroll);
         const side = h('div', { class: 'tcd-side' });
+        const downloadUrls = [];
         body.append(stage, side);
         root.append(toolbar, body);
 
@@ -491,6 +492,8 @@
         function renderSide() {
             const { data, Q, T } = current;
             const st = data.stats;
+            for (const url of downloadUrls) URL.revokeObjectURL(url);
+            downloadUrls.length = 0;
             side.textContent = '';
 
             const sec1 = h('section');
@@ -601,6 +604,7 @@
                     }
                     const a = h('a', { download: `${data.job || data.genus}_${key}.newick`, class: 'tcd-dl' }, label);
                     a.href = URL.createObjectURL(new Blob([nwk + '\n'], { type: 'text/plain' }));
+                    downloadUrls.push(a.href);
                     row.append(a);
                 });
                 sec4.append(row);

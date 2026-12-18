@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import logging
 import re
+import time
 from collections import Counter
 from pathlib import Path
 from typing import Optional
@@ -190,11 +191,11 @@ def compute_auto_title(job_id: str, metrics: Optional[dict] = None) -> Optional[
         return None
     job_dir = Config.JOB_DIR / job_id
     labels, focal = _tree_labels(job_dir)
+    if not labels:
+        return None
     observation = _observation_title(metrics or {}, labels)
     if observation:
         return observation[:MAX_TITLE_LENGTH]
-    if not labels:
-        return None
     return genus_title(labels, focal)[:MAX_TITLE_LENGTH]
 
 
@@ -248,6 +249,30 @@ def refresh_auto_title_for(job_id: str) -> None:
         db.session.commit()
     except Exception:
         db.session.rollback()
+
+
+# Per web process. A malformed or oversized tree should not take a row lock
+# and be parsed on every view. Edits and worker refreshes always bypass this.
+_failed_view_titles = {}
+
+
+def ensure_viewer_title(db_job) -> None:
+    """Backfill a missing title, retrying on tree changes or after five minutes."""
+    from app.extensions import db
+    from app.services.social_preview_service import source_signature
+
+    if db_job.auto_title:
+        return
+    job_dir = Config.JOB_DIR / db_job.id
+    key = (job_dir, source_signature(job_dir))
+    if _failed_view_titles.get(key, 0) > time.monotonic():
+        return
+    refresh_auto_title_for(db_job.id)
+    db.session.refresh(db_job)
+    if not db_job.auto_title:
+        if len(_failed_view_titles) >= 128:
+            _failed_view_titles.clear()
+        _failed_view_titles[key] = time.monotonic() + 300
 
 
 def display_title(db_job, fallback: Optional[str] = None) -> Optional[str]:

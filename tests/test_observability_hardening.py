@@ -695,13 +695,25 @@ def test_failed_request_query_redacts_quoted_and_form_encoded_credentials():
                   "q=%22password%22%3A%22%3Credacted%3Ehunter2%22"):
         logged = sanitize_log_text(_redacted_query(query))
         assert "hunter2" not in logged, query
-    for query in ("q=%22password%22%3A%22abc%22", "q=Bearer+abcd",
+    for query in ("q=1%3Bkey=abc", "q=1;key%3Dabc", "q=1%253Bkey%253Dabc",
+                  "q=%22password%22%3A%22abc%22", "q=Bearer+abcd",
                   "q=Bearer+abcd.efgh.ijkl.mnop"):
         assert _redacted_query(query) == "q=<redacted>", query
     assert sanitize_log_text(_redacted_query("q=password%3Dfirst%26second")) == "q=<redacted>"
     assert _redacted_query("q=Amanita+muscaria&sort=name") == "q=Amanita+muscaria&sort=name"
     logged = sanitize_log_text(_redacted_query("%7B%22password%22%3A%22supersecret%22%7D=&a=1"))
     assert "supersecret" not in logged and logged.endswith("&a=1")
+
+
+def test_custom_name_is_valid_only_on_tree_pages():
+    from flask import Flask
+    from app.services.request_diagnostics import _job_id_validity
+
+    app = Flask(__name__)
+    with app.test_request_context("/job/Boletus-ITS"):
+        assert _job_id_validity() is True
+    with app.test_request_context("/api/job/Boletus-ITS"):
+        assert _job_id_validity() is False
 
 
 def test_sanitize_log_text_redacts_the_dikarya_token_shape():

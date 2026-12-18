@@ -527,7 +527,7 @@ def _json(path, *, deadline=None):
     return value
 
 
-def _single_observation_sequence(observation_id):
+def _single_observation_sequence(observation_id, *, deadline=None):
     """The one sequence MycoMap.org holds for an observation-only link.
 
     ``/blast-results/<n>`` lists an observation's sequences; the number is the
@@ -536,7 +536,7 @@ def _single_observation_sequence(observation_id):
     user to choose from, with the link for each, rather than guessed at.
     """
     references = [f"inat:{observation_id}", f"mo:{observation_id}"]
-    by_reference = observation_rows(references)
+    by_reference = observation_rows(references, deadline=deadline)
     rows, seen = [], set()
     for reference in references:
         for row in by_reference.get(reference) or []:
@@ -565,15 +565,16 @@ def _single_observation_sequence(observation_id):
     return str(rows[0]["id"]).strip()
 
 
-def resolve_result_id(reference):
+def resolve_result_id(reference, *, deadline=None):
     """Resolve an org observation/sequence URL to a BLAST job ID."""
     if reference["kind"] == "mycoblast":
         return reference["result_id"]
     if reference["kind"] == "observation":
-        reference["sequence_id"] = _single_observation_sequence(reference["observation_id"])
+        reference["sequence_id"] = _single_observation_sequence(
+            reference["observation_id"], deadline=deadline)
         reference["kind"] = "sequence"
     sequence_id = reference["sequence_id"]
-    metadata = _json(f"sequence-metadata/{sequence_id}")
+    metadata = _json(f"sequence-metadata/{sequence_id}", deadline=deadline)
     observation_id = reference["observation_id"]
     linked_ids = {
         str(metadata.get("inatObservationId") or ""),

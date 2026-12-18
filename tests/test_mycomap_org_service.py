@@ -87,7 +87,7 @@ def test_an_observation_link_uses_its_only_sequence():
         patch.object(org, "_json", return_value=metadata) as read,
     ):
         assert org.resolve_result_id(reference) == "715504"
-    read.assert_called_once_with("sequence-metadata/817035")
+    read.assert_called_once_with("sequence-metadata/817035", deadline=None)
 
 
 def test_an_observation_with_several_sequences_lists_their_links():
@@ -183,7 +183,7 @@ def test_observation_link_resolves_through_sequence_metadata():
             "https://mycomap.org/admin/blast-results/332221330/761935"
         )
     assert result["result_id"] == "627080"
-    read.assert_called_once_with("sequence-metadata/761935")
+    read.assert_called_once_with("sequence-metadata/761935", deadline=None)
 
 
 def test_observation_link_must_match_metadata():

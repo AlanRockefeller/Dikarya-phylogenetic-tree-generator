@@ -5607,11 +5607,11 @@ def set_job_title(job_id):
     if db_job is None:
         return jsonify({"status": "error",
                         "error": "This tree predates titles and cannot be named."}), 409
-    data = request.get_json(silent=True) or {}
-    if not isinstance(data, dict) or not isinstance(data.get("title", ""), (str, type(None))):
-        return jsonify({"status": "error", "error": "`title` must be a string."}), 400
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or "title" not in data or not isinstance(data["title"], (str, type(None))):
+        return jsonify({"status": "error", "error": "Provide `title` as a string or null."}), 400
     from app.services.job_title_service import clean_title, refresh_auto_title
-    db_job.title = clean_title(data.get("title"))
+    db_job.title = clean_title(data["title"])
     if not db_job.auto_title:
         refresh_auto_title(db_job)
     db.session.commit()
@@ -5660,18 +5660,19 @@ def _custom_url_change_counts(response):
 
 
 def _custom_url_request_is_noop():
-    """Resubmitting the tree's current name exactly changes nothing and is
-    answered even at the hourly limit (the limiter checks before the route)."""
-    if request.method != 'PUT':
+    """Allow an unchanged name or an already removed URL at the hourly limit."""
+    if request.method not in ('PUT', 'DELETE'):
         return False
     try:
-        data = request.get_json(silent=True) or {}
-        name = data.get("name") if isinstance(data, dict) else None
         job_id = (request.view_args or {}).get("job_id")
-        if not isinstance(name, str) or not job_id or not validate_job_id(job_id):
+        if not job_id or not validate_job_id(job_id):
             return False
         from app.services.job_name_service import current_name
-        return current_name(job_id) == name.strip()
+        if request.method == 'DELETE':
+            return current_name(job_id) is None
+        data = request.get_json(silent=True)
+        name = data.get("name") if isinstance(data, dict) else None
+        return isinstance(name, str) and current_name(job_id) == name.strip()
     except Exception:
         return False
 
