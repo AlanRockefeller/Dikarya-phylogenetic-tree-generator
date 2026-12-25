@@ -316,8 +316,10 @@ def iqtree(fasta: Path, prefix: str, *, model: str, data_type: str, seed: int, b
     if bootstrap:
         params["bnni"] = True
     if fast:
-        # On one thread the result is the same file as here. More would hardly be quicker.
-        params.update(search_iterations=5, threads=1)
+        params["search_iterations"] = 5
+        if count * longest < 1_000_000:
+            # On one thread the result is the same file as here. More only helps large trees.
+            params["threads"] = 1
     if 0 < alrt < 1000 or 0 < bootstrap < 1000:
         params = None
 

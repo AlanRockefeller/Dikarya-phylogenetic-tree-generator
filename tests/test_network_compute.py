@@ -262,6 +262,9 @@ def test_iqtree(tmp_path, config, network):
     params = network.calls[1].params
     assert params["search_iterations"] == 5 and params["threads"] == 1 and "bnni" not in params
     assert not run.with_suffix(".contree").exists()
+    network.answers = [{"tree.newick": "T3", "report.txt": "R3"}]
+    assert iqtree(tmp_path, config, count=2000, fast=True)
+    assert "threads" not in network.calls[2].params  # as many as the other computer can spare
 
 
 def resolved(**changes):
