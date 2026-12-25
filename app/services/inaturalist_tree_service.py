@@ -181,13 +181,14 @@ def _reserve_inat_slot(interval: float = RATE_LIMIT_DELAY,
 
 
 def _in_bulk_job() -> bool:
-    """True when running inside an RQ job taken from the bulk queue."""
+    """True when running inside an RQ job taken from one of the slow queues."""
+    from app.workers.queue import SLOW_QUEUES
     try:
         from rq import get_current_job
         job = get_current_job()
     except Exception:
         return False
-    return bool(job and getattr(job, "origin", None) == "phylo_bulk")
+    return bool(job and getattr(job, "origin", None) in SLOW_QUEUES)
 
 
 # Alan 9/23/26 - Once iNaturalist starts refusing us, pacing alone does not

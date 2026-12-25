@@ -15,7 +15,12 @@ QUEUE_BULK = "phylo_bulk"
 # (scripts/dikarya-worker-voucher.service): a scan can hold its work horse for
 # up to its 3h timeout, so sharing a phylo worker would stall tree jobs.
 QUEUE_VOUCHER = "voucher_sync"
-VALID_QUEUE_NAMES = {QUEUE_HIGH, QUEUE_BULK, QUEUE_VOUCHER}
+# Slow jobs while the mycohome network is in use: its workers mostly wait for another computer, so
+# there are several. See app/services/network_compute.py.
+QUEUE_NETWORK = "phylo_network"
+SLOW_QUEUES = frozenset({QUEUE_BULK, QUEUE_NETWORK})
+PHYLO_QUEUES = (QUEUE_HIGH, QUEUE_BULK, QUEUE_NETWORK)
+VALID_QUEUE_NAMES = {QUEUE_HIGH, QUEUE_BULK, QUEUE_VOUCHER, QUEUE_NETWORK}
 logger = logging.getLogger(__name__)
 
 # Bound the TCP connect only. Without this, a Redis host that accepts no
@@ -329,6 +334,31 @@ def classify_queue_for_params(job_params: Dict[str, Any]) -> str:
     return QUEUE_HIGH
 
 
+def network_lane_for(job_params: Dict[str, Any], queue_name: str) -> str:
+    """Move a slow job to the network lane, if that is switched on.
+
+    Every full IQ-TREE run goes there too: at a median of 43 s it only waits, and phylo_high is
+    then free for Quick Trees. Slow jobs whose tree is always built here stay on phylo_bulk.
+    """
+    from app.config import Config
+
+    if not Config.MYCOHOME_LANE or Config.MYCOHOME_TREES != "everyone":
+        return queue_name
+    tree_method = str(job_params.get("tree_method") or "").strip().lower()
+    if queue_name in (QUEUE_HIGH, QUEUE_BULK) and tree_method in ("iqtree", "raxml", "mrbayes"):
+        return QUEUE_NETWORK
+    if queue_name == QUEUE_BULK and tree_method == "iqtree_fast":
+        return QUEUE_NETWORK
+    return queue_name
+
+
+def _fetch_phylo_job(job_id: str) -> Optional[RqJob]:
+    for name in PHYLO_QUEUES:
+        if (job := get_queue(name).fetch_job(job_id)) is not None:
+            return job
+    return None
+
+
 def enqueue_job(job_params: Dict[str, Any], queue_name: str = QUEUE_HIGH,
                 meta: Optional[Dict[str, Any]] = None,
                 job_id: Optional[str] = None,
@@ -352,6 +382,7 @@ def enqueue_job(job_params: Dict[str, Any], queue_name: str = QUEUE_HIGH,
                 routed, job_params.get("tree_method"),
             )
             queue_name = routed
+    queue_name = network_lane_for(job_params, queue_name)
 
     q = get_queue(queue_name)
     from app.workers.tasks import run_phylo_job
@@ -437,7 +468,7 @@ def enqueue_recompute_job(job_id: str, params_dict: Dict[str, Any], *,
     optional tuple return lets HTTP callers distinguish a new request from a
     harmless duplicate without changing older internal callers.
     """
-    q = get_queue(classify_queue_for_params(params_dict))
+    q = get_queue(network_lane_for(params_dict, classify_queue_for_params(params_dict)))
     from app.workers.events import (
         STEP_INPUT, STEP_ORIENT, STEP_BLAST, STEP_ITS,
         STATE_QUEUED, STATE_SKIPPED, get_initial_steps_meta,
@@ -478,8 +509,7 @@ def enqueue_recompute_job(job_id: str, params_dict: Dict[str, Any], *,
         )
 
     try:
-        existing = (get_queue(QUEUE_HIGH).fetch_job(job_id)
-                    or get_queue(QUEUE_BULK).fetch_job(job_id))
+        existing = _fetch_phylo_job(job_id)
         if existing is not None:
             existing_status = existing.get_status(refresh=True)
             if existing_status in {"queued", "started", "scheduled", "deferred"}:
@@ -524,8 +554,7 @@ def active_recompute_snapshot_mtime(job_id: str):
     hiccup, all of which should fall through to the normal idempotent path.
     """
     try:
-        job = (get_queue(QUEUE_HIGH).fetch_job(job_id)
-               or get_queue(QUEUE_BULK).fetch_job(job_id))
+        job = _fetch_phylo_job(job_id)
         if job is None:
             return None
         if job.get_status(refresh=True) not in {"queued", "started", "scheduled", "deferred"}:
@@ -670,7 +699,7 @@ def get_queue_position(job_id: str) -> Optional[Dict[str, Any]]:
         info: Dict[str, Any] = {
             "state": "other",
             "queue": queue_name,
-            "lane": "bulk" if queue_name == QUEUE_BULK else "high",
+            "lane": {QUEUE_BULK: "bulk", QUEUE_NETWORK: "network"}.get(queue_name, "high"),
             "position": None,
             "queue_length": None,
         }

@@ -166,11 +166,11 @@ def emit_health_transitions(metrics):
     _emit_worker_health(time.monotonic())
 
     try:
-        from app.workers.queue import get_redis_connection, QUEUE_HIGH, QUEUE_BULK, QUEUE_VOUCHER
+        from app.workers.queue import get_redis_connection, PHYLO_QUEUES, QUEUE_VOUCHER, SLOW_QUEUES
         from rq.registry import StartedJobRegistry
         redis_conn = get_redis_connection()
         redis_conn.ping()
-        queue_names = (QUEUE_HIGH, QUEUE_BULK, QUEUE_VOUCHER)
+        queue_names = (*PHYLO_QUEUES, QUEUE_VOUCHER)
         depths = {name: int(redis_conn.llen(f"rq:queue:{name}")) for name in queue_names}
         queue_depth = sum(depths.values())
         wip = sum(StartedJobRegistry(name=name, connection=redis_conn).count for name in queue_names)
@@ -183,7 +183,7 @@ def emit_health_transitions(metrics):
         # hours, and jobs waiting on MycoMap re-entering the queue then flipped
         # it recovered/unhealthy two minutes apart. 25 waiting on the
         # interactive queues still means people are being kept waiting.
-        bulk_depth = depths.get(QUEUE_BULK, 0)
+        bulk_depth = sum(depths.get(name, 0) for name in SLOW_QUEUES)
         interactive_depth = queue_depth - bulk_depth
         queue_bad = (
             interactive_depth >= (10 if queue_was_bad else 25)
@@ -936,7 +936,7 @@ def get_active_jobs(max_queued=25):
     "running", RQ knows which worker has it, which pipeline step it is on, how
     long that step has taken and how much of its timeout budget is gone.
     """
-    from app.workers.queue import get_redis_connection, QUEUE_HIGH, QUEUE_BULK
+    from app.workers.queue import get_redis_connection, PHYLO_QUEUES, QUEUE_NETWORK
     from rq import Queue, Worker
     from rq.registry import StartedJobRegistry
 
@@ -963,9 +963,11 @@ def get_active_jobs(max_queued=25):
     workers_by_name = {worker.name: worker for worker in workers}
     now = datetime.utcnow()
 
-    for queue_name in (QUEUE_HIGH, QUEUE_BULK):
+    for queue_name in PHYLO_QUEUES:
         try:
             queue = Queue(queue_name, connection=conn)
+            if queue_name == QUEUE_NETWORK and not current_app.config.get("MYCOHOME_LANE"):
+                continue
             registry = StartedJobRegistry(name=queue_name, connection=conn)
             started_ids = registry.get_job_ids()
             queued_jobs = queue.get_jobs(0, max_queued)

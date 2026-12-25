@@ -31,6 +31,7 @@ from app.services.log_context import (
 from app.services.tree_parameter_validation import validate_iqtree_ufboot_count
 from app.services.security_utils import validate_job_id
 from app.services.subprocess_utils import ToolExecutionError, log_tool_failure
+from app.workers.queue import SLOW_QUEUES
 from app.workers.events import (
     STEP_INPUT, STEP_ORIENT, STEP_BLAST, STEP_ITS, STEP_ALIGN, STEP_TRIM, STEP_TREE, STEP_POST,
     STATE_QUEUED, STATE_RUNNING, STATE_DONE, STATE_SKIPPED, STATE_FAILED,
@@ -1821,7 +1822,7 @@ def run_phylo_job(job_params: dict) -> dict:
                                 # Batches share MycoMap's capacity; a single tree
                                 # on the high lane is never held back by them.
                                 throttle_mycomap_creation=bool(
-                                    job and getattr(job, "origin", None) == "phylo_bulk"
+                                    job and getattr(job, "origin", None) in SLOW_QUEUES
                                 ),
                                 # Each deferred poll re-enters here; reuse this
                                 # job's own copy of the observation between polls.

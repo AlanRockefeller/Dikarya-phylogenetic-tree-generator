@@ -52,7 +52,7 @@ def _preload_app_modules() -> None:
 @click.option(
     "--queues", "queues", default=None,
     help="Comma-separated queues to serve, in priority order "
-         "(phylo_high, phylo_bulk). Defaults to both.",
+         "(phylo_high, phylo_bulk, phylo_network). Defaults to the first two.",
 )
 @with_appcontext
 def run_worker_command(queues):

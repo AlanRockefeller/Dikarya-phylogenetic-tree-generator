@@ -10,7 +10,7 @@ import pytest
 @pytest.mark.parametrize('method, target', [('raxml', 'phylo_bulk'), ('fasttree', 'phylo_high')])
 def test_recompute_uses_classifier_and_preserves_cross_queue_dedup(method, target):
     from app.workers import queue as module
-    queues = {name: Mock() for name in ('phylo_high', 'phylo_bulk')}
+    queues = {name: Mock() for name in ('phylo_high', 'phylo_bulk', 'phylo_network')}
     for q in queues.values():
         q.fetch_job.return_value = None
         q.enqueue_call.return_value.id = 'job-id'

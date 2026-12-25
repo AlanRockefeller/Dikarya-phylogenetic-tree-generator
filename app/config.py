@@ -577,11 +577,20 @@ class Config:
         os.environ.get('CLAUDE_REVIEW_MAX_REFRESHES_PER_REQUESTER', '5'))
     CLAUDE_REVIEW_MAX_REFRESHES_PER_JOB = int(
         os.environ.get('CLAUDE_REVIEW_MAX_REFRESHES_PER_JOB', '3'))
+    # MAFFT and trees on the mycohome network (app/services/network_compute.py): off, admins (only
+    # trees that belong to an administrator) or everyone. Off changes nothing at all.
+    MYCOHOME_TREES = choice_env('MYCOHOME_TREES', 'off', ('off', 'admins', 'everyone'))
+    MYCOHOME_URL = os.environ.get('MYCOHOME_URL', 'http://127.0.0.1:18470')
+    MYCOHOME_TOKEN_FILE = os.environ.get('MYCOHOME_TOKEN_FILE', '/etc/dikarya/mycohome.token')
+    # Send slow jobs to phylo_network, whose workers mostly wait. Only with "everyone", and only
+    # once dikarya-worker-network@ is running: otherwise nobody would serve that queue.
+    MYCOHOME_LANE = bool_env('MYCOHOME_LANE', False)
     WORKER_DIR = Path(os.environ.get('WORKER_DIR') or BASE_DIR / 'var' / 'workers')
     WORKER_EXPECTED_COUNTS = {
         "phylo_high": nonnegative_int_env("EXPECTED_PHYLO_HIGH_WORKERS", 2),
         "phylo_bulk": nonnegative_int_env("EXPECTED_PHYLO_BULK_WORKERS", 1),
         "voucher_sync": nonnegative_int_env("EXPECTED_VOUCHER_SYNC_WORKERS", 1),
+        "phylo_network": nonnegative_int_env("EXPECTED_PHYLO_NETWORK_WORKERS", 0),
     }
     WORKER_HEALTH_STARTUP_GRACE_SECONDS = nonnegative_int_env(
         "WORKER_HEALTH_STARTUP_GRACE_SECONDS", 120

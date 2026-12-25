@@ -1,0 +1,39 @@
+# Dikarya network worker -- slow trees that another computer builds.
+#
+# Serves phylo_network only. While a job's tree is built elsewhere its worker just waits, so there
+# are several: dikarya-worker-network@1, @2 and so on. When no computer is free, at most one of
+# them runs a heavy step on this server at a time (app/services/network_compute.py). Installing and
+# switching on: scripts/MYCOHOME_NETWORK.md.
+
+[Unit]
+Description=Dikarya network phylogenetics worker %i
+After=network.target redis-server.service
+Wants=redis-server.service
+
+[Service]
+Type=simple
+User=dikarya
+Group=dikarya
+WorkingDirectory=/var/www/dikarya
+EnvironmentFile=/etc/dikarya/dikarya.environment.live
+ExecStart=/var/www/dikarya/.venv/bin/flask run-worker --queues phylo_network
+Restart=always
+RestartSec=5
+KillSignal=SIGTERM
+# A restart waits for the running job, as in dikarya-worker-graceful.conf.
+KillMode=mixed
+TimeoutStopSec=infinity
+UMask=0002
+
+StandardOutput=append:/var/www/dikarya/var/logs/worker-network.log
+StandardError=append:/var/www/dikarya/var/logs/worker-network.log
+
+# All of them together get the memory and priority of the bulk worker, which has little left to do.
+Slice=system-dikarya_network.slice
+Nice=10
+Environment=DIKARYA_WORKER_THREADS=1
+Environment=OMP_TOOL=disabled
+TasksMax=256
+
+[Install]
+WantedBy=multi-user.target

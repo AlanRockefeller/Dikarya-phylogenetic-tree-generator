@@ -850,7 +850,7 @@ class JobStatusClient {
         if (!(info && info.state === 'waiting' && Number.isFinite(info.position))) return '';
 
         const bulk = info.lane === 'bulk';
-        const lane = bulk ? 'long-run queue' : 'queue';
+        const lane = bulk || info.lane === 'network' ? 'long-run queue' : 'queue';
         const ahead = info.position - 1;
         let text = ahead === 0
             ? `Queued: next in line in the ${lane}.`

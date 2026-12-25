@@ -1114,7 +1114,16 @@ def _run_mafft(
     reversed_headers = None
 
     try:
-        if job_id:
+        from app.services import network_compute
+
+        if network_compute.mafft(
+            mafft_input, output_fasta, cmd, config=config, job_id=job_id,
+            notice=_make_log_callback(job_id, "align", "stderr") if job_id else None,
+            log_file=log_file, timeout=configured_tool_timeout_seconds(config, "MAFFT"),
+        ):
+            elapsed_seconds = time.monotonic() - started_at
+            outcome = "success"
+        elif job_id:
             # Use streaming runner: stdout → file, stderr → Redis + log
             exit_code, stats = run_command_streaming(
                 cmd,

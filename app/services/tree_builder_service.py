@@ -1285,8 +1285,16 @@ def _run_raxml(
     cmd = _get_raxml_cmd(resolved, config, sanitized_fasta, prefix, threads)
     
     log_file = output_newick.parent.parent / "logs" / "tree_builder.log"
-    
-    if job_id:
+
+    from app.services import network_compute
+
+    if network_compute.raxml(
+        sanitized_fasta, prefix, resolved, RAXML_BOOTSTRAP_METRICS, config=config, job_id=job_id,
+        notice=_make_log_callback(job_id, "tree", "stdout"), log_file=log_file,
+        timeout=_tool_timeout_seconds(config, "RAxML"),
+    ):
+        pass  # The files are where RAxML-NG would have put them.
+    elif job_id:
         from app.workers.events import publish_command
         publish_command(job_id, "tree", cmd)
         
@@ -1515,8 +1523,18 @@ def _run_iqtree(
         cmd.extend(["--alrt", str(alrt)])
 
     log_file = output_newick.parent.parent / "logs" / "tree_builder.log"
-    
-    if job_id:
+
+    from app.services import network_compute
+
+    if network_compute.iqtree(
+        sanitized_fasta, prefix, model=_validate_iqtree_model(params.model),
+        data_type=_detect_alignment_type(alignment_fasta), seed=seed, bootstrap=bootstrap,
+        alrt=alrt, fast=fast, config=config, job_id=job_id,
+        notice=_make_log_callback(job_id, "tree", "stdout"), log_file=log_file,
+        timeout=_tool_timeout_seconds(config, "IQ-TREE"),
+    ):
+        pass  # The files are where IQ-TREE would have put them.
+    elif job_id:
         # Publish command line (displayed in green)
         from app.workers.events import publish_command
         publish_command(job_id, "tree", cmd)
@@ -2367,7 +2385,20 @@ def _run_mrbayes(
         attempt_started = time.monotonic()
         remaining = max(1, int(budget - (attempt_started - started)))
 
-        if job_id:
+        # A run that continues from a checkpoint stays here, where the checkpoint is. One made on
+        # the network leaves none, so it is never continued: it ends with a convergence warning.
+        from app.services import network_compute
+
+        if not resume and network_compute.mrbayes(
+            sanitized_fasta, nexus_input, nst=nst, rates=rates, equal_frequencies=equal_freqs,
+            seed=seed, generations=ngen, runs=nruns, chains=nchains, sample_every=samplefreq,
+            burnin=float(burnin_value), stop_below=stopval if stop_early else None,
+            config=config, job_id=job_id, notice=_make_log_callback(job_id, "tree", "stdout"),
+            log_file=log_file, timeout=remaining,
+        ):
+            exit_code, stdout = 0, ""
+            stats = {}
+        elif job_id:
             # Publish command line (displayed in green)
             from app.workers.events import publish_command
             publish_command(job_id, "tree", cmd)
