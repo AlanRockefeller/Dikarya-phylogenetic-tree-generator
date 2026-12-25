@@ -852,7 +852,7 @@ def _poll_blast(rid: str, rtoe: int, config: Config, logger,
     # One entry per search being waited on: the RID passed in and, at most,
     # the one resubmitted beside it. Each is polled on its own clock.
     searches = [{"rid": rid, "next_poll": time.monotonic(), "first": True,
-                 "submitted": time.time() - age_at_start}]
+                 "submitted": time.time() - age_at_start, "rtoe": estimate}]
     resubmit_allowed = (resubmit is not None
                         and getattr(config, "BLAST_AUTO_RESUBMIT", True) is not False)
     second_rid = None
@@ -870,7 +870,7 @@ def _poll_blast(rid: str, rtoe: int, config: Config, logger,
         wait = _seconds(new_rtoe)
         second_rid = new_rid
         searches.append({"rid": new_rid, "next_poll": time.monotonic() + wait, "first": False,
-                         "submitted": time.time()})
+                         "submitted": time.time(), "rtoe": wait})
         if context:
             # The new search is the one a later call should resume: the stuck
             # one has had its chance by then.
@@ -951,6 +951,7 @@ def _poll_blast(rid: str, rtoe: int, config: Config, logger,
                     if context and state.get("rid") == current:
                         state.pop("ready", None)
                         state.update(rid=survivor["rid"], created_at=survivor["submitted"],
+                                     rtoe=survivor["rtoe"],
                                      # A Continue must not poll it early either.
                                      next_poll_at=time.time() + max(
                                          0.0, survivor["next_poll"] - time.monotonic()))

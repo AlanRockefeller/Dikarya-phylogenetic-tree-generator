@@ -112,7 +112,8 @@ def _reads_as_short_name(text):
     bare = "".join(text.split())
     if not bare or len(bare) > SHORT_NAME_MAX_CHARS:
         return False
-    if not any(c.isalpha() and c.upper() not in VALID_DNA_SYMBOLS for c in bare):
+    # X is how masking programs write a hidden base, so it is no sign of a name.
+    if not any(c.isalpha() and c.upper() not in VALID_DNA_SYMBOLS | {"X"} for c in bare):
         return False
     if re.search(r"N{3}|-{3}", bare, re.IGNORECASE):
         return False  # a run of unread bases or gaps ("NNNNXNNNN"), not a name
@@ -516,6 +517,21 @@ def _table_row(line):
     return name, bases, sure
 
 
+def _reads_as_column_titles(line):
+    """A first line such as "Name<tab>Sequence": words, and no sequence in it.
+
+    Alan 12/25/26 - Any first line without a full-length sequence used to count, so
+    "SampleA<tab>" and 29 bases was left out as titles and its record lost.
+    """
+    tokens = line.split()
+    if any((_is_dna(token) and len(token) >= 10) or _reads_as_damaged_dna(token)
+           for token in tokens):
+        return False
+    # "DNA", "mtDNA" and "strand" are spelled with nucleotide codes only.
+    return not _is_dna(tokens[-1]) or bool(
+        re.fullmatch(r"[a-z]{0,2}DNA|strand", tokens[-1], re.IGNORECASE))
+
+
 def _split_name_sequence_table(text, *, automatic=False):
     """Turn "name, sequence" rows into FASTA records: ``(text, changes)`` or None.
 
@@ -533,8 +549,7 @@ def _split_name_sequence_table(text, *, automatic=False):
     rows = [(number, _table_row(line)) for number, line in lines]
     changes = []
     if (not automatic and len(rows) > 1 and rows[0][1] is None
-            and not any(_is_dna(token) and len(token) >= TABLE_SEQUENCE_MIN_BASES
-                        for token in lines[0][1].split())):
+            and _reads_as_column_titles(lines[0][1])):
         changes.append(f"Leave out line {rows[0][0]} ('{_shorten(lines[0][1])}'): "
                        "it holds column titles, not a sequence.")
         rows = rows[1:]

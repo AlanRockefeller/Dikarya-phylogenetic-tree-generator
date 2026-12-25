@@ -335,6 +335,7 @@ def test_a_single_named_sequence_without_a_marker_is_read(text, kind):
     f"ACGTXACGT {DNA}\n",                      # a short block of DNA with a typo in it
     f"NNNNXNNNN\n{DNA}\n",                    # unread bases with a typo, not a name
     f"NNXNNANNTNN\n{DNA}\n",
+    f"RYSWRYSWXRY\n{DNA}\n",                  # ambiguity codes with a masked base
 ])
 def test_a_table_reading_that_is_a_judgement_is_never_applied_unasked(text):
     repair = fasta_input.apply_unambiguous_fasta_repairs(text)
@@ -350,6 +351,22 @@ def test_the_preview_offers_the_uncertain_table_and_says_what_to_check():
     assert parse_fasta_records(proposal["sequence"]) == [("Sabi Sands", DNA), ("Tsavo", DNA)]
     notes = " ".join(proposal["changes"])
     assert "column titles" in notes and "Check where the names end" in notes
+
+
+@pytest.mark.parametrize("titles", [
+    "Name\tDNA", "ID\tmtDNA", "Tag\tStrand", "Sample\tDNA sequence", "Name\tSequence (5'-3')"])
+def test_column_titles_spelled_with_nucleotide_codes_are_still_titles(titles):
+    proposal = fasta_input.propose_fasta_repair(f"{titles}\nTsavo\t{DNA}\n")
+    assert proposal["valid"] and parse_fasta_records(proposal["sequence"]) == [("Tsavo", DNA)]
+
+
+@pytest.mark.parametrize("row", [
+    f"SampleA\t{DNA[:29]}", f"SampleA {DNA[:29]}", "SampleA\tACGTA", "SampleA\tACGTXACGT"])
+def test_a_first_row_with_a_short_sequence_is_not_dropped_as_titles(row):
+    text = f"{row}\nTsavo\t{DNA}\n"
+    assert fasta_input._split_name_sequence_table(text) is None
+    proposal = fasta_input.propose_fasta_repair(text)
+    assert "column titles" not in " ".join((proposal or {}).get("changes") or [])
 
 
 # -- NCBI BLAST: a search that hangs is submitted once more -------------------
@@ -488,12 +505,12 @@ def test_two_failed_searches_still_log_one_outcome(monkeypatch, caplog):
     assert "event=blast.resubmit_outcome winner=none" in caplog.text
 
 
-def test_a_continue_keeps_the_surviving_searchs_poll_interval(tmp_path, monkeypatch):
+def test_a_continue_keeps_the_surviving_searchs_timing(tmp_path, monkeypatch):
     clock, polls, resubmit, _calls = _blast_harness(
         monkeypatch, {"RID1": ["WAITING"], "RID2": ["UNKNOWN"]})
     monkeypatch.setattr(blast.time, "time", lambda: 1_000_000.0 + clock.now)
     path = tmp_path / "search.pending.json"
-    state = {"rid": "RID1", "created_at": 1_000_000.0, "rtoe": 30}
+    state = {"rid": "RID1", "created_at": 1_000_000.0, "rtoe": 25}
     path.write_text(json.dumps(state))
     token = blast._pending_search.set((path, state))
     try:
@@ -504,6 +521,7 @@ def test_a_continue_keeps_the_surviving_searchs_poll_interval(tmp_path, monkeypa
     assert polls[-2:] == [("RID1", 90.0), ("RID2", 120.0)]
     saved = json.loads(path.read_text())
     assert (saved["rid"], saved["next_poll_at"]) == ("RID1", 1_000_150.0)
+    assert saved["rtoe"] == 25   # RID1's own estimate, not the 30 s given for RID2
 
 
 def test_a_resumed_search_already_past_the_threshold_is_resubmitted_at_once(
