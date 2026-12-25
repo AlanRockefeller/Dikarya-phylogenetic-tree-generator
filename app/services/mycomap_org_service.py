@@ -60,7 +60,6 @@ TYPES_RECORD_RESERVE_SECONDS = 8
 TYPES_PAUSE_KEY = "dikarya:mycomap-org:aux-blast-paused"
 TYPES_KEY_REFUSED_KEY = "dikarya:mycomap-org:aux-blast-key-refused"
 _TYPE_DEF_TAG_RE = re.compile(r"\s*\|(sp|type)=([^|]*)", re.I)
-_MYCOMAP_LABEL_ID_RE = re.compile(r"\bMycoMap#(\d{1,12})\b", re.I)
 
 
 def _search_auth_key():
@@ -2387,12 +2386,10 @@ def fetch_type_hits(result_id, *, existing_sequences=None,
                or record_accession(seq.get("name") or "", seq))
         if acc:
             existing_ncbi.setdefault(acc.split(".", 1)[0], []).append(seq)
+        # Never the number in a "MycoMap#<n>" label: on a MycoMap.com hit that is
+        # MycoMap.com's own record id, a different series.
         mm_id = str(seq.get("mycomap_sequence_id") or "").strip()
-        if not mm_id:
-            m = _MYCOMAP_LABEL_ID_RE.search(str(seq.get("name") or ""))
-            if m:
-                mm_id = m.group(1)
-        if mm_id and mm_id.isdigit():
+        if mm_id.isdigit():
             existing_local.setdefault(mm_id, []).append(seq)
 
     indexes = (type_specimens.genbank_index(), type_specimens.mycomap_index(),

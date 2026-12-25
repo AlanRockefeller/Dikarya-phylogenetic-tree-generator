@@ -224,6 +224,18 @@ def test_fetch_type_hits_429_pauses_and_gracefully_returns_empty(monkeypatch):
     assert paused_set == [120]
 
 
+def test_mycomap_com_record_number_is_not_a_mycomap_org_sequence_id(monkeypatch):
+    xml = _blast_xml([{"id": "M_9406", "def": "A1-X-1.v1 |sp=Trametes alaskana |type=Holotype"}])
+    monkeypatch.setattr(org, "_read_aux_blast", lambda *a, **k: (xml, {}))
+    monkeypatch.setattr(org, "_local_metadata", lambda ids, deadline=None: {})
+    unrelated = {"name": "MycoMap#9406 Hypholoma dispersum", "source": "mycomap",
+                 "hit_source": "local", "sequence": "TTGCA" * 120}
+    res = org._real_fetch_type_hits("12345", existing_sequences=[unrelated])
+    assert [seq["mycomap_sequence_id"] for seq in res["sequences"]] == ["9406"]
+    assert res["annotated_existing"] == 0
+    assert "mycomap_type_status" not in unrelated
+
+
 class _CutOffResponse(_FakeResponse):
     def read(self, limit=-1):
         raise http.client.IncompleteRead(b"<BlastOutput>")
