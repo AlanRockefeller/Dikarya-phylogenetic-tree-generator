@@ -702,7 +702,7 @@ class JobStatusClient {
     }
 
     updateCurrentStepFailed(event) {
-        const card = this.setCurrentStepState('failed');
+        this.setCurrentStepState('failed');
 
         this.elements.currentStepName.textContent = `${event.step} Failed`;
         this.elements.currentStepDetail.textContent = event.error;

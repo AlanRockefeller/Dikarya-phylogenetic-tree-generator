@@ -838,6 +838,29 @@ class GenBankCachedEmptyLocationTests(unittest.TestCase):
         self.assertEqual(locations["OR807397.2"], "USA: Arizona")
         self.assertEqual((missing, unavailable), ([], []))
 
+    def test_cached_bare_location_only_fills_a_successful_empty_lookup(self):
+        self.svc._cache_put(["OR807397"], "USA: Arizona")
+        request = ["OR807397.2"]
+        with patch.object(self.svc, "_fetch_annotation_xml", return_value=None):
+            self.assertEqual(self.svc.lookup_locations(request), ({}, [], request))
+        self.assertEqual(self._lookup(request, {"by_acc": {}}),
+                         ({"OR807397.2": "USA: Arizona"}, [], []))
+
+    def test_pacing_deadline_leaves_all_remaining_batches_unasked(self):
+        import time
+        from app.services.blast_service import BudgetExhaustedBeforeSend
+
+        deadline = time.monotonic() + 10
+        ids = ["OR807397", "OR807398"]
+        unasked = []
+        with patch.object(self.svc, "EFETCH_BATCH_SIZE", 1), patch.object(
+                self.svc, "_ncbi_request", side_effect=BudgetExhaustedBeforeSend) as send:
+            batches = list(self.svc.fetch_annotation_records(ids, deadline, unasked))
+        send.assert_called_once()
+        self.assertEqual(send.call_args.kwargs["deadline"], deadline)
+        self.assertEqual(unasked, ids)
+        self.assertEqual(batches, [([item], None) for item in ids])
+
     def test_a_failed_batch_is_still_unavailable_not_missing(self):
         with patch.object(self.svc, "_fetch_annotation_xml", return_value=None):
             locations, missing, unavailable = self.svc.lookup_locations(["OR807397"])

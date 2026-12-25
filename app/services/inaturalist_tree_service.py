@@ -2916,6 +2916,9 @@ def _build_inat_tree_metrics(observation_id: int, *, queue_class: str,
         "queue_class": queue_class,
         "source": source,
     }
+    if thorough_tree:
+        # Read by /user/jobs to label the job "IQTREE THOROUGH".
+        metrics["thorough_tree"] = True
     if keep_existing_tree_url:
         metrics["inat_update_status"] = "skipped"
     if rebuild_ncbi_blast:

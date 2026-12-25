@@ -98,7 +98,7 @@
                 </thead>
                 <tbody>
                     <tr><th scope="row">Alignment</th><td colspan="2">Identical: MAFFT L-INS-i (its most careful mode) for up to 200 sequences under 3,000 bp, MAFFT <code>--auto</code> beyond that</td></tr>
-                    <tr><th scope="row">Trimming</th><td colspan="2">Identical: trimAl gap threshold</td></tr>
+                    <tr><th scope="row">Trimming</th><td colspan="2">Identical: trimAl gap threshold (<a href="{{ url_for('main.trimming_help') }}">what it removes</a>)</td></tr>
                     <tr><th scope="row">Substitution model</th><td>GTR+G, fixed</td><td>Best fit chosen by ModelFinder (BIC)</td></tr>
                     <tr><th scope="row">Tree search</th><td>IQ-TREE, 5 search iterations</td><td>IQ-TREE, full search (stops after 100 iterations without improvement)</td></tr>
                     <tr><th scope="row">Support</th><td>1,000 SH-aLRT</td><td>1,000 SH-aLRT plus 1,000 ultrafast bootstraps (with <code>--bnni</code>)</td></tr>
@@ -238,7 +238,7 @@
 {% endblock %}
 
 {% block scripts %}
-<script src="{{ url_for('static', filename='js/tree_compare_demo.js') }}?v=3"></script>
+<script src="{{ url_for('static', filename='js/tree_compare_demo.js') }}?v=4"></script>
 <script>
     (function () {
         const mountPoint = document.getElementById('qvt-demo');

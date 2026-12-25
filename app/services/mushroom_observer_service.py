@@ -693,6 +693,9 @@ def create_tree_job(raw_input: str, sequence_id: Any, *, user=None,
     base = _clean_text(public_base_url, 500).rstrip("/")
     if base:
         metrics["mo_public_base_url"] = base
+    if thorough_tree:
+        # Read by /user/jobs to label the job "IQTREE THOROUGH".
+        metrics["thorough_tree"] = True
 
     record = Job(
         id=job_id,

@@ -5,7 +5,8 @@
 
 {% block head %}
 <style>
-    .help-page section[id] {
+    .help-page section[id],
+    .help-page h3[id] {
         scroll-margin-top: 6rem;
     }
 
@@ -774,7 +775,7 @@ ACGTACGTACGT...</code></pre>
                         </p>
                     </div>
                     <div>
-                        <h3 class="dk-h3 text-journal-dark dark:text-journal-gold-light">Trimming</h3>
+                        <h3 id="trimming" class="dk-h3 text-journal-dark dark:text-journal-gold-light">Trimming</h3>
                         <p class="mt-2 leading-relaxed">
                             The default is <strong>trimAl gap-threshold (recommended)</strong>, which removes columns that
                             are more than 90% gaps. You can choose no trimming, trimAl <code>-automated1</code>, or BMGE.
@@ -783,6 +784,11 @@ ACGTACGTACGT...</code></pre>
                             <code>-automated1</code> can remove informative ITS1/ITS2 regions. Automated trimming is not
                             automatically correct&mdash;inspect important alignments in the Alignment Viewer and retain the
                             Trimming Inspection ZIP when it is available.
+                        </p>
+                        <p class="mt-2 leading-relaxed">
+                            Worried that trimming removes the regions that place distant or long-branch sequences?
+                            We measured what it removes from 400 real jobs and rebuilt the hardest-hit trees without it:
+                            <a href="{{ url_for('main.trimming_help') }}">Does trimming throw away signal?</a>
                         </p>
                     </div>
                     <div>

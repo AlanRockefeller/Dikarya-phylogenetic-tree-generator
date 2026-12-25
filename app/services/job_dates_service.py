@@ -26,6 +26,8 @@ import time
 from datetime import datetime, timezone
 from typing import Optional
 
+from app.services.artifact_storage import resolve_artifact
+
 logger = logging.getLogger(__name__)
 
 MAX_BLAST_LABEL = 60
@@ -116,8 +118,8 @@ def tree_build_dates(job_dir, db_job) -> dict:
     built = parse_timestamp(metrics.get("completed_at"))
     if built is None:
         try:
-            original = job_dir / "tree" / "tree_original.newick"
-            if original.is_file():
+            original = resolve_artifact(job_dir / "tree" / "tree_original.newick")
+            if original is not None:
                 built = datetime.fromtimestamp(original.stat().st_mtime, tz=timezone.utc)
         except OSError:
             built = None
@@ -232,12 +234,12 @@ def mycomap_blast_dates(url: str) -> Optional[dict]:
     try:
         if provider == "org":
             from app.services import mycomap_org_service as org
-            result_id = org.resolve_result_id(dict(reference))
-            record = org._json(str(result_id),
-                               deadline=time.monotonic() + MYCOMAP_DATES_TIME_BUDGET)
+            deadline = time.monotonic() + MYCOMAP_DATES_TIME_BUDGET
+            result_id = org.resolve_result_id(dict(reference), deadline=deadline)
+            record = org._json(str(result_id), deadline=deadline)
         else:
             from app.services.mycomap_service import fetch_mycomap_blast_record
-            record = fetch_mycomap_blast_record(reference["result_id"])
+            record = fetch_mycomap_blast_record(reference["result_id"], timeout=MYCOMAP_DATES_TIME_BUDGET)
         if isinstance(record, dict):
             summary = summarize_mycomap_record(record, provider)
             if not summary["searches"] and not summary["created_at"]:

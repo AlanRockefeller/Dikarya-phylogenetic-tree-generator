@@ -48,7 +48,7 @@ logger = logging.getLogger(__name__)
 
 # Bump when the drawing or the selection changes. Old images stay as they are
 # (they are frozen); only new requests get the new drawing.
-COMMENT_RENDER_VERSION = 1
+COMMENT_RENDER_VERSION = 2
 
 COMMENT_WIDTH = 900            # output px; both sites scale it to their column
 SCALE = 2                      # drawn at 2x and downsampled, for antialiasing
@@ -359,10 +359,12 @@ def _wrap(draw, text: str, font, width: float, indent: float, reserve: float) ->
         rest = text[len(line):].lstrip()
     else:
         rest = " ".join(words[index:])
-    lines = [line]
-    if rest:
-        lines.append(_fit_text(draw, rest, font, width - indent - reserve))
-    return [ln for ln in lines if ln][:MAX_LABEL_LINES]
+    if not rest:  # Only the type marker overflowed. Move the last word with it.
+        line, _, rest = text.rpartition(" ")
+    second = _fit_text(draw, rest, font, width - indent - reserve)
+    if not line or not second:
+        return [_fit_text(draw, text, font, width - reserve)]
+    return [line, second][:MAX_LABEL_LINES]
 
 
 def _caption_lines(model: CommentModel) -> List[str]:

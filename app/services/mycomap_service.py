@@ -3047,7 +3047,7 @@ def _coerce_queue_position(value) -> Optional[int]:
     return position if position >= 0 else None
 
 
-def fetch_mycomap_blast_record(blast_id: str) -> Optional[dict]:
+def fetch_mycomap_blast_record(blast_id: str, *, timeout=MYCOMAP_BLAST_STATUS_TIMEOUT) -> Optional[dict]:
     """
     Best-effort read of MycoMap's authenticated BLAST status record
     (``GET /api/mycomap/blast/<id>``), which reports the search status and,
@@ -3080,7 +3080,7 @@ def fetch_mycomap_blast_record(blast_id: str) -> Optional[dict]:
         method="GET",
     )
     try:
-        with diagnostic_urlopen(request, timeout=MYCOMAP_BLAST_STATUS_TIMEOUT,
+        with diagnostic_urlopen(request, timeout=timeout,
                                 opener=_credentialed_open) as resp:
             raw_body = resp.read().decode("utf-8", errors="replace")
     except Exception as e:

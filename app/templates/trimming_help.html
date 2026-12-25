@@ -1,0 +1,211 @@
+{% extends "base_modern.html" %}
+
+{% block title %}Does alignment trimming throw away signal? - Dikarya{% endblock %}
+{% block description %}How Dikarya trims alignments, what the default trimming removes from real datasets, and what happened when we rebuilt the hardest-hit trees without it.{% endblock %}
+
+{% block head %}
+<style>
+    .trim-page section[id] { scroll-margin-top: 6rem; }
+    .trim-page p + p { margin-top: .85rem; }
+    .trim-page a { color: #7a5f1a; font-weight: 600; text-decoration: underline; text-underline-offset: 3px; }
+    .dark .trim-page a { color: var(--journal-gold-light); }
+    .trim-page table { border-collapse: collapse; width: 100%; font-size: .92rem; }
+    .trim-page th, .trim-page td { padding: .55rem .7rem; border-bottom: 1px solid rgb(229 231 235); text-align: left; vertical-align: top; }
+    .dark .trim-page th, .dark .trim-page td { border-color: rgb(47 67 56); }
+    .trim-page td.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+    .trim-page thead th { font-size: .75rem; letter-spacing: .06em; text-transform: uppercase; color: rgb(107 114 128); }
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="trim-page mx-auto max-w-6xl text-gray-700 dark:text-gray-200">
+    <header class="mb-10 border-b border-gray-200 pb-8 dark:border-journal-green">
+        <p class="text-xs font-bold uppercase tracking-[0.18em] text-journal-gold-ink dark:text-journal-gold">Tree Builder · alignment trimming</p>
+        <h1 class="dk-h1 mt-2 text-journal-dark dark:text-gray-100">Does trimming throw away signal?</h1>
+        <p class="mt-4 max-w-3xl text-lg leading-relaxed text-gray-600 dark:text-gray-300">
+            Every Dikarya tree trims its alignment before the tree is built. A fair worry is that trimming could
+            remove exactly the regions that make distant sequences, or sequences on long branches, different.
+            We measured what the default trimming removes from real datasets, then rebuilt the hardest-hit trees
+            without it. The trees changed, but they did not get better.
+        </p>
+    </header>
+
+    <section aria-labelledby="trim-short" class="mb-12">
+        <h2 id="trim-short" class="sr-only">The short answer</h2>
+        <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+            <div class="rounded-xl border border-gray-200 bg-white p-4 shadow-sm dark:border-journal-green dark:bg-journal-green/30">
+                <p class="text-xs font-bold uppercase tracking-wider text-gray-500 dark:text-gray-400">Every tree</p>
+                <p class="mt-2 text-sm leading-relaxed">Quick Tree, Thorough Tree and the one-click iNaturalist, Mushroom Observer and MycoMap trees all trim the same way. Advanced is where you can change it.</p>
+            </div>
+            <div class="rounded-xl border border-gray-200 bg-white p-4 shadow-sm dark:border-journal-green dark:bg-journal-green/30">
+                <p class="text-xs font-bold uppercase tracking-wider text-gray-500 dark:text-gray-400">Gaps only</p>
+                <p class="mt-2 text-sm leading-relaxed">The default removes ragged ends and columns that are more than 90% gaps. It never removes a column for being variable or hard to align.</p>
+            </div>
+            <div class="rounded-xl border border-gray-200 bg-white p-4 shadow-sm dark:border-journal-green dark:bg-journal-green/30">
+                <p class="text-xs font-bold uppercase tracking-wider text-gray-500 dark:text-gray-400">Little lost</p>
+                <p class="mt-2 text-sm leading-relaxed">In 400 recent jobs the median sequence lost <strong>0%</strong> of its bases. Most heavy losses were unmatched flanks on unusually long reads.</p>
+            </div>
+            <div class="rounded-xl border border-gray-200 bg-white p-4 shadow-sm dark:border-journal-green dark:bg-journal-green/30">
+                <p class="text-xs font-bold uppercase tracking-wider text-gray-500 dark:text-gray-400">No better without it</p>
+                <p class="mt-2 text-sm leading-relaxed">Rebuilding the <strong>42</strong> hardest-hit trees without the gap filter changed some strong groups in both directions, and named species held together slightly less often.</p>
+            </div>
+        </div>
+    </section>
+
+    <section id="what-it-does" aria-labelledby="trim-does-title" class="mb-14">
+        <h2 id="trim-does-title" class="dk-h2 text-journal-dark dark:text-gray-100">What the default trimming does</h2>
+        <p class="mt-3 max-w-3xl leading-relaxed">
+            Trimming runs after the alignment and before the tree search, in two steps:
+        </p>
+        <ol class="mt-4 max-w-3xl list-decimal space-y-3 pl-6 leading-relaxed">
+            <li><strong>Ragged ends.</strong> The alignment is cut back to the outermost columns where at least
+                3 sequences, or 5% of them in a large alignment, have a real base. Runs of <code>N</code> do not
+                count as bases. This removes stretches that one or two long reads have and nothing else can be
+                compared with. Columns inside the alignment are never removed by this step, however sparse.
+                It is the <strong>Trim terminal overhangs</strong> checkbox in Advanced.</li>
+            <li><strong>Gap threshold.</strong> trimAl <code>-gt 0.1</code> removes columns in which more than 90% of
+                the sequences have a gap. It looks only at how empty a column is. With 10 or fewer sequences it
+                removes only columns that are completely empty, and with 40 or fewer it cannot remove a column
+                that has enough sequences in it to tell groups apart.</li>
+        </ol>
+        <div class="mt-6 overflow-x-auto rounded-xl border border-gray-200 bg-white shadow-sm dark:border-journal-green dark:bg-journal-green/20">
+            <table>
+                <thead>
+                    <tr><th scope="col">Trimming Method (Advanced)</th><th scope="col">What it removes</th></tr>
+                </thead>
+                <tbody>
+                    <tr><th scope="row">trimAl gap-threshold (recommended)</th><td>Columns more than 90% gaps. The default for every tree.</td></tr>
+                    <tr><th scope="row">None</th><td>Nothing beyond the ragged ends (if that checkbox is on). Useful for comparing a specific tree.</td></tr>
+                    <tr><th scope="row">trimAl <code>-automated1</code></th><td>Columns judged poorly aligned from gaps <em>and</em> residue similarity. Aggressive; not recommended for ITS (see below).</td></tr>
+                    <tr><th scope="row">BMGE</th><td>Columns judged too variable by an entropy score, plus gappy ones.</td></tr>
+                </tbody>
+            </table>
+        </div>
+    </section>
+
+    <section id="divergent" aria-labelledby="trim-divergent-title" class="mb-14">
+        <h2 id="trim-divergent-title" class="dk-h2 text-journal-dark dark:text-gray-100">Why the worry is real for some trimmers</h2>
+        <p class="mt-3 max-w-3xl leading-relaxed">
+            Trimmers such as Gblocks, trimAl <code>-automated1</code> and BMGE remove columns that look variable or
+            hard to align. Those are exactly the columns where divergent sequences differ from the rest, so they can
+            shorten long branches and remove the evidence that places them. A large simulation study found that
+            this kind of filtering more often made single-gene trees worse than better (Tan et al. 2015,
+            <em>Current methods for automated filtering of multiple sequence alignments frequently worsen single-gene
+            phylogenetic inference</em>, Systematic Biology 64: 778&ndash;791).
+        </p>
+        <p class="mt-3 max-w-3xl leading-relaxed">
+            We saw the same with fungal ITS. On a 108-sequence ITS dataset, <code>-automated1</code> kept 95% of the
+            conserved 5.8S but discarded 42% of ITS1 and 45% of ITS2, the regions that separate closely related
+            fungi, cutting the alignment from 1,316 to 449 columns. The resulting tree had 24 well-supported nodes
+            against 32 without trimming. The gap threshold kept 318 of 320 ITS1 columns and 199 of 201 ITS2 columns.
+            That is why the gap threshold is the default, and why the Tree Builder warns when you pick
+            <code>-automated1</code>.
+        </p>
+    </section>
+
+    <section id="what-it-removes" aria-labelledby="trim-removes-title" class="mb-14">
+        <h2 id="trim-removes-title" class="dk-h2 text-journal-dark dark:text-gray-100">What it removes from real datasets</h2>
+        <p class="mt-3 max-w-3xl leading-relaxed">
+            We looked at the 400 most recent Dikarya jobs that used the default trimming (47,829 sequences, mostly
+            ITS barcodes) and compared each job's alignment before and after.
+        </p>
+        <ul class="mt-4 max-w-3xl list-disc space-y-2 pl-6 leading-relaxed">
+            <li><strong>Many columns, few bases.</strong> The median job lost 37% of its alignment columns, but
+                those columns are nearly empty. The median sequence lost <strong>0%</strong> of its bases, and 90%
+                of sequences lost under 2%.</li>
+            <li><strong>Heavy losses are mostly long reads.</strong> About 950 sequences (2%) lost more than a
+                quarter of their bases. 93% of them were at least one and a half times the typical length in their
+                dataset, and usually about twice it: reads carrying SSU or LSU flank that nothing else in the
+                alignment covers. Removing that flank is what the trimming is for.</li>
+            <li><strong>Long branches lose a little more.</strong> Among the tips with the longest terminal
+                branches (the top 10% in each tree), 5.3% lost more than a tenth of their bases, against 3.4% of
+                the other tips. A real difference, but a small one.</li>
+            <li><strong>Informative sites.</strong> Counting only the columns that can show which sequences group
+                together (parsimony-informative sites), the ragged-end step removed 0.9% and the gap threshold
+                7.3%. The median job lost 1.8% to the gap threshold, but 49 of the 400 lost more than 10%.</li>
+        </ul>
+        <p class="mt-4 max-w-3xl leading-relaxed">
+            Those 49 jobs are where any lost signal should show up. What the gap threshold removes there is
+            sequence that only a few records share: an insertion in one small group, or a flank that a handful of
+            long reads have in common. In a large tree, a small clade's own insertion can be dropped this way.
+        </p>
+    </section>
+
+    <section id="test" aria-labelledby="trim-test-title" class="mb-14">
+        <h2 id="trim-test-title" class="dk-h2 text-journal-dark dark:text-gray-100">Rebuilding the hardest-hit trees without the gap filter</h2>
+        <p class="mt-3 max-w-3xl leading-relaxed">
+            We took the 42 jobs where the gap threshold removed more than 10% of informative sites (76 to 738
+            sequences, median 137). From each job's own MAFFT alignment we built two trees with the Quick Tree
+            settings (IQ-TREE, GTR+G, five search iterations, 1,000 SH-aLRT): one with the default trimming and one
+            with the gap threshold turned off, keeping the ragged-end step in both. Each was built twice, with
+            different random seeds, so we could tell real differences from the variation between two runs of the
+            same thing.
+        </p>
+        <div class="mt-5 overflow-x-auto rounded-xl border border-gray-200 bg-white shadow-sm dark:border-journal-green dark:bg-journal-green/20">
+            <table>
+                <thead>
+                    <tr><th scope="col">Across the 42 trees</th><th scope="col" class="num">Default trimming</th><th scope="col" class="num">Gap filter off</th></tr>
+                </thead>
+                <tbody>
+                    <tr><th scope="row">Alignment columns</th><td class="num">35,119</td><td class="num">63,346</td></tr>
+                    <tr><th scope="row">Groups with SH-aLRT &ge; 80 (second seed)</th><td class="num">2,017 (2,024)</td><td class="num">2,058 (2,058)</td></tr>
+                    <tr><th scope="row">Supported groups contradicted by the other version's tree</th><td class="num">7.5%</td><td class="num">8.2%</td></tr>
+                    <tr><th scope="row">Supported groups contradicted by a rerun with a new seed</th><td class="num">2.3%</td><td class="num">2.8%</td></tr>
+                    <tr><th scope="row">Named species (of 628) forming a single group (second seed)</th><td class="num">250 (250)</td><td class="num">245 (243)</td></tr>
+                </tbody>
+            </table>
+        </div>
+        <ul class="mt-5 max-w-3xl list-disc space-y-2 pl-6 leading-relaxed">
+            <li><strong>The trees do change.</strong> About 8% of supported groups differ between the two versions,
+                three times the variation between two seeds.</li>
+            <li><strong>The changes cut both ways.</strong> Turning the filter off gave 2% more supported groups,
+                but about 100 supported groups in each version were contradicted by a supported group in the
+                other. At least one side of each of those conflicts is wrong, and the data give no reason to think
+                it is usually the trimmed side.</li>
+            <li><strong>Species held together slightly less often without it.</strong> 245 or 243 named species
+                came out as a single group, against 250 with the default trimming. Sequence names are not verified
+                identifications, so this is weak evidence, but it points the same way.</li>
+        </ul>
+        <div class="mt-5 max-w-3xl rounded-xl bg-journal-gold/15 p-4 text-journal-dark ring-1 ring-journal-gold/50 dark:text-gray-100">
+            <strong>Columns that are more than 90% gaps are where an alignment is least trustworthy.</strong> What they
+            add to a tree is about as likely to be misalignment as real signal. Even in the datasets where the
+            default trimming removes the most, keeping those columns did not produce better trees, and in a
+            typical dataset the two versions barely differ. So the default stays as it is.
+        </div>
+    </section>
+
+    <section id="check" aria-labelledby="trim-check-title" class="mb-14">
+        <h2 id="trim-check-title" class="dk-h2 text-journal-dark dark:text-gray-100">Checking your own tree</h2>
+        <ul class="mt-3 max-w-3xl list-disc space-y-2 pl-6 leading-relaxed">
+            <li><strong>See what was removed.</strong> The <strong>Trimming ZIP</strong> (Export menu in the tree
+                viewer, or Run details) holds the alignment before and after trimming, plus a colour-coded report
+                of exactly which columns were removed.</li>
+            <li><strong>Compare without it.</strong> In the <a href="{{ url_for('main.sequence_entry') }}">Tree
+                Builder</a>, open Advanced, set <strong>Trimming Method</strong> to <strong>None</strong> and build
+                the same sequences again. If a group you care about appears in only one of the two trees, treat it
+                as uncertain.</li>
+            <li><strong>Look at the alignment.</strong> A sequence that is badly out of register with the rest will
+                mislead the tree whatever the trimming does. The Alignment Viewer shows it.</li>
+        </ul>
+        <p class="mt-4 max-w-3xl text-sm leading-relaxed">
+            More on every Advanced option is in the <a href="{{ url_for('main.help_page') }}#trimming">Help page</a>.
+            For the tree search itself, see
+            <a href="{{ url_for('main.quick_vs_thorough') }}">Quick Tree or Thorough Tree? What actually changes</a>.
+        </p>
+    </section>
+
+    <section id="limits" aria-labelledby="trim-limits-title" class="mb-6">
+        <h2 id="trim-limits-title" class="dk-h2 text-journal-dark dark:text-gray-100">Limits of this test</h2>
+        <ul class="mt-3 max-w-3xl list-disc space-y-2 pl-6 text-sm leading-relaxed">
+            <li>Tested on 17 December 2026 with Dikarya jobs, mostly fungal ITS barcodes. Longer markers or
+                multi-gene data may behave differently.</li>
+            <li>Trees were built with the Quick Tree settings only. Thorough Tree uses the same trimming; we did not
+                rebuild it both ways.</li>
+            <li>There is no known true tree for these datasets, so "better" is judged indirectly: agreement between
+                runs, support, and whether named species group together.</li>
+            <li>We compared the default with the gap filter turned off entirely. A gentler threshold, or a fixed
+                minimum number of sequences per column, was not tested.</li>
+        </ul>
+    </section>
+</div>
+{% endblock %}

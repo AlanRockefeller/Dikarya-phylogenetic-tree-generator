@@ -267,6 +267,13 @@ def quick_vs_thorough():
     return render_template('quick_vs_thorough.html')
 
 
+@bp.route('/help/trimming')
+def trimming_help():
+    # The 2026-12-17 measurement of what the default trimming removes, and a
+    # rebuild of the 42 worst-hit jobs with and without trimAl's gap filter.
+    return render_template('trimming_help.html')
+
+
 @bp.route('/workbench')
 def workbench():
     # Landing page for the Workbench section: one card per tool (from
@@ -316,6 +323,7 @@ SITEMAP_ENDPOINTS = (
     ('main.sequence_entry', 'weekly', '0.9'),
     ('main.inat_finder', 'monthly', '0.7'),
     ('main.help_page', 'monthly', '0.7'),
+    ('main.trimming_help', 'monthly', '0.5'),
     ('main.whats_new', 'weekly', '0.7'),
     ('main.voucher_labels', 'monthly', '0.5'),
     ('main.todo', 'monthly', '0.4'),
@@ -980,7 +988,12 @@ def _resolve_job_ref(ref):
     resolved = resolve(ref)
     if resolved is None:
         abort(404)
-    return resolved
+    # Custom names survive a purge. Check the target before even a retired
+    # link can disclose its current URL, using the same rules as a direct ID.
+    db_job, error_msg, status_code = check_job_access(resolved.job_id, mode="view")
+    if error_msg:
+        abort(404 if status_code in (401, 403) else status_code)
+    return resolved, db_job
 
 
 def _redirect_to_canonical(resolved, suffix=""):
@@ -1024,15 +1037,11 @@ def job_page(job_id):
     progress page before that or while a recompute runs. A retired custom
     name redirects to the tree's current URL.
     """
-    resolved = _resolve_job_ref(job_id)
+    resolved, db_job = _resolve_job_ref(job_id)
     if resolved.retired:
         return _redirect_to_canonical(resolved)
-    from app.models import Job
-    db_job = db.session.get(Job, resolved.job_id)
-    if db_job is not None and getattr(db_job, "deleted_at", None) is not None:
-        abort(404)
     if _job_shows_tree(resolved.job_id, db_job):
-        return _render_job_viewer(resolved.job_id, resolved.current_name)
+        return _render_job_viewer(resolved.job_id, resolved.current_name, db_job)
     return _render_job_status(resolved.job_id, resolved.current_name, db_job)
 
 
@@ -1043,13 +1052,9 @@ def job_status(job_id):
     Linked from the viewer as "Run details": log downloads, the submission
     warnings and the pipeline summary live only here.
     """
-    resolved = _resolve_job_ref(job_id)
+    resolved, db_job = _resolve_job_ref(job_id)
     if resolved.retired:
         return _redirect_to_canonical(resolved, "/status")
-    from app.models import Job
-    db_job = db.session.get(Job, resolved.job_id)
-    if db_job is not None and getattr(db_job, "deleted_at", None) is not None:
-        abort(404)
     return _render_job_status(resolved.job_id, resolved.current_name, db_job,
                               details_page=True)
 
@@ -1081,12 +1086,7 @@ def _render_job_status(job_id, job_name, job_record, details_page=False):
 # decoy id keeps answering 404 so the honeytoken still trips on this spelling.
 @bp.route('/job/<job_id>/')
 def job_status_trailing_slash(job_id):
-    from app.services.job_name_service import looks_like_name
-    if not validate_job_id(job_id) and not looks_like_name(job_id):
-        abort(400)
-    from app.services.security_honeytokens import honeytoken_hit
-    if honeytoken_hit(request.path):
-        abort(404)
+    _resolve_job_ref(job_id)
     return redirect(url_for('main.job_page', job_id=job_id), code=308)
 
 
@@ -1189,25 +1189,11 @@ def _job_path(job_id):
 @bp.route('/job/<job_id>/view')
 def job_viewer(job_id):
     """The viewer's old address: every /view link redirects to /job/<x>."""
-    resolved = _resolve_job_ref(job_id)
-    from app.models import Job
-    db_job = db.session.get(Job, resolved.job_id)
-    if db_job is not None and getattr(db_job, "deleted_at", None) is not None:
-        abort(404)
+    resolved, _ = _resolve_job_ref(job_id)
     return _redirect_to_canonical(resolved)
 
 
-def _render_job_viewer(job_id, job_name=None):
-    # Check access control (View Mode)
-    db_job, error_msg, status_code = check_job_access(job_id, mode="view")
-    if error_msg:
-        # Check specific status codes to provide better UX/privacy
-        if status_code in (401, 403):
-            # Privacy: don't reveal existence of protected jobs
-            abort(404)
-        # Default abort for other errors (e.g. 400)
-        abort(status_code)
-
+def _render_job_viewer(job_id, job_name, db_job):
     # Determine View-Only status logic
     # view_only = True if the job has an owner and the current user is NOT that owner.
     # Legacy/Anonymous jobs (user_id=None) remain mutable by public (view_only=False).
@@ -1218,12 +1204,9 @@ def _render_job_viewer(job_id, job_name=None):
 
     # Jobs finished before automatic titles existed get theirs on first view.
     from app.models import Job as _Job
-    if isinstance(db_job, _Job) and not db_job.auto_title:
-        # Through the row lock, like the tree-edit hooks, so an edit landing
-        # meanwhile cannot have its newer title overwritten by this one.
-        from app.services.job_title_service import refresh_auto_title_for
-        refresh_auto_title_for(job_id)
-        db.session.refresh(db_job)
+    if isinstance(db_job, _Job):
+        from app.services.job_title_service import ensure_viewer_title
+        ensure_viewer_title(db_job)
 
     # Fetch job details for display
     job_dir = Config.JOB_DIR / job_id
@@ -1520,12 +1503,9 @@ def job_tree_newick(job_id):
     unknown type. Same public "view" access as the viewer; pruning, rerooting,
     renames and (unless ?type_labels=0) type status as in Current Newick.
     """
-    resolved = _resolve_job_ref(job_id)
+    resolved, _ = _resolve_job_ref(job_id)
     if resolved.retired:
         return _redirect_to_canonical(resolved, "/tree.newick")
-    _, error_msg, status_code = check_job_access(resolved.job_id, mode="view")
-    if error_msg:
-        abort(404 if status_code in (401, 403) else status_code)
 
     from app.services.tree_io import current_tree_newick_text
 
