@@ -91,6 +91,12 @@ class Job(db.Model):
     # current (job_title_service). Clearing `title` brings auto_title back.
     title = db.Column(db.String(200), nullable=True)
     auto_title = db.Column(db.String(200), nullable=True)
+    # The number in the job's MycoMap result URL, for GET /api/v1/mycomap/trees.
+    # A BLAST id and a sequence id are different things with overlapping
+    # numbers: never store or match one as the other. Set by
+    # mycomap_tree_lookup_service.set_mycomap_ids() when a tree completes.
+    mycomap_blast_id = db.Column(db.BigInteger, nullable=True, index=True)
+    mycomap_sequence_id = db.Column(db.BigInteger, nullable=True, index=True)
 
     user = db.relationship("User", backref=db.backref("jobs", lazy=True))
 

@@ -203,7 +203,9 @@ def _submit_or_resume(submit):
         logger.info("event=blast.resumed rid=%s", rid)
     else:
         rid, wait = submit()
-        state.update(rid=rid, created_at=time.time(), next_poll_at=time.time() + wait)
+        # rtoe: NCBI's own estimate, which the stuck-search check measures against.
+        state.update(rid=rid, created_at=time.time(), next_poll_at=time.time() + wait,
+                     rtoe=wait)
         _write_pending(context)
     from flask import g, has_request_context
     if has_request_context():
@@ -422,6 +424,16 @@ def _end_request_budget(token) -> None:
         _request_deadline.reset(token)
 
 
+def _ready_rid(polled, submitted: str) -> str:
+    """The RID to fetch results for: the one _poll_blast found ready.
+
+    That is the submitted RID unless the search was resubmitted beside a stuck
+    one and the second finished first. Anything but a RID string (a stand-in
+    for the poll that returns nothing) means the submitted one.
+    """
+    return polled if isinstance(polled, str) and polled else submitted
+
+
 def _poll_budget() -> float:
     """The poll's share: what is left of the request budget, else the worker's."""
     remaining = _remaining_budget()
@@ -450,11 +462,14 @@ def blast_from_sequence(seq: str, config: Config, min_identity: float = 90.0,
     
     budget_token = _start_request_budget(max_wait)
     try:
-        rid, rtoe = _submit_or_resume(lambda: _submit_blast_request(
-            seq, config, min_identity, max_sequences, type_material_only=type_material_only))
+        def submit():
+            return _submit_blast_request(
+                seq, config, min_identity, max_sequences, type_material_only=type_material_only)
+        rid, rtoe = _submit_or_resume(submit)
         logger.info(f"BLAST submitted. RID: {rid}, RTOE: {rtoe}")
         
-        _poll_blast(rid, rtoe, config, logger, max_wait=_poll_budget())
+        rid = _ready_rid(_poll_blast(rid, rtoe, config, logger, max_wait=_poll_budget(),
+                                     resubmit=submit), rid)
         
         blast_result = _fetch_blast_results(rid, max_sequences)
         hit_accessions = blast_result.get("accessions", [])
@@ -520,7 +535,8 @@ def blast_from_accessions(accessions: List[str], config: Config, min_identity: f
         rid, rtoe = _submit_or_resume(submit)
         logger.info(f"BLAST submitted. RID: {rid}, RTOE: {rtoe}")
         
-        _poll_blast(rid, rtoe, config, logger, max_wait=_poll_budget())
+        rid = _ready_rid(_poll_blast(rid, rtoe, config, logger, max_wait=_poll_budget(),
+                                     resubmit=submit), rid)
         
         blast_result = _fetch_blast_results(rid, max_sequences)
         hit_accessions = blast_result.get("accessions", [])
@@ -749,9 +765,44 @@ BLAST_MAX_WAIT_SECONDS = 600
 BLAST_REQUEST_MAX_WAIT_SECONDS = 240
 
 
+# Alan 12/20/26 - A search NCBI is still calling WAITING well past its own
+# estimate is, nearly always, never going to finish. Of the 50 searches from
+# 2026-12-15 to 12-20 (every one with RTOE 30), 30 were ready at the first poll
+# (~35 s), 7 at the second (~95 s), one at 152 s, and 12 never -- not even on a
+# second 4-minute wait -- while searches submitted in the same minutes came
+# back in 35 s. It is the individual RID that hangs, not NCBI being slow, so a
+# fresh submission goes through. The user used to sit out the full request,
+# read an error and click Continue, and only a RID over STALE_BLAST_RID_SECONDS
+# old was replaced. Now the search is submitted once more, in the same call,
+# as soon as its RID has been WAITING this long, and both RIDs are polled
+# (each at most once a minute, as NCBI asks) until either is ready.
+#   - At most one resubmission per call, so one request never costs NCBI more
+#     than two searches.
+#   - The threshold is the later of BLAST_RESUBMIT_AFTER_SECONDS and NCBI's
+#     estimate plus a margin: a search NCBI itself expects to take two minutes
+#     is not stuck at 90 s.
+#   - BLAST_AUTO_RESUBMIT=0 in the environment turns it off without a deploy.
+# Every resubmission logs event=blast.resubmitted and one
+# event=blast.resubmit_outcome winner=new|original|none; the log digest counts
+# them, which is how to tell whether this keeps earning its extra searches.
+BLAST_RESUBMIT_AFTER_SECONDS = 75
+BLAST_RESUBMIT_RTOE_MARGIN_SECONDS = 45
+# Enough budget left to send the submission itself. Even when the new search
+# cannot be polled in this call it becomes the saved RID, so the user's
+# Continue finds a search that is probably ready instead of the stuck one.
+BLAST_RESUBMIT_MIN_BUDGET_SECONDS = 15
+
+
+def _seconds(value, default: float = 0.0) -> float:
+    try:
+        return max(0.0, float(value))
+    except (TypeError, ValueError):
+        return default
+
+
 def _poll_blast(rid: str, rtoe: int, config: Config, logger,
-                max_wait: float = BLAST_MAX_WAIT_SECONDS) -> None:
-    """Poll NCBI for BLAST job completion.
+                max_wait: float = BLAST_MAX_WAIT_SECONDS, resubmit=None) -> str:
+    """Poll NCBI for BLAST job completion; return the RID whose results are ready.
 
     `max_wait` is the whole budget, not the budget after the initial wait. RTOE
     is NCBI's own estimate of how long the search will take and arrives in its
@@ -759,15 +810,25 @@ def _poll_blast(rid: str, rtoe: int, config: Config, logger,
     *after* sleeping for it, which meant a large RTOE was slept off in full and
     then followed by the entire 10-minute poll budget. Every wait below is now
     clamped to what is left of the budget, so the call cannot overrun it.
+
+    `resubmit` is a callable that submits the same search again and returns
+    ``(rid, rtoe)``. When given, a RID still WAITING long after it was
+    submitted is joined by a second search (see BLAST_RESUBMIT_AFTER_SECONDS),
+    and the RID returned may be that second one -- the caller must fetch the
+    results of the RID returned, not of the one it passed in.
     """
     start_time = time.monotonic()
     deadline = start_time + max_wait
+    context = _pending_search.get()
+    state = context[1] if context else {}
 
     # 1. Wait the initial RTOE, but only for as long as the budget allows.
-    try:
-        rtoe_seconds = max(0.0, float(rtoe or 0))
-    except (TypeError, ValueError):
-        rtoe_seconds = 0.0
+    rtoe_seconds = _seconds(rtoe)
+    # A resumed RID was submitted by an earlier call: its age and NCBI's
+    # estimate for it come from the saved state, not from this call's wait.
+    own_state = state if state.get("rid") == rid else {}
+    age_at_start = _seconds(time.time() - _seconds(own_state.get("created_at"), time.time()))
+    estimate = _seconds(own_state.get("rtoe"), rtoe_seconds)
     initial_wait = min(rtoe_seconds, max(0.0, deadline - time.monotonic()))
     if initial_wait > 0:
         logger.info(
@@ -788,68 +849,141 @@ def _poll_blast(rid: str, rtoe: int, config: Config, logger,
         time.sleep(min(seconds, remaining))
         return True
 
+    # One entry per search being waited on: the RID passed in and, at most,
+    # the one resubmitted beside it. Each is polled on its own clock.
+    searches = [{"rid": rid, "next_poll": time.monotonic(), "first": True,
+                 "submitted": time.time() - age_at_start}]
+    resubmit_allowed = (resubmit is not None
+                        and getattr(config, "BLAST_AUTO_RESUBMIT", True) is not False)
+    second_rid = None
+
+    def _resubmit_beside(stuck_rid: str, age: float) -> None:
+        """Start the search again; on any failure keep waiting on the first."""
+        nonlocal second_rid
+        try:
+            new_rid, new_rtoe = resubmit()
+        except Exception as exc:
+            from app.services.log_context import sanitize_log_text
+            logger.warning("event=blast.resubmit_failed old_rid=%s age_s=%d error=%s",
+                           stuck_rid, age, sanitize_log_text(f"{type(exc).__name__}: {exc}", 200))
+            return
+        wait = _seconds(new_rtoe)
+        second_rid = new_rid
+        searches.append({"rid": new_rid, "next_poll": time.monotonic() + wait, "first": False,
+                         "submitted": time.time()})
+        if context:
+            # The new search is the one a later call should resume: the stuck
+            # one has had its chance by then.
+            state.pop("ready", None)
+            state.update(rid=new_rid, created_at=time.time(),
+                         next_poll_at=time.time() + wait, rtoe=wait,
+                         previous_rid=stuck_rid)
+            _write_pending(context)
+        from flask import g, has_request_context
+        if has_request_context():
+            g.blast_rid = new_rid
+        logger.info("event=blast.resubmitted old_rid=%s new_rid=%s old_age_s=%d rtoe=%.0f",
+                    stuck_rid, new_rid, age, wait)
+
     # 2. Poll Loop
     while time.monotonic() < deadline:
+        search = min(searches, key=lambda item: item["next_poll"])
+        wait = search["next_poll"] - time.monotonic()
+        if wait > 0:
+            _sleep_within_budget(wait)
+            if time.monotonic() >= deadline:
+                break
+        current = search["rid"]
         params = {
             "CMD": "Get",
             "FORMAT_OBJECT": "SearchInfo",
-            "RID": rid
+            "RID": current
         }
-        
+
         # Use helper
         try:
-            context = _pending_search.get()
-            if context:
-                context[1]["next_poll_at"] = time.time() + poll_interval
+            if context and state.get("rid") == current:
+                state["next_poll_at"] = time.time() + poll_interval
                 _write_pending(context)
-            response = _ncbi_request("GET", NCBI_BLAST_URL, params=params, timeout=(5, 30))
+            try:
+                response = _ncbi_request("GET", NCBI_BLAST_URL, params=params, timeout=(5, 30))
+            finally:
+                # Counted from the answer, not the request: never the same RID
+                # twice within a minute.
+                search["next_poll"] = time.monotonic() + poll_interval
             # Don't strictly raise on 404/etc inside poll loop? Actually SearchInfo should exist.
             # If 404, maybe RID expired.
             if response.status_code != 200:
                 logger.warning(f"Poll got status {response.status_code}. Retrying next cycle.")
-                _sleep_within_budget(poll_interval)
                 continue
-                
+
             content = response.text
              # Log full poll response for debugging
-            logger.debug("BLAST poll response RID=%s response_chars=%s", rid, len(content))
-            
+            logger.debug("BLAST poll response RID=%s response_chars=%s", current, len(content))
+
             if "Status=WAITING" in content:
                 logger.info(f"BLAST Status: WAITING. Sleeping {poll_interval}s...")
-                _sleep_within_budget(poll_interval)
+                age = age_at_start + (time.monotonic() - start_time)
+                if (resubmit_allowed and second_rid is None and search["first"]
+                        and age >= max(BLAST_RESUBMIT_AFTER_SECONDS,
+                                       estimate + BLAST_RESUBMIT_RTOE_MARGIN_SECONDS)
+                        and deadline - time.monotonic() >= BLAST_RESUBMIT_MIN_BUDGET_SECONDS):
+                    resubmit_allowed = False   # one resubmission per call, tried once
+                    _resubmit_beside(current, age)
                 continue
-            
-            if "Status=FAILED" in content:
-                record_requests_failure(response, reason="blast_search_failed")
+
+            failed = "Status=FAILED" in content
+            if failed or "Status=UNKNOWN" in content:
+                record_requests_failure(
+                    response, reason="blast_search_failed" if failed else "blast_search_unknown")
+                if len(searches) > 1:
+                    # The other search is still running; wait on that one.
+                    searches.remove(search)
+                    survivor = searches[0]
+                    logger.info("event=blast.search_dropped rid=%s status=%s waiting_on=%s",
+                                current, "FAILED" if failed else "UNKNOWN", survivor["rid"])
+                    if context and state.get("rid") == current:
+                        state.pop("ready", None)
+                        state.update(rid=survivor["rid"], created_at=survivor["submitted"],
+                                     next_poll_at=time.time())
+                        _write_pending(context)
+                    continue
                 _forget_pending()
-                raise BlastSearchUnavailable("NCBI could not complete this search. Try again to start a new search.")
-                
-            if "Status=UNKNOWN" in content:
-                record_requests_failure(response, reason="blast_search_unknown")
-                _forget_pending()
+                if failed:
+                    raise BlastSearchUnavailable("NCBI could not complete this search. Try again to start a new search.")
                 raise BlastSearchUnavailable("The saved NCBI search has expired. Try again to start a new search.")
-                
+
             if "Status=READY" in content:
-                if context and not context[1].get("ready"):
-                    context[1]["ready"] = True
+                if context and (state.get("rid") != current or not state.get("ready")):
+                    # The saved RID is the one whose results are ready, so a
+                    # resume after a failed fetch reads the right search.
+                    state.update(rid=current, created_at=search["submitted"], ready=True)
                     _write_pending(context)
                 if "ThereAreHits=yes" in content:
                     logger.info("BLAST Status: READY with hits.")
                 else:
                     # Still try to fetch - sometimes this flag is wrong
                     logger.warning("BLAST Status: READY but ThereAreHits=no (will still attempt to fetch results).")
-                return
-                
+                if second_rid is not None:
+                    logger.info(
+                        "event=blast.resubmit_outcome winner=%s old_rid=%s new_rid=%s waited_s=%d",
+                        "new" if current == second_rid else "original", rid, second_rid,
+                        time.monotonic() - start_time)
+                return current
+
         except (BudgetExhausted, BlastSearchUnavailable):
             raise
         except Exception as e:
              logger.warning(f"Poll exception: {e}. Retrying next cycle.")
-             _sleep_within_budget(poll_interval)
              continue
 
+    if second_rid is not None:
+        logger.info("event=blast.resubmit_outcome winner=none old_rid=%s new_rid=%s waited_s=%d",
+                    rid, second_rid, time.monotonic() - start_time)
     raise TimeoutError(
         f"BLAST timed out waiting for results after {max_wait:.0f}s "
-        f"(RID {rid})"
+        f"(RID {second_rid or rid})"
+        + (f" [resubmitted; first search {rid} is still waiting too]" if second_rid else "")
     )
 
 # Alan 11/27/26 - A BLAST hit used to be downloaded as its whole GenBank

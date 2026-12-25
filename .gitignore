@@ -79,6 +79,7 @@ mycomap.com.api.md
 mycomap.org.api.md
 chatgpt_project_context*
 mycomap_api_documentation.md
+/drafts/*
 
 # Node dev tooling (ESLint for the browser-side viewer code). Not served.
 node_modules/

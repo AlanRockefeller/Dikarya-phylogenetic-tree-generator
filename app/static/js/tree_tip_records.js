@@ -28,12 +28,15 @@
     // 502, an upstream that did not answer) may be retried after this long, so
     // one transient failure no longer disables cards for the whole page session.
     const RETRY_DELAY_MS = 15000;
-    const SOURCE_ORDER = { inat: 0, mo: 1, gb: 2 };
-    const SOURCE_LABEL = { inat: 'iNaturalist', mo: 'Mushroom Observer', gb: 'GenBank' };
+    const SOURCE_ORDER = { inat: 0, mo: 1, gb: 2, mm: 3 };
+    const SOURCE_LABEL = { inat: 'iNaturalist', mo: 'Mushroom Observer', gb: 'GenBank', mm: 'MycoMap' };
 
     const state = {
         viewer: null,
         names: Object.create(null),
+        // Alan 12/23/26 - Server-built cards for MycoMap dataset records (UNITE,
+        // BOLD, curated annotation files) keyed by header, like names.
+        local: Object.create(null),
         records: Object.create(null),
         pending: new Set(),
         unavailable: new Set(),
@@ -66,6 +69,13 @@
         }
     }
 
+    function ingestLocal(local) {
+        if (!local || typeof local !== 'object') return;
+        for (const [header, card] of Object.entries(local)) {
+            if (card && typeof card === 'object') state.local[header] = card;
+        }
+    }
+
     function normalizeLabel(name) {
         let label = String(name || '').trim();
         if (label.startsWith('_R_')) label = label.slice(3);
@@ -85,6 +95,15 @@
         return [];
     }
 
+    function localForName(name) {
+        const exact = String(name || '').trim();
+        if (!exact) return null;
+        for (const label of [exact, normalizeLabel(exact)]) {
+            if (Object.prototype.hasOwnProperty.call(state.local, label)) return state.local[label];
+        }
+        return null;
+    }
+
     function isLeaf(node) {
         const kids = node?.children || node?.data?.children;
         return !kids || kids.length === 0;
@@ -101,6 +120,16 @@
     function refsForNode(node) {
         if (!node || !isLeaf(node)) return [];
         return refsForName(originalName(node));
+    }
+
+    function localForNode(node) {
+        if (!node || !isLeaf(node)) return null;
+        return localForName(originalName(node));
+    }
+
+    // A record card can be shown: external records, or a MycoMap dataset card.
+    function hasCardForNode(node) {
+        return refsForNode(node).length > 0 || Boolean(localForNode(node));
     }
 
     function hasAnyRefs() {
@@ -168,6 +197,7 @@
             }
             const payload = result.payload || {};
             ingestNames(payload.names);
+            ingestLocal(payload.local);
             Object.assign(state.records, payload.records || {});
             state.pending = new Set(payload.pending || []);
             // Alan 12/13/26 - A not_found card kept from an earlier poll is not an answer once
@@ -334,7 +364,15 @@
         if (card.status === 'not_found') {
             section.appendChild(el('div', 'tip-card-muted',
                 source === 'gb' ? 'NCBI has no record under this accession.'
+                    : source === 'mm' ? 'MycoMap.org has no sequence under this number.'
                     : 'This observation was not found (deleted, or not public).'));
+            return section;
+        }
+
+        // Alan 12/24/26 - The number in the label leads to a record that is not this sequence.
+        if (card.status === 'different_dna') {
+            section.appendChild(el('div', 'tip-card-muted',
+                'MycoMap.org\'s record under this number has different DNA from this tip, so it is not shown.'));
             return section;
         }
 
@@ -367,11 +405,13 @@
             }
             section.appendChild(name);
         }
+        if (source === 'mm' && !card.name) section.appendChild(el('div', 'tip-card-muted', 'No species name on MycoMap.'));
+        if (card.title) section.appendChild(row('fa-tag', [card.title]));
         if (card.common_name) section.appendChild(el('div', 'tip-card-muted', card.common_name));
         if (card.definition && source === 'gb') section.appendChild(el('div', 'tip-card-definition', card.definition));
 
         if (card.person || card.date) {
-            const role = card.person_role === 'collector' ? 'Collected' : 'Observed';
+            const role = { collector: 'Collected', uploader: 'Added to MycoMap' }[card.person_role] || 'Observed';
             const line = card.person ? `${role} by ${card.person}` : role;
             section.appendChild(row(card.person_role === 'collector' ? 'fa-user-tag' : 'fa-user',
                 [line, card.date ? el('span', 'tip-card-muted', ` · ${card.date}`) : null]));
@@ -379,6 +419,8 @@
         if (card.place) section.appendChild(row('fa-location-dot', [card.place]));
         coordinateRows(card).forEach(line => section.appendChild(line));
         if (card.voucher) section.appendChild(row('fa-tag', [`Voucher ${card.voucher}`]));
+        if (card.reads) section.appendChild(row('fa-chart-simple', [`${Number(card.reads).toLocaleString()} reads in the consensus (RiC)`]));
+        if ((card.projects || []).length) section.appendChild(row('fa-layer-group', [`Projects: ${card.projects.join(', ')}`]));
         if (card.type_material) section.appendChild(row('fa-star', [card.type_material]));
         if (card.quality_grade && source === 'inat') {
             const grade = { research: 'Research grade', needs_id: 'Needs ID', casual: 'Casual' }[card.quality_grade] || card.quality_grade;
@@ -388,12 +430,62 @@
         if (card.url) {
             const links = el('div', 'tip-card-links');
             links.appendChild(externalLink(card.url, `Open on ${SOURCE_LABEL[source] || 'source'} ↗`));
+            for (const link of card.links || []) {
+                links.appendChild(document.createTextNode(' · '));
+                links.appendChild(externalLink(link.url, `${link.text} ↗`));
+            }
             section.appendChild(links);
         }
         return section;
     }
 
-    function buildCard(title, refs) {
+    const LOCAL_ROW_ICONS = {
+        person: 'fa-user-tag', date: 'fa-calendar', place: 'fa-location-dot', marker: 'fa-dna',
+        // Alan 12/23/26 - The type row a MycoMap type record's card has.
+        type: 'fa-star',
+        id: 'fa-hashtag', cluster: 'fa-layer-group', reads: 'fa-chart-simple', blast: 'fa-percent',
+        voucher: 'fa-tag', original: 'fa-clock-rotate-left', spores: 'fa-microscope', note: 'fa-note-sticky',
+    };
+    const LOCAL_KIND_LABEL = { bold: 'BOLD', unite: 'UNITE', dataset: 'MycoMap dataset', mycomap: 'MycoMap' };
+
+    // Alan 12/23/26 - A MycoMap local record: everything comes from the job (no fetch).
+    function localSection(local, title) {
+        const section = el('section', 'tip-card-section');
+        const head = el('div', 'tip-card-source');
+        const kind = LOCAL_KIND_LABEL[local.kind] ? local.kind : 'mycomap';
+        head.appendChild(el('span', `tip-card-badge tip-card-badge-local tip-card-badge-${kind}`, LOCAL_KIND_LABEL[kind]));
+        if (local.dataset) head.appendChild(el('span', 'tip-card-muted', local.dataset));
+        section.appendChild(head);
+        if (local.about) section.appendChild(el('div', 'tip-card-definition', local.about));
+        if (local.name && String(local.name).trim() !== String(title || '').trim()) {
+            const name = el('div', 'tip-card-name');
+            name.appendChild(el(local.italic ? 'em' : 'span', '', local.name));
+            section.appendChild(name);
+        }
+        for (const item of Array.isArray(local.rows) ? local.rows : []) {
+            if (!item || !item.text) continue;
+            section.appendChild(row(LOCAL_ROW_ICONS[item.kind] || 'fa-circle-info',
+                [String(item.text), item.detail ? el('span', 'tip-card-muted', ` · ${item.detail}`) : null]));
+        }
+        if (local.parsed) {
+            section.appendChild(el('div', 'tip-card-muted tip-card-footnote', 'Fields read from the label as written.'));
+        }
+        if (local.kind === 'mycomap' && !(local.rows || []).length) {
+            section.appendChild(el('div', 'tip-card-muted', 'A sequence in MycoMap\'s own database that names no iNaturalist, Mushroom Observer or GenBank record.'));
+        }
+        const links = (Array.isArray(local.links) ? local.links : []).filter(link => link && link.url);
+        if (links.length) {
+            const box = el('div', 'tip-card-links');
+            links.forEach((link, index) => {
+                if (index) box.appendChild(document.createTextNode(' · '));
+                box.appendChild(externalLink(link.url, link.text || 'Open ↗'));
+            });
+            section.appendChild(box);
+        }
+        return section;
+    }
+
+    function buildCard(title, refs, local) {
         const card = el('div', 'tip-card-body');
         const header = el('div', 'tip-card-header');
         header.appendChild(el('div', 'tip-card-tip', title));
@@ -413,6 +505,7 @@
             if (record && record.photo && record.photo.url) photoShown = true;
             card.appendChild(recordSection(ref, record, { withPhoto }));
         }
+        if (local) card.appendChild(localSection(local, title));
         return card;
     }
 
@@ -452,6 +545,7 @@
     let lastAnchor = null;
     let lastTitle = '';
     let lastRefs = [];
+    let lastLocal = null;
 
     // Alan 12/12/26 - Re-clamp the open card after its content changes size.
     function repositionOpenCard() {
@@ -460,7 +554,7 @@
 
     function renderCard() {
         const card = cardElement();
-        card.replaceChildren(buildCard(lastTitle, lastRefs));
+        card.replaceChildren(buildCard(lastTitle, lastRefs, lastLocal));
         card.classList.toggle('tip-card-pinned', state.cardPinned);
         card.hidden = false;
         if (lastAnchor) positionCard(card, lastAnchor);
@@ -471,8 +565,9 @@
         renderCard();
     }
 
-    function showCard(title, refs, anchorRect, { pinned = false, key = '' } = {}) {
-        if (!refs || !refs.length) return;
+    function showCard(title, refs, anchorRect, { pinned = false, key = '', local = null } = {}) {
+        refs = Array.isArray(refs) ? refs : [];
+        if (!refs.length && !local) return;
         clearTimeout(state.hideTimer);
         // Alan 12/15/26 - No hide pending, and approach is measured afresh for this card.
         state.hideTimer = null;
@@ -482,8 +577,9 @@
         lastAnchor = anchorRect;
         lastTitle = title;
         lastRefs = refs;
+        lastLocal = local || null;
         renderCard();
-        ensureLoaded();
+        if (refs.length) ensureLoaded();
     }
 
     function hideCard(force) {
@@ -537,13 +633,14 @@
 
     function showCardForNode(node, options = {}) {
         const refs = refsForNode(node);
-        if (!refs.length) return false;
+        const local = localForNode(node);
+        if (!refs.length && !local) return false;
         // Alan 12/13/26 - A hover (map pin) must not replace a pinned card, as
         // tree hover already does not; only another pinned request replaces it.
         if (!options.pinned && state.cardPinned && state.card && !state.card.hidden) return false;
         const anchor = options.anchorRect || anchorForNode(node)
             || { left: window.innerWidth / 2, right: window.innerWidth / 2, top: 120, height: 0 };
-        showCard(displayName(node), refs, anchor, { pinned: Boolean(options.pinned), key: originalName(node) });
+        showCard(displayName(node), refs, anchor, { pinned: Boolean(options.pinned), key: originalName(node), local });
         return true;
     }
 
@@ -582,7 +679,8 @@
             const hit = nodeFromEvent(event);
             if (!hit) return;
             const refs = refsForNode(hit.node);
-            if (!refs.length) return;
+            const local = localForNode(hit.node);
+            if (!refs.length && !local) return;
             emitHover(hit.node);
             // A drag (box select, pan) is not a hover.
             if (!finePointer || event.buttons) return;
@@ -601,7 +699,7 @@
                     return;
                 }
                 const label = hit.group.querySelector('text.phylotree-node-text') || hit.group;
-                showCard(displayName(node), refs, label.getBoundingClientRect(), { key: originalName(node) });
+                showCard(displayName(node), refs, label.getBoundingClientRect(), { key: originalName(node), local });
             };
             state.showTimer = setTimeout(fire, HOVER_DELAY_MS);
         });
@@ -646,6 +744,7 @@
     function init(viewer) {
         state.viewer = viewer;
         ingestNames((window.TIP_RECORD_REFS || {}).names);
+        ingestLocal((window.TIP_RECORD_REFS || {}).local);
         wireHover();
     }
 
@@ -663,6 +762,8 @@
         hasAnyRefs,
         refsForName,
         refsForNode,
+        localForNode,
+        hasCardForNode,
         locationForRefs,
         recordFor: ref => state.records[ref] || null,
         sortedRefs,

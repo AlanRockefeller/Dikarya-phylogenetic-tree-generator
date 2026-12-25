@@ -1625,7 +1625,40 @@ _MRBAYES_MODELS = {
     "TN93":  (6, False, "GTR"),
     "TIM":   (6, False, "GTR"),
     "TVM":   (6, False, "GTR"),
+    # Not one model: `lset nst=mixed` has the chain move between all 203
+    # time-reversible groupings of the six GTR rates by reversible jump
+    # (Huelsenbeck, Larget & Alfaro 2004) and averages the tree over them.
+    "MIXED": ("mixed", False, "Mixed"),
 }
+
+# ModelFinder for a MrBayes job (tree_model "MFP", the default) runs IQ-TREE's
+# model test first, restricted to what MrBayes can run exactly: --mset mrbayes
+# limits the substitution matrices, and --mrate limits rate heterogeneity,
+# because --mset alone still tests +R (FreeRate), which MrBayes does not have.
+MRBAYES_MODELFINDER_ARGS = ("-m", "MF", "--mset", "mrbayes", "--mrate", "E,I,G,I+G")
+# Model selection takes seconds to a minute on Dikarya alignments (5 s at 65
+# sequences); this only stops a pathological one from eating the MrBayes budget.
+MRBAYES_MODELFINDER_MAX_SECONDS = 1800
+# What a MrBayes job ran before ModelFinder existed, and what it runs if the
+# model test fails.
+MRBAYES_MODELFINDER_FALLBACK = "GTR+G"
+
+# IQ-TREE model name -> (MrBayes name with estimated base frequencies, with equal
+# ones). In IQ-TREE the frequencies come from the +F modifiers, not the name:
+# HKY+G4 without +F holds them equal and scores exactly as K2P+G4 does, so it is
+# MrBayes' K80+G, not HKY+G. Reading the name alone would run the wrong model.
+_IQTREE_TO_MRBAYES_BASE = {
+    "JC":    ("F81", "JC"),
+    "JC69":  ("F81", "JC"),
+    "F81":   ("F81", "JC"),
+    "K2P":   ("HKY", "K80"),
+    "K80":   ("HKY", "K80"),
+    "HKY":   ("HKY", "K80"),
+    "HKY85": ("HKY", "K80"),
+    "SYM":   ("GTR", "SYM"),
+    "GTR":   ("GTR", "SYM"),
+}
+_IQTREE_GAMMA_MODIFIER_RE = re.compile(r"^G\d*$")
 
 # Target number of posterior samples retained per run. MrBayes' default
 # samplefreq=500 gave 100 samples at the old 50,000-generation default, of which a
@@ -1771,11 +1804,141 @@ def _mrbayes_nan_failure_message(fallback_tried: bool) -> str:
     )
 
 
-def _mrbayes_lset_from_model(model_str: str, task_logger) -> Tuple[int, str, bool, str]:
+def _mrbayes_model_from_iqtree(iqtree_model: Optional[str]) -> Optional[str]:
+    """Translate a model ModelFinder chose into the MrBayes name that runs it.
+
+    ``"HKY+F+I+G4"`` -> ``"HKY+I+G"``, ``"HKY+I+G4"`` -> ``"K80+I+G"`` (no +F:
+    equal base frequencies). Returns None for anything MrBayes cannot run
+    exactly -- a +R, an unknown matrix or modifier -- rather than approximating
+    it; the caller then falls back and says so.
+    """
+    parts = [p.strip().upper() for p in (iqtree_model or "").split("+") if p.strip()]
+    if not parts or parts[0] not in _IQTREE_TO_MRBAYES_BASE:
+        return None
+    estimated_name, equal_name = _IQTREE_TO_MRBAYES_BASE[parts[0]]
+    estimated = invariant = gamma = False
+    for modifier in parts[1:]:
+        if modifier in ("F", "FO"):      # empirical / optimised frequencies
+            estimated = True
+        elif modifier == "FQ":           # explicitly equal frequencies
+            estimated = False
+        elif modifier == "I":
+            invariant = True
+        elif _IQTREE_GAMMA_MODIFIER_RE.match(modifier):
+            gamma = True
+        else:
+            return None
+    name = estimated_name if estimated else equal_name
+    return name + ("+I" if invariant else "") + ("+G" if gamma else "")
+
+
+def _run_mrbayes_modelfinder(
+    sanitized_fasta: Path,
+    prefix: str,
+    config: Config,
+    task_logger,
+    job_id: Optional[str],
+    seed: int,
+) -> Dict[str, Any]:
+    """Pick the MrBayes model with ModelFinder (BIC), restricted to runnable ones.
+
+    Returns the record stored as ``mrbayes_model_selection``. ``mrbayes_model``
+    is the dropdown-style name to run, or None when the model test failed, in
+    which case ``fallback_reason`` says why. Never raises for a failed test: a
+    MrBayes job that could not choose its model still runs, under
+    MRBAYES_MODELFINDER_FALLBACK, as every MrBayes job did before.
+
+    ``prefix`` is ``<mrbayes_input.nex>.modelfinder``, so the report joins the
+    MrBayes file family: the Analysis Files download and a recompute's install
+    both take ``mrbayes_input.nex*``. Only the report (with its BIC table) and
+    the log are kept.
+    """
+    cmd = [
+        config.IQTREE_BINARY,
+        "-s", str(sanitized_fasta),
+        "-st", "DNA" if _detect_alignment_type(sanitized_fasta) == "DNA" else "AA",
+        *MRBAYES_MODELFINDER_ARGS,
+        "-T", str(IQTREE_THREADS),
+        "--prefix", prefix,
+        "--seed", str(seed),
+        "--redo",
+    ]
+    record: Dict[str, Any] = {
+        "selector": "ModelFinder",
+        "criterion": "BIC",
+        "candidates": " ".join(MRBAYES_MODELFINDER_ARGS[2:]),
+        "iqtree_model": None,
+        "mrbayes_model": None,
+    }
+    log_file = sanitized_fasta.parent.parent / "logs" / "tree_builder.log"
+    timeout = min(_tool_timeout_seconds(config, "IQ-TREE"), MRBAYES_MODELFINDER_MAX_SECONDS)
+    started = time.monotonic()
+    try:
+        if job_id:
+            from app.workers.events import publish_command
+
+            publish_command(job_id, "tree", cmd)
+            exit_code, _stats = run_command_streaming(
+                cmd,
+                stderr_path=log_file,
+                on_stdout_line=_make_log_callback(job_id, "tree", "stdout"),
+                on_stderr_line=_make_log_callback(job_id, "tree", "stderr"),
+                timeout=timeout,
+                cpu_limit_seconds=int(timeout * IQTREE_THREADS * 1.2),
+            )
+        else:
+            exit_code, _stdout, _stderr = run_command(cmd, log_file=log_file, timeout=timeout)
+    except Exception as exc:  # a model test must never sink the MrBayes run
+        exit_code = None
+        record["fallback_reason"] = f"ModelFinder could not run: {exc}"
+    record["seconds"] = round(time.monotonic() - started, 1)
+
+    if exit_code == 0:
+        chosen = _read_iqtree_selected_model(Path(f"{prefix}.iqtree"))
+        record["iqtree_model"] = chosen
+        record["mrbayes_model"] = _mrbayes_model_from_iqtree(chosen)
+        if chosen is None:
+            record["fallback_reason"] = "ModelFinder finished but reported no best-fit model"
+        elif record["mrbayes_model"] is None:
+            record["fallback_reason"] = f"ModelFinder chose {chosen}, which MrBayes cannot run"
+    elif "fallback_reason" not in record:
+        record["fallback_reason"] = f"ModelFinder exited with status {exit_code}"
+    # Resume state, the starting tree the models were scored on, and IQ-TREE's
+    # own MrBayes template, which can disagree with what runs (it reads the
+    # matrix name, not +F, so an equal-frequency HKY is still "HKY" there).
+    for suffix in (".ckp.gz", ".model.gz", ".treefile", ".mr_bayes.nex", ".uniqueseq.phy"):
+        Path(f"{prefix}{suffix}").unlink(missing_ok=True)
+
+    if record["mrbayes_model"]:
+        task_logger.info(
+            "event=mrbayes.modelfinder_selected iqtree_model=%s mrbayes_model=%s seconds=%s",
+            record["iqtree_model"], record["mrbayes_model"], record["seconds"],
+        )
+        if job_id:
+            notice = _make_log_callback(job_id, "tree", "stdout")
+            if notice:
+                notice(
+                    f"ModelFinder chose {record['iqtree_model']} by BIC; MrBayes will "
+                    f"run it as {record['mrbayes_model']}."
+                )
+    else:
+        from app.services.log_context import log_degradation
+
+        log_degradation(
+            task_logger, "mrbayes_modelfinder_failed",
+            "ModelFinder could not choose the MrBayes model; running "
+            f"{MRBAYES_MODELFINDER_FALLBACK} instead",
+            reason=record["fallback_reason"],
+        )
+        record["fallback_model"] = MRBAYES_MODELFINDER_FALLBACK
+    return record
+
+
+def _mrbayes_lset_from_model(model_str: str, task_logger) -> Tuple[Any, str, bool, str]:
     """Map a requested model string onto MrBayes ``lset``/``prset`` settings.
 
-    Returns ``(nst, rates, equal_base_frequencies, effective_label)``.
-    Previously this function did not exist and the block hardcoded
+    Returns ``(nst, rates, equal_base_frequencies, effective_label)``; nst is
+    1, 2, 6 or the string ``"mixed"``. Previously this function did not exist and the block hardcoded
     ``nst=6 rates=gamma``, so every Bayesian run was GTR+G regardless of what
     the user selected -- while tree_metadata.json reported the selection back to
     them as though it had been honoured.
@@ -1802,9 +1965,9 @@ def _mrbayes_lset_from_model(model_str: str, task_logger) -> Tuple[int, str, boo
         entry = _MRBAYES_MODELS["GTR"]
 
     nst, equal_freqs, effective_base = entry
-    if not unrecognised and effective_base != base.split("{", 1)[0]:
+    if not unrecognised and effective_base.upper() != base.split("{", 1)[0]:
         task_logger.warning(
-            "MrBayes has no %s model; running %s (nst=%d), which is the closest "
+            "MrBayes has no %s model; running %s (nst=%s), which is the closest "
             "it can do.", base, effective_base, nst,
         )
     base = effective_base
@@ -2021,10 +2184,6 @@ def _run_mrbayes(
     )
     burnin_value = f"{burnin_fraction:.4f}".rstrip("0").rstrip(".")
 
-    nst, rates, equal_freqs, effective_model = _mrbayes_lset_from_model(
-        params.model, task_logger
-    )
-
     nruns = max(1, int(params.mcmc_nruns or config.DEFAULT_MCMC_NRNS))
     nchains = max(1, int(params.mcmc_nchains or config.DEFAULT_MCMC_CHAINS))
     # The split-frequency stop rule compares independent runs against each
@@ -2089,6 +2248,24 @@ def _run_mrbayes(
     sanitized_fasta = output_newick.parent / "mrbayes_input_sanitized.fasta"
     name_mapping = sanitize_fasta_headers(alignment_fasta, sanitized_fasta)
 
+    # MrBayes requires Nexus input with a block
+    nexus_input = output_newick.parent / "mrbayes_input.nex"
+
+    # "MFP" (the default) means: let ModelFinder choose among the models MrBayes
+    # can run, then run MrBayes under that choice. Its time comes out of the
+    # MrBayes budget below, which the RQ job timeout is sized for.
+    model_selection: Optional[Dict[str, Any]] = None
+    model_to_run = params.model
+    if _is_model_finder_request(params.model):
+        model_selection = _run_mrbayes_modelfinder(
+            sanitized_fasta, f"{nexus_input}.modelfinder", config, task_logger,
+            job_id, seed,
+        )
+        model_to_run = model_selection["mrbayes_model"] or MRBAYES_MODELFINDER_FALLBACK
+    nst, rates, equal_freqs, effective_model = _mrbayes_lset_from_model(
+        model_to_run, task_logger
+    )
+
     # The MrBayes files are a user-facing download, and every taxon in them is
     # a SEQnnnnnn id because a NEXUS matrix label cannot hold a space. Keep the
     # key beside the run so the download can ship it.
@@ -2096,9 +2273,6 @@ def _run_mrbayes(
         write_name_map(name_mapping, output_newick.parent / NAME_MAP_FILENAME)
     except OSError as exc:
         task_logger.warning("Could not write the MrBayes name map: %s", exc)
-
-    # MrBayes requires Nexus input with a block
-    nexus_input = output_newick.parent / "mrbayes_input.nex"
 
     def _write_mrbayes_input(run_rates: str, resume: bool = False,
                              run_ngen: Optional[int] = None) -> None:
@@ -2170,6 +2344,8 @@ def _run_mrbayes(
     # One budget covers both attempts: the RQ job timeout is sized for one
     # MrBayes run, so a +I+G retry gets what the first run left, not a fresh one.
     budget = _tool_timeout_seconds(config, "MrBayes")
+    if model_selection is not None:
+        budget = max(60, int(budget - model_selection.get("seconds", 0)))
     started = time.monotonic()
     while True:
         _write_mrbayes_input(rates, resume=resume,
@@ -2334,7 +2510,9 @@ def _run_mrbayes(
             # The failed run's sample files would otherwise sit beside the
             # retry's until MrBayes overwrote them.
             for stale in nexus_input.parent.glob(f"{nexus_input.name}.*"):
-                stale.unlink(missing_ok=True)
+                # The model test belongs to the job, not to the failed run.
+                if not stale.name.startswith(f"{nexus_input.name}.modelfinder."):
+                    stale.unlink(missing_ok=True)
             continue
 
         if nan_seen:
@@ -2382,6 +2560,12 @@ def _run_mrbayes(
         "mcmc_stoprule": stop_early,
         "seed": seed,
     }
+    if model_selection is not None:
+        metadata["mrbayes_model_selection"] = model_selection
+        if model_selection.get("mrbayes_model"):
+            # Same contract as IQ-TREE: params.model stays "MFP" (the setting),
+            # model_selected is what ran, model_selector who chose it.
+            metadata["model_selector"] = "ModelFinder"
     if rate_fallback:
         metadata["mrbayes_rate_fallback"] = rate_fallback
     if continuation:

@@ -1181,6 +1181,9 @@ def analyze_operations(cutoff, until):
     background = collections.defaultdict(list)
     imports = collections.defaultdict(collections.Counter)
     third_party = collections.Counter()
+    # NCBI searches resubmitted beside a RID that hung (blast_service
+    # BLAST_RESUBMIT_AFTER_SECONDS), and which of the two came back.
+    blast_resubmits = collections.Counter()
     seen = set()
     for stem in ("error", *WORKER_STEMS):
         for path in log_files(stem, cutoff):
@@ -1215,6 +1218,13 @@ def analyze_operations(cutoff, until):
                     duration = re.search(r'\bduration_ms=(\d+)', line)
                     if kind and status and duration:
                         background[(kind[1], int(status[1]))].append(int(duration[1]) / 1000)
+                if "event=blast.resubmitted " in line:
+                    blast_resubmits["resubmitted"] += 1
+                elif "event=blast.resubmit_failed " in line:
+                    blast_resubmits["resubmit_failed"] += 1
+                elif "event=blast.resubmit_outcome " in line:
+                    winner = re.search(r'\bwinner=(\w+)', line)
+                    blast_resubmits["winner_" + (winner[1] if winner else "unknown")] += 1
                 if "event=import.source_summary " in line:
                     operation = re.search(r'\boperation=(\w+)', line)
                     source = re.search(r'\bsource=(\w+)', line)
@@ -1225,7 +1235,8 @@ def analyze_operations(cutoff, until):
                         for key, value in values.items():
                             row[key] += int(value)
                         row["partial"] += int(int(values.get("omitted", 0)) > 0)
-    return {"assets": assets, "background": background, "imports": imports, "third_party": third_party}
+    return {"assets": assets, "background": background, "imports": imports,
+            "third_party": third_party, "blast_resubmits": blast_resubmits}
 
 
 NGINX_APP_ACCESS_RE = re.compile(
@@ -1578,6 +1589,16 @@ def main():
     section("Background searches (whole operation, not poll latency)")
     rows([f"{len(values):>5}  {kind} status={status} p50={percentile(values, .5):.1f}s max={max(values):.1f}s"
           for (kind, status), values in sorted(operations["background"].items())])
+    section("NCBI BLAST resubmissions (a second search beside a RID that hung)")
+    resubmits = operations["blast_resubmits"]
+    rows([f"{resubmits[key]:>5}  {label}" for key, label in (
+              ("resubmitted", "searches resubmitted"),
+              ("winner_new", "the resubmitted search came back first"),
+              ("winner_original", "the first search came back after all (resubmission not needed)"),
+              ("winner_none", "neither came back within the request"),
+              ("resubmit_failed", "resubmission could not be sent"),
+              ("winner_unknown", "outcome not recognised"))
+          if resubmits[key]])
     section("Source imports (per lookup, including repeated attempts)")
     rows([f"{operation}/{source} " + " ".join(f"{key}={row[key]}" for key in ("calls", "partial", "expected", "fetched", "omitted", "unchecked", "recovered"))
           for (operation, source), row in sorted(operations["imports"].items())])

@@ -32,7 +32,10 @@ SECTIONS = (
 JOURNAL_NAV = (
     {'label': 'Current Issue', 'endpoint': 'journal.current_issue'},
     {'label': 'Archive', 'endpoint': 'journal.archive'},
-    {'label': 'Taxonomy', 'endpoint': 'journal.taxonomy', 'also': ('taxa.index',)},
+    {'label': 'Taxonomy', 'endpoint': 'journal.taxonomy'},
+    # Alan 12/18/26 - The blog has its own tab, which also helps search engines
+    # find /taxa from every Journal page rather than only from the footer.
+    {'label': 'Taxonomy Blog', 'endpoint': 'taxa.index'},
     {'label': 'Submit', 'endpoint': 'journal.submit_manuscript'},
     {'label': 'For Authors', 'endpoint': 'journal.authors', 'fallback': 'journal.resources',
      'also': ('journal.resources', 'journal.ai_policy')},
@@ -79,7 +82,7 @@ FOOTER_COLUMNS = (
         {'label': 'Current Issue', 'endpoint': 'journal.current_issue'},
         {'label': 'Archive', 'endpoint': 'journal.archive'},
         {'label': 'Taxonomy', 'endpoint': 'journal.taxonomy'},
-        {'label': 'Taxon Pages', 'endpoint': 'taxa.index'},
+        {'label': 'Taxonomy Blog', 'endpoint': 'taxa.index'},
     )},
     {'heading': 'Authors', 'links': (
         {'label': 'Submit Manuscript', 'endpoint': 'journal.submit_manuscript'},

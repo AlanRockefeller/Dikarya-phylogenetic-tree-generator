@@ -505,7 +505,75 @@ def purge_deleted_jobs_command(dry_run):
     click.echo(f"Purged {result['removed']} job(s); files left behind: {result['files_left']}.")
 
 
+@click.command("backfill-mycomap-ids")
+@click.option("--dry-run", is_flag=True, help="Report what would change, then exit.")
+@click.option("--batch-size", default=500, show_default=True, type=click.IntRange(1, 5000))
+@with_appcontext
+def backfill_mycomap_ids_command(dry_run, batch_size):
+    """Fill Job.mycomap_blast_id / mycomap_sequence_id from stored MycoMap URLs.
+
+    Safe to re-run: only rows whose ids differ are written, a batch at a time,
+    and updated_at is left alone.
+    """
+    from collections import Counter
+
+    from sqlalchemy import update
+
+    from app.extensions import db
+    from app.models import Job
+    from app.services.mycomap_tree_lookup_service import (
+        CLONED_URL_KEY, ids_from_url, stored_mycomap_url,
+    )
+
+    counts = Counter()
+    last_id = ""
+    while True:
+        rows = (db.session.query(
+                    Job.id, Job.mycomap_blast_id, Job.mycomap_sequence_id,
+                    Job.metrics["mycomap_blast_url"].as_string().label("url"),
+                    Job.metrics[CLONED_URL_KEY].as_string().label("cloned_url"))
+                .filter(Job.id > last_id).order_by(Job.id).limit(batch_size).all())
+        # End the read transaction: the file reads below take seconds.
+        db.session.rollback()
+        if not rows:
+            break
+        last_id = rows[-1].id
+        changes = []
+        for row in rows:
+            url, readable = stored_mycomap_url(row.id, row.url or row.cloned_url)
+            blast_id, sequence_id = ids_from_url(url)
+            counts["jobs"] += 1
+            counts["unreadable"] += not readable
+            counts["blast"] += blast_id is not None
+            counts["sequence"] += sequence_id is not None
+            counts["no_url"] += not url
+            counts["unparseable"] += bool(url) and blast_id is None and sequence_id is None
+            if (blast_id, sequence_id) != (row.mycomap_blast_id, row.mycomap_sequence_id):
+                changes.append((row.id, blast_id, sequence_id))
+        counts["changed"] += len(changes)
+        if not dry_run and changes:
+            for job_id, blast_id, sequence_id in changes:
+                # Naming updated_at overrides the column's onupdate.
+                db.session.execute(
+                    update(Job).where(Job.id == job_id)
+                    .values(mycomap_blast_id=blast_id, mycomap_sequence_id=sequence_id,
+                            updated_at=Job.updated_at)
+                    .execution_options(synchronize_session=False))
+            db.session.commit()
+
+    click.echo(f"Jobs checked:                          {counts['jobs']}")
+    click.echo(f"BLAST id set:                          {counts['blast']}")
+    click.echo(f"Sequence id set:                       {counts['sequence']}")
+    click.echo(f"No URL:                                {counts['no_url']}")
+    click.echo(f"Unparseable URL (or no id in it):      {counts['unparseable']}")
+    click.echo(f"input_info.json missing or unreadable: {counts['unreadable']}")
+    click.echo(f"Rows {'that would change' if dry_run else 'changed'}: {counts['changed']}")
+    if dry_run:
+        click.echo("Dry run: nothing changed.")
+
+
 def register(app):
+    app.cli.add_command(backfill_mycomap_ids_command)
     app.cli.add_command(jobs_in_flight_command)
     app.cli.add_command(reap_stuck_jobs_command)
     app.cli.add_command(purge_deleted_jobs_command)

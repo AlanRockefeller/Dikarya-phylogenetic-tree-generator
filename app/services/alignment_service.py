@@ -179,38 +179,21 @@ def _verify_already_aligned(input_fasta: Path, logger) -> None:
             elif name is not None:
                 lengths[-1][1] += len(line.strip())
 
-    if len(lengths) < 2:
+    # Alan 12/20/26 - The wording lives in tree_parameter_validation so the
+    # submit routes refuse the same input with the same message before a job
+    # is created (prealigned_input_error); this stays as the check for input
+    # only known here (a lone query after BLAST, an observation flow).
+    from app.services.tree_parameter_validation import unequal_alignment_lengths
+
+    found = unequal_alignment_lengths(lengths)
+    if not found:
         return
-
-    counts = {}
-    for _, length in lengths:
-        counts[length] = counts.get(length, 0) + 1
-    if len(counts) == 1:
-        return
-
-    # The modal length is the intended column count; everything else is odd.
-    expected = max(counts, key=lambda length: (counts[length], length))
-    odd = [(n, l) for n, l in lengths if l != expected]
-    # Full GenBank descriptions run to hundreds of characters and would bury
-    # the message; the leading accession is what identifies the record.
-    shown = ", ".join(
-        f"{n[:57] + '...' if len(n) > 60 else n} ({l})" for n, l in odd[:3]
-    )
-    if len(odd) > 3:
-        shown += f", and {len(odd) - 3} more"
-
+    message, odd_count, total, expected = found
     logger.error(
         "Alignment method 'none' rejected: %d of %d sequences differ from the "
-        "modal length of %d columns.", len(odd), len(lengths), expected
+        "modal length of %d columns.", odd_count, total, expected
     )
-    raise RuntimeError(
-        f"You chose to skip alignment, which requires sequences that are "
-        f"already aligned, but {len(odd)} of {len(lengths)} are not the same "
-        f"length as the rest. Aligned sequences must all have the same number "
-        f"of columns (including gaps). Most are {expected} columns; these "
-        f"differ: {shown}. Either choose an alignment method such as MAFFT or "
-        f"MUSCLE, or submit a file that is already aligned."
-    )
+    raise RuntimeError(message)
 
 
 def run_alignment(

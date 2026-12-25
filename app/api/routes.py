@@ -32,7 +32,9 @@ from app.services.fasta_utils import (
 from app.services.tree_parameter_validation import (
     capped_preset_label,
     normalize_inherited_iqtree_ufboot_count,
+    prealigned_input_error,
     quick_tree_length_error,
+    recompute_tree_model,
     submitted_tree_count_error,
     validate_iqtree_ufboot_count,
 )
@@ -409,7 +411,12 @@ def _normalize_sequence_metadata(raw_items):
             row["mycomap_sequence_id"] = mycomap_sequence_id
         # Alan 11/9/26 - Provenance of a curator-labelled MycoMap record; stored
         # only when present so ordinary rows stay as small as before.
-        for field, limit in (("mycomap_record_id", 100), ("mycomap_dataset", 300)):
+        for field, limit in (
+            ("mycomap_record_id", 100),
+            ("mycomap_dataset", 300),
+            ("mycomap_type_status", 40),
+            ("mycomap_type_material", 200),
+        ):
             value = " ".join(str(raw.get(field) or "").split())[:limit]
             if value:
                 row[field] = value
@@ -996,7 +1003,7 @@ def _mycomap_observation_reference(seq):
         if (
             reference
             and reference.startswith('mo:')
-            and hit_source != 'local'
+            and hit_source not in ('local', 'types_local')
             and not re.search(
                 r'mushroom\s*observer|mushroomobserver\.org|\bmo\s*(?:#|:)',
                 str(label or ''),
@@ -1054,7 +1061,8 @@ def _mycomap_observation_record_score(item, observation_reference):
 
 def _merge_mycomap_duplicate_metadata(keep, duplicate):
     """Retain useful optional metadata when collapsing a duplicate source record."""
-    for field in ('organism', 'location', 'identity', 'query_cover', 'subject_cover'):
+    for field in ('organism', 'location', 'identity', 'query_cover', 'subject_cover',
+                  'mycomap_type_status', 'mycomap_type_material'):
         if keep.get(field) in (None, '') and duplicate.get(field) not in (None, ''):
             keep[field] = duplicate[field]
     keep['blast_metrics_available'] = bool(keep.get('blast_metrics_available')) or bool(
@@ -1871,6 +1879,9 @@ def _run_mycomap_project_blast_request(data):
         max_sequences = max(1, min(500, int(data.get('max_sequences', 50))))
     except (TypeError, ValueError, OverflowError):
         return jsonify({"status": "error", "error": "Enter valid identity and result limits."}), 400
+    include_types, include_types_ok = coerce_bool(data.get('include_types'), default=True)
+    if not include_types_ok:
+        return jsonify({"status": "error", "error": "include_types must be a boolean."}), 422
 
     try:
         query = query.strip()
@@ -1947,6 +1958,13 @@ def _run_mycomap_blast_request(data):
         max_sequences = max(1, min(500, int(data.get('max_sequences', 50))))
     except (TypeError, ValueError, OverflowError):
         return jsonify({"status": "error", "error": "Enter valid identity and result limits."}), 400
+    include_types, include_types_ok = coerce_bool(data.get('include_types'), default=True)
+    if not include_types_ok:
+        return jsonify({"status": "error", "error": "include_types must be a boolean."}), 422
+    if ncbi_result_id is not None and 'include_types' not in data:
+        # The first response normally carried the types already. Only one that had
+        # no hits to compare them with says types_deferred, and then the page asks.
+        include_types = False
 
     try:
         if ncbi_result_id is not None:
@@ -1973,6 +1991,9 @@ def _run_mycomap_blast_request(data):
             return jsonify({
                 "status": "success", "sequences": [], "ncbi_count": 0, "local_count": 0,
                 "ncbi_pending": True, "ncbi_result_id": result["result_id"],
+                # Types are chosen by how close the ordinary hits are, so they
+                # wait for the NCBI half; the page asks for them with it.
+                "types_deferred": bool(include_types),
                 "ncbi_queue_position": result.get("ncbi_queue_position"),
                 "mycomap_blast_url": result["result_url"], "warnings": [],
                 "message": "MycoMap BLAST found no local sequences; NCBI results are still running.",
@@ -1980,14 +2001,17 @@ def _run_mycomap_blast_request(data):
         payload, err = gather_mycomap_sequences_for_queue(
             result['result_url'], include_ncbi=True,
             include_local=ncbi_result_id is None,
+            include_types=include_types,
             fetch_time_budget=20,
             prefetched_org_result=result,
+            search_min_identity=min_identity,
         )
         if err is not None:
             body, status = err
             return jsonify(body), status
         payload['mycomap_blast_url'] = result['result_url']
-        payload['warnings'] = result.get('warnings', [])
+        payload['warnings'] = (list(result.get('warnings') or [])
+                               + list(payload.get('warnings') or []))
         # Alan 12/3/26 - Name what came from where, and say when NCBI is still
         # running so the page can collect it with ncbi_result_id.
         payload['ncbi_pending'] = ncbi_pending
@@ -2504,15 +2528,17 @@ def _resolve_legacy_mycomap_link(url, status_check_deadline=None):
 
 
 def gather_mycomap_sequences_for_queue(url, include_ncbi=True, include_local=True,
+                                       include_types=True,
                                        filter_conflicting_local_fasta=False,
                                        allow_identical_sequences_different_locations=True,
                                        fetch_time_budget=None,
-                                       prefetched_org_result=None):
+                                       prefetched_org_result=None,
+                                       search_min_identity=None):
     """Reusable helper for fetching MycoMap BLAST result sequences.
 
     Returns a tuple ``(payload, error_response)`` where ``payload`` is the
     dict normally returned by /api/mycomap on success (sequences,
-    ncbi_count, local_count, blast_metrics_count, message) and
+    ncbi_count, local_count, types_count, blast_metrics_count, message) and
     ``error_response`` is a ``(json_dict, http_status)`` tuple on failure.
     Exactly one of the two will be non-None. The local FASTA conflict filter
     is deliberately opt-in because identical barcode sequences can be valid
@@ -2525,13 +2551,14 @@ def gather_mycomap_sequences_for_queue(url, include_ncbi=True, include_local=Tru
 
     ``prefetched_org_result`` lets a newly completed MycoMap.org search use
     the same import filters and metadata enrichment without fetching it twice.
+    ``search_min_identity`` is that search's Min Identity, for the type hits.
     """
     if not url:
         return None, ({"status": "error", "error": "No URL provided"}, 400)
-    if not include_ncbi and not include_local:
+    if not include_ncbi and not include_local and not include_types:
         return None, ({
             "status": "error",
-            "error": "Select at least one result type (NCBI or Local)",
+            "error": "Select at least one result type (NCBI, Local, or Type Sequences)",
         }, 400)
 
     from app.services.mycomap_service import (
@@ -2637,7 +2664,7 @@ def gather_mycomap_sequences_for_queue(url, include_ncbi=True, include_local=Tru
     # per operation, not once per validation call, so it is not the volume problem
     # the old per-validation INFO line was.
     logger.info(
-        f"Mycomap helper: blast_id={blast_id} (ncbi={include_ncbi}, local={include_local}) url={url}"
+        f"Mycomap helper: blast_id={blast_id} (ncbi={include_ncbi}, local={include_local}, types={include_types}) url={url}"
     )
     ncbi_queue_status = (
         get_mycomap_ncbi_queue_status(url) if include_ncbi and provider == "com" else None
@@ -2672,7 +2699,13 @@ def gather_mycomap_sequences_for_queue(url, include_ncbi=True, include_local=Tru
                 "ncbi_queue_position": ncbi_queue_position,
                 "retryable": True,
             }, 409)
-    if provider == "org":
+    if not include_ncbi and not include_local:
+        result = {
+            "sequences": [], "fasta_content": "", "ncbi_count": 0, "local_count": 0,
+            "errors": [], "failed_sources": [], "pending_sources": [],
+            "ncbi_queue_position": None,
+        }
+    elif provider == "org":
         from app.services.mycomap_org_service import OrgResultError, fetch_results
         try:
             result = prefetched_org_result if prefetched_org_result is not None else fetch_results(
@@ -2941,6 +2974,64 @@ def gather_mycomap_sequences_for_queue(url, include_ncbi=True, include_local=Tru
         seq['name'] = remove_lowquality_label(seq.get('name', ''))
         filtered_sequences.append(seq)
     sequences = prefer_local_mycomap_taxa(filtered_sequences)
+    types_count = 0
+    types_warning = None
+    if include_types and blast_id:
+        from app.services.mycomap_org_service import (
+            TYPES_WAIT_SECONDS, fetch_type_hits,
+        )
+        types_budget = (
+            min(TYPES_WAIT_SECONDS, max(5, float(fetch_time_budget)))
+            if fetch_time_budget is not None else TYPES_WAIT_SECONDS
+        )
+        types_result = fetch_type_hits(
+            blast_id, existing_sequences=sequences, time_budget=types_budget,
+            search_min_identity=search_min_identity,
+        )
+        types_reason = str(types_result.get("reason") or "")
+        # MycoMap.org answering that it has no such search (400/404/422) is an
+        # answer, as is a search that found no types; anything else is a failure.
+        if types_reason and types_reason not in (
+                "invalid_request", "http_400", "http_404", "http_422"):
+            from app.services.log_context import log_degradation
+            log_degradation(
+                logger, "mycomap_types_unavailable",
+                "The import went ahead without MycoMap.org's Types BLAST results",
+                blast_id=blast_id, reason=types_reason,
+            )
+            types_warning = (
+                "MycoMap.org's type-specimen search could not be loaded ("
+                + {
+                    "rate_limited": "too many requests",
+                    "timeout": "it took too long",
+                    "pending_timeout": "it is still running",
+                    "auth_refused": "access was refused",
+                    "maintenance": "the site is under maintenance",
+                }.get(types_reason, "the site did not give a usable answer")
+                + "), so type sequences may be missing from this import."
+            )
+        unfetched = int(types_result.get("unfetched_count") or 0)
+        if unfetched:
+            from app.services.log_context import log_degradation
+            log_degradation(
+                logger, "mycomap_types_incomplete",
+                "The import went ahead without some type sequences GenBank did not answer for",
+                blast_id=blast_id, unfetched=unfetched,
+            )
+            types_warning = (
+                f"{unfetched} type-specimen sequence{'' if unfetched == 1 else 's'} could not "
+                f"be fetched from GenBank, so {'it is' if unfetched == 1 else 'they are'} "
+                "missing from this import. Importing again later may add "
+                f"{'it' if unfetched == 1 else 'them'}."
+            )
+        for seq in types_result.get("sequences") or []:
+            seq['sequence'] = clean_dna_sequence(seq.get('sequence') or '', min_length=1)
+            if not seq['sequence']:
+                continue
+            seq['_mycomap_original_name'] = seq.get('name', '')
+            seq['name'] = remove_lowquality_label(seq.get('name', ''))
+            sequences.append(seq)
+            types_count += 1
     sequences, duplicate_observation_count = _dedupe_mycomap_observation_records(
         sequences,
         filtered_records,
@@ -2991,7 +3082,14 @@ def gather_mycomap_sequences_for_queue(url, include_ncbi=True, include_local=Tru
         1 for seq in sequences if seq.get('_mycomap_local_fragment')
     )
     for seq in sequences:
-        seq.pop('_mycomap_original_name', None)
+        original_name = seq.pop('_mycomap_original_name', None)
+        # Alan 12/23/26 - A curator header ("Stereum hirsutum sensu NA BTSP
+        # 03710 1%") is relabelled from MycoMap's table above, which drops its
+        # notes; keep the header as sent so the tip card can show them. NCBI
+        # hits already carry theirs from parse_mycomap_ncbi_fasta_header().
+        if (seq.get('hit_source') == 'local' and original_name
+                and not seq.get('raw_fasta_header')):
+            seq['raw_fasta_header'] = str(original_name).lstrip('>').strip()
         seq.pop('_org_metric', None)
         seq.pop('_mycomap_local_fragment', None)
     metrics_attached_count = sum(
@@ -3005,6 +3103,8 @@ def gather_mycomap_sequences_for_queue(url, include_ncbi=True, include_local=Tru
         )
     if include_local:
         parts.append(f"{result['local_count']} local")
+    if include_types and (types_count > 0 or (not include_ncbi and not include_local)):
+        parts.append(f"{types_count} type")
     msg = f"Fetched {' + '.join(parts)} sequences from Mycomap"
     if ncbi_queued:
         if ncbi_queue_position is not None:
@@ -3038,6 +3138,8 @@ def gather_mycomap_sequences_for_queue(url, include_ncbi=True, include_local=Tru
         )
     if result['errors']:
         msg += f" (warnings: {'; '.join(result['errors'])})"
+    if types_warning:
+        msg += f" -- WARNING: {types_warning}"
     if local_fragment_count:
         msg += (
             f" -- {local_fragment_count} local hit{'s were' if local_fragment_count != 1 else ' was'} "
@@ -3052,6 +3154,8 @@ def gather_mycomap_sequences_for_queue(url, include_ncbi=True, include_local=Tru
         "sequences": sequences,
         "ncbi_count": result['ncbi_count'],
         "local_count": result['local_count'],
+        "types_count": types_count,
+        "warnings": [types_warning] if types_warning else [],
         "failed_sources": failed_sources,
         "pending_sources": result.get("pending_sources", ["ncbi"] if ncbi_queued else []),
         "ncbi_queue_position": ncbi_queue_position,
@@ -3198,6 +3302,14 @@ def fetch_mycomap():
     url = data.get('url', '').strip()
     include_ncbi = data.get('include_ncbi', True)
     include_local = data.get('include_local', True)
+    include_types, include_types_valid = coerce_bool(
+        data.get('include_types'), default=True
+    )
+    if not include_types_valid:
+        return jsonify({
+            "status": "error",
+            "error": "include_types must be a boolean.",
+        }), 422
     filter_conflicting_local_fasta, filter_conflicts_valid = coerce_bool(
         data.get('filter_conflicting_local_fasta'), default=False
     )
@@ -3222,6 +3334,7 @@ def fetch_mycomap():
             url,
             include_ncbi,
             include_local,
+            include_types=include_types,
             filter_conflicting_local_fasta=filter_conflicting_local_fasta,
             allow_identical_sequences_different_locations=(
                 allow_identical_sequences_different_locations
@@ -3290,8 +3403,9 @@ def start_mycomap_blast_refresh():
         return jsonify({"status": "error", "error": "rebuild_ncbi must be a boolean."}), 422
     include_ncbi, include_ncbi_valid = coerce_bool(data.get('include_ncbi'), default=True)
     include_local, include_local_valid = coerce_bool(data.get('include_local'), default=True)
-    if not include_ncbi_valid or not include_local_valid:
-        return jsonify({"status": "error", "error": "include_ncbi/include_local must be booleans."}), 422
+    include_types, include_types_valid = coerce_bool(data.get('include_types'), default=True)
+    if not include_ncbi_valid or not include_local_valid or not include_types_valid:
+        return jsonify({"status": "error", "error": "include_ncbi/include_local/include_types must be booleans."}), 422
     refresh_only, refresh_only_valid = coerce_bool(data.get('refresh_only'), default=False)
     if not refresh_only_valid:
         return jsonify({"status": "error", "error": "refresh_only must be a boolean."}), 422
@@ -3305,6 +3419,7 @@ def start_mycomap_blast_refresh():
             "ncbi_limit": data.get('ncbi_limit'),
             "include_ncbi": include_ncbi,
             "include_local": include_local,
+            "include_types": include_types,
             "refresh_only": refresh_only,
         })
         response = {"status": "success", "job_id": job_id}
@@ -3490,6 +3605,12 @@ def inaturalist_tree():
             "status": "error",
             "error": "thorough_tree must be a boolean.",
         }), 422
+    include_types, include_types_ok = coerce_bool(data.get('include_types'), default=True)
+    if not include_types_ok:
+        return jsonify({
+            "status": "error",
+            "error": "include_types must be a boolean.",
+        }), 422
     # The MycoMap.org sequence chosen in the preview when the observation has
     # no DNA field on iNaturalist and MycoMap.org holds several.
     org_sequence_id = data.get('mycomap_org_sequence_id')
@@ -3508,6 +3629,7 @@ def inaturalist_tree():
             result = create_job_from_inat_observation(
                 raw,
                 user=current_user,
+                include_types=include_types,
                 rebuild_ncbi_blast=rebuild_ncbi_blast,
                 recreate_existing_tree=recreate_existing_tree,
                 keep_existing_tree_url=keep_existing_tree_url,
@@ -3543,6 +3665,7 @@ def inaturalist_tree():
             raw,
             resolved_type=resolved_type,
             user=current_user,
+            include_types=include_types,
             mycomap_local_limit=local_limit,
             mycomap_ncbi_limit=ncbi_limit,
             public_base_url=request.url_root,
@@ -3633,6 +3756,12 @@ def inaturalist_tree_batch():
             "status": "error",
             "error": "thorough_tree must be a boolean.",
         }), 422
+    include_types, include_types_ok = coerce_bool(data.get('include_types'), default=True)
+    if not include_types_ok:
+        return jsonify({
+            "status": "error",
+            "error": "include_types must be a boolean.",
+        }), 422
     local_limit, local_limit_error = _mycomap_rerun_limit_from_request(data, "local")
     if local_limit_error:
         return jsonify({"status": "error", "error": local_limit_error}), 422
@@ -3657,6 +3786,7 @@ def inaturalist_tree_batch():
             raw,
             resolved_type=resolved_type,
             user=current_user,
+            include_types=include_types,
             mycomap_local_limit=local_limit,
             mycomap_ncbi_limit=ncbi_limit,
             public_base_url=request.url_root,
@@ -3903,11 +4033,18 @@ def mushroom_observer_tree():
             "status": "error",
             "error": "thorough_tree must be a boolean.",
         }), 422
+    include_types, include_types_ok = coerce_bool(data.get('include_types'), default=True)
+    if not include_types_ok:
+        return jsonify({
+            "status": "error",
+            "error": "include_types must be a boolean.",
+        }), 422
     try:
         result = create_tree_job(
             raw,
             data.get('sequence_id'),
             user=current_user,
+            include_types=include_types,
             rebuild_ncbi_blast=rebuild_ncbi,
             mycomap_local_limit=local_limit,
             mycomap_ncbi_limit=ncbi_limit,
@@ -3921,6 +4058,28 @@ def mushroom_observer_tree():
         return _server_error(exc, where="mushroom_observer_tree")
 
 
+
+
+def _cloned_mycomap_url(source_job_id):
+    """The MycoMap BLAST URL of the tree a submission was cloned from, or "".
+
+    Provenance only, so any failure is logged and never refuses the submission.
+    """
+    if not isinstance(source_job_id, str) or not validate_job_id(source_job_id):
+        return ""
+    try:
+        from app.services.mycomap_tree_lookup_service import (
+            ids_from_url, provenance_url, stored_mycomap_url,
+        )
+        source = Job.query.get(source_job_id)
+        if source is None or source.deleted_at is not None:
+            return ""
+        url, _ = stored_mycomap_url(source.id, provenance_url(source.metrics))
+        return url if any(ids_from_url(url)) else ""
+    except Exception:
+        db.session.rollback()
+        logger.exception("event=job.clone_source_lookup_failed source=%s", source_job_id)
+        return ""
 
 
 @bp.route('/job', methods=['POST'])
@@ -3965,7 +4124,8 @@ def create_job():
         "alignment_options": data.get("alignment_options", {}),
         "tree_method": tree_method,
         # Left unset when the caller omits it: the worker resolves the default
-        # per method (ModelFinder for IQ-TREE, Config.DEFAULT_ML_MODEL otherwise).
+        # per method (Config.default_tree_model: ModelFinder for IQ-TREE and
+        # MrBayes, Config.DEFAULT_ML_MODEL otherwise).
         "tree_model": data.get("tree_model") or None,
         "bootstrap": data.get("bootstrap", 1000), # Legacy field
         "mcmc_generations": data.get("mcmc_generations", Config.DEFAULT_MCMC_GENERATIONS),
@@ -4170,6 +4330,12 @@ def create_job():
     if count_error:
         note_request_failure("too_few_sequences")
         return jsonify({"status": "error", "error": count_error}), 400
+    # Alan 12/20/26 - "Skip alignment" on records of different lengths was
+    # accepted here and failed minutes later in the worker (jobs txvd, 2mfu).
+    prealigned_error = prealigned_input_error(job_params)
+    if prealigned_error:
+        note_request_failure("prealigned_unequal_lengths")
+        return jsonify({"status": "error", "error": prealigned_error}), 400
     job_id = generate_job_id()
     g.job_id = job_id
     job_record = Job(
@@ -4199,6 +4365,16 @@ def create_job():
         # defaults, so only the submission marker says which button ran it.
         # Read by /user/jobs to label the job "IQTREE THOROUGH".
         job_record.metrics["thorough_tree"] = True
+
+    # A clone resubmits only the sequences, so record which MycoMap BLAST they came
+    # from. Under a key of its own: "mycomap_blast_url", in job_params or metrics,
+    # marks this job's own MycoMap import, and the viewer and the NCBI follow-ups
+    # would fetch hits from it into a tree whose query may be another sequence.
+    if not job_params["mycomap_blast_url"]:
+        source_url = _cloned_mycomap_url(data.get("cloned_from_job_id"))
+        if source_url:
+            from app.services.mycomap_tree_lookup_service import CLONED_URL_KEY
+            job_record.metrics[CLONED_URL_KEY] = source_url
 
     if current_user.is_authenticated:
         job_record.user_id = current_user.id
@@ -4777,22 +4953,28 @@ def job_tip_records(job_id):
     try:
         import json  # module-level import is deliberately avoided in this file
         from app.services.tip_record_service import (
-            job_refs, resolve_tip_records, tip_refs_for_job,
+            check_mycomap_cards, job_refs, local_cards_for_job, resolve_tip_records,
+            tip_refs_for_job,
         )
         job_dir = Config.JOB_DIR / job_id
         input_info_path = job_dir / "input_info.json"
         sequence_metadata = []
+        blast_url = ""
         if validate_safe_file_path(input_info_path, job_dir) and input_info_path.exists():
             try:
                 with open(input_info_path, "r") as handle:
                     stored = json.load(handle)
                 if isinstance(stored, dict):
                     sequence_metadata = stored.get("sequence_metadata") or []
+                    blast_url = stored.get("mycomap_blast_url") or ""
             except (OSError, ValueError):
                 sequence_metadata = []
         mapping = tip_refs_for_job(job_dir, sequence_metadata)
-        result = resolve_tip_records(job_id, job_refs(mapping.get("names") or {}))
-        response = jsonify({"status": "ok", "names": mapping.get("names") or {}, **result})
+        names = mapping.get("names") or {}
+        result = resolve_tip_records(job_id, job_refs(names))
+        check_mycomap_cards(job_dir, names, result["records"])
+        local = local_cards_for_job(job_dir, sequence_metadata, names, blast_url)
+        response = jsonify({"status": "ok", "names": names, "local": local, **result})
         response.headers["Cache-Control"] = "no-store"
         return response
     except Exception as e:
@@ -5552,7 +5734,9 @@ def get_job_pipeline_params(job_id):
             with open(metadata_path, "r") as f:
                 metadata = _json.load(f) or {}
             selected_model = metadata.get("model_selected")
-            model_selector = metadata.get("model_selector")
+            # After a NaN rerun the selector chose the model that failed, not this one.
+            if not metadata.get("mrbayes_rate_fallback"):
+                model_selector = metadata.get("model_selector")
         except (OSError, ValueError):
             pass
 
@@ -5792,7 +5976,10 @@ def recompute_tree_job(job_id):
             outgroup_changed = "outgroup" in overrides and recompute_outgroup_changed(
                 job_dir, overrides.get("outgroup"), params_dict.get("outgroup")
             )
+            new_model = recompute_tree_model(params_dict.get("tree_method"), overrides)
             params_dict.update(overrides)
+            if new_model:
+                params_dict["tree_model"] = new_model
         else:
             outgroup_changed = False
         # A value the caller actually supplied -- or an IQ-TREE configuration

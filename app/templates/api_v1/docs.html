@@ -1,6 +1,7 @@
 {% extends "base_modern.html" %}
 
 {% block title %}Dikarya - API Docs{% endblock %}
+{% block description %}Reference for the Dikarya v1 API: submit DNA sequences, build phylogenetic trees and download the results programmatically with a personal access token.{% endblock %}
 
 {% block head %}
 <link rel="stylesheet" href="{{ url_for('static', filename='vendor/swagger-ui.css') }}">
@@ -295,7 +296,7 @@
                     <i class="fas fa-book text-journal-gold mr-3"></i>Dikarya API v1
                 </h2>
                 <p class="text-sm text-gray-600 dark:text-gray-300 mt-1">
-                    Programmatic access for scripts and tools. All endpoints require a bearer token.
+                    Programmatic access for scripts and tools. Endpoints require a bearer token unless marked otherwise.
                 </p>
                 <p class="text-sm text-gray-600 dark:text-gray-300 mt-1">
                     Source code:
@@ -552,6 +553,26 @@ print(tree_response.text)</code></pre>
                 that every result must match, with <code class="font-mono">digits_off</code> defaulting to 1 and a
                 10,000-variation ceiling enforced before searching. Sending both <code class="font-mono">mode</code>
                 and clue fields is an HTTP 422.
+            </p>
+        </div>
+    </div>
+
+    <div class="bg-white dark:bg-journal-panel rounded-xl shadow-lg overflow-hidden transition-colors">
+        <div class="bg-journal-dark px-5 py-3 border-b border-journal-green">
+            <h3 class="text-white font-semibold flex items-center">
+                <i class="fas fa-link text-journal-gold mr-2"></i>Trees built from a MycoMap BLAST
+            </h3>
+        </div>
+        <div class="p-5 space-y-3 text-sm text-gray-700 dark:text-gray-200">
+            <p>
+                <code class="font-mono">GET /api/v1/mycomap/trees</code> lists the finished trees built from a MycoMap BLAST.
+                No token is needed. Give <code class="font-mono">blast_id</code>, <code class="font-mono">sequence_id</code> or both.
+            </p>
+            <pre class="bg-gray-100 dark:bg-journal-dark text-journal-dark dark:text-journal-cream text-xs p-3 rounded overflow-x-auto"><code>curl -sS 'https://dikarya.us/api/v1/mycomap/trees?blast_id=787547'</code></pre>
+            <p class="text-xs text-gray-500 dark:text-gray-400">
+                The newest 20 trees are returned and <code class="font-mono">meta.total</code> counts them all; no match is an
+                empty list. A BLAST number and a sequence number are different things, so a tree saved with a
+                MycoMap sequence link is found only by <code class="font-mono">sequence_id</code>.
             </p>
         </div>
     </div>

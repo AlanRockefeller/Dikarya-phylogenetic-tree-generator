@@ -900,6 +900,17 @@
                             The tree job queues immediately and resumes as soon as MycoMap finishes the NCBI rebuild (usually a few minutes), without blocking other tree jobs.
                         </p>
                     </div>
+                    <div class="sm:col-span-2">
+                        <label class="inline-flex items-center space-x-2 cursor-pointer"
+                               title="Add type sequences about as close to yours as the other BLAST hits, one per type specimen. Matches over the conserved 5.8S region alone are left out.">
+                            <input type="checkbox" id="inaturalist_include_types" checked
+                                   class="w-4 h-4 text-journal-gold bg-gray-100 border-gray-300 rounded focus:ring-journal-gold dark:bg-journal-dark dark:border-gray-600">
+                            <span class="font-medium">Include Type Sequences</span>
+                        </label>
+                        <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+                            Adds type sequences from MycoMap's Types database that are about as close as the other BLAST hits, one per specimen.
+                        </p>
+                    </div>
                 </div>
 
                 <!-- Alan 12/14/26 - Thorough Tree sits beside One-Click Tree for a single
@@ -997,6 +1008,12 @@
                         <input type="checkbox" id="mycomap_local" checked class="w-4 h-4 text-journal-gold bg-gray-100 border-gray-300 rounded
                                       focus:ring-journal-gold dark:bg-journal-dark dark:border-gray-600">
                         <span class="text-sm text-gray-700 dark:text-gray-200">Local Results</span>
+                    </label>
+                    <label class="flex items-center space-x-2 cursor-pointer"
+                           title="Add type sequences about as close to yours as the other BLAST hits, one per type specimen. Matches over the conserved 5.8S region alone are left out.">
+                        <input type="checkbox" id="mycomap_types" checked class="w-4 h-4 text-journal-gold bg-gray-100 border-gray-300 rounded
+                                      focus:ring-journal-gold dark:bg-journal-dark dark:border-gray-600">
+                        <span class="text-sm text-gray-700 dark:text-gray-200">Include Type Sequences</span>
                     </label>
                     <label class="flex items-center space-x-2 cursor-pointer">
                         <input type="checkbox" id="mycomap_dedup" checked class="w-4 h-4 text-journal-gold bg-gray-100 border-gray-300 rounded
@@ -1329,6 +1346,19 @@
                     </div>
                 </div>
 
+                <div id="mycomap_blast_types_option">
+                    <label class="inline-flex items-center space-x-2 cursor-pointer"
+                           title="Add type sequences about as close to yours as the other BLAST hits, one per type specimen. Matches over the conserved 5.8S region alone are left out.">
+                        <input type="checkbox" id="mycomap_blast_include_types" checked
+                               class="w-4 h-4 text-journal-gold bg-gray-100 border-gray-300 rounded
+                                      focus:ring-journal-gold dark:bg-journal-dark dark:border-gray-600">
+                        <span class="text-sm font-medium text-gray-700 dark:text-gray-200">Include Type Sequences</span>
+                    </label>
+                    <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+                        Adds type sequences from MycoMap's Types database that are about as close as the other BLAST hits, one per specimen.
+                    </p>
+                </div>
+
                 <button id="mycomap_blast_btn" type="button" data-active-style="outline" class="btn w-full" disabled>
                     <i class="fas fa-dna mr-2"></i> MycoMap BLAST
                 </button>
@@ -1392,6 +1422,17 @@
                                    class="w-full px-3 py-2 border border-gray-300 dark:border-journal-dark rounded-lg bg-white dark:bg-journal-dark text-gray-900 dark:text-gray-100 focus:ring-2 focus:ring-journal-gold focus:border-transparent">
                             <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
                                 New searches include NCBI automatically; this refreshes a reused search.
+                            </p>
+                        </div>
+                        <div class="sm:col-span-2">
+                            <label class="inline-flex items-center space-x-2 cursor-pointer"
+                                   title="Add type sequences about as close to yours as the other BLAST hits, one per type specimen. Matches over the conserved 5.8S region alone are left out.">
+                                <input type="checkbox" id="mushroom_observer_include_types" checked
+                                       class="w-4 h-4 text-journal-gold bg-gray-100 border-gray-300 rounded focus:ring-journal-gold dark:bg-journal-dark dark:border-gray-600">
+                                <span class="font-medium">Include Type Sequences</span>
+                            </label>
+                            <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+                                Adds type sequences from MycoMap's Types database that are about as close as the other BLAST hits, one per specimen.
                             </p>
                         </div>
                     </div>
@@ -1734,6 +1775,59 @@
                     <option value="custom">Custom...</option>
                 </select>
 
+                <!-- MrBayes Dropdown (Hidden initially). ModelFinder (MFP, the
+                     default; _run_mrbayes_modelfinder), nst=mixed, then exactly
+                     the fixed models _mrbayes_lset_from_model() in
+                     tree_builder_service.py can run: nst 1/2/6, base frequencies
+                     estimated or fixed equal, each with or without +I and +G. No
+                     "Custom..." on purpose: any other name only collapses onto
+                     one of these. -->
+                <select id="mrbayes_model_select" class="w-full px-4 py-3 border border-gray-300 dark:border-journal-dark rounded-lg
+                               bg-white dark:bg-journal-dark text-gray-900 dark:text-gray-100
+                               focus:ring-2 focus:ring-journal-gold focus:border-transparent hidden">
+                    <optgroup label="Automatic">
+                        <option value="MFP" selected>ModelFinder — pick the best-fitting model by BIC (recommended)</option>
+                        <option value="Mixed+I+G">Average over all models (nst=mixed) +I+G</option>
+                        <option value="Mixed+G">Average over all models (nst=mixed) +G</option>
+                    </optgroup>
+                    <optgroup label="GTR: six substitution rates, estimated base frequencies (nst=6)">
+                        <option value="GTR+I+G">GTR+I+G</option>
+                        <option value="GTR+G">GTR+G</option>
+                        <option value="GTR+I">GTR+I</option>
+                        <option value="GTR">GTR</option>
+                    </optgroup>
+                    <optgroup label="SYM: six substitution rates, equal base frequencies (nst=6)">
+                        <option value="SYM+I+G">SYM+I+G</option>
+                        <option value="SYM+G">SYM+G</option>
+                        <option value="SYM+I">SYM+I</option>
+                        <option value="SYM">SYM</option>
+                    </optgroup>
+                    <optgroup label="HKY: transition/transversion ratio, estimated base frequencies (nst=2)">
+                        <option value="HKY+I+G">HKY+I+G</option>
+                        <option value="HKY+G">HKY+G</option>
+                        <option value="HKY+I">HKY+I</option>
+                        <option value="HKY">HKY</option>
+                    </optgroup>
+                    <optgroup label="K80 (K2P): transition/transversion ratio, equal base frequencies (nst=2)">
+                        <option value="K80+I+G">K80+I+G</option>
+                        <option value="K80+G">K80+G</option>
+                        <option value="K80+I">K80+I</option>
+                        <option value="K80">K80</option>
+                    </optgroup>
+                    <optgroup label="F81: one substitution rate, estimated base frequencies (nst=1)">
+                        <option value="F81+I+G">F81+I+G</option>
+                        <option value="F81+G">F81+G</option>
+                        <option value="F81+I">F81+I</option>
+                        <option value="F81">F81</option>
+                    </optgroup>
+                    <optgroup label="JC: one substitution rate, equal base frequencies (nst=1)">
+                        <option value="JC+I+G">JC+I+G</option>
+                        <option value="JC+G">JC+G</option>
+                        <option value="JC+I">JC+I</option>
+                        <option value="JC">JC</option>
+                    </optgroup>
+                </select>
+
                 <p class="text-xs text-gray-500 dark:text-gray-400 mt-1" id="model_help_text">
                     E.g., GTR+G, JC69, HKY.
                 </p>
@@ -1742,6 +1836,16 @@
                     models and infers the tree with whichever fits best by BIC. It usually adds only
                     seconds to a run this size, and the model it chose is reported with the finished
                     tree. Pick a specific model instead if you need to match a published analysis.
+                </p>
+                <p class="text-xs text-gray-500 dark:text-gray-400 mt-1 hidden" id="mrbayes_model_help_text">
+                    <strong>ModelFinder</strong> first tests the models MrBayes can run (the fixed ones
+                    listed below) and MrBayes then uses whichever fits best by BIC. It usually adds only
+                    seconds, and the chosen model is reported with the finished tree.
+                    <strong>nst=mixed</strong> instead lets MrBayes move between all 203 time-reversible
+                    substitution models during the run and averages the tree over them, so model
+                    uncertainty is part of the posterior; expect it to need more generations to converge.
+                    <span class="font-mono">+G</span> adds gamma-distributed rate variation across sites
+                    and <span class="font-mono">+I</span> a proportion of invariant sites.
                 </p>
             </div>
         </div>
@@ -3064,8 +3168,35 @@
             ids.push(incomingId);
         }
 
-        const takeover = isTypeSequenceId(incomingId) && !isTypeSequenceId(existingPrimaryId);
+        const incomingIsType = isTypeSequenceId(incomingId) || Boolean(incoming.mycomap_type_status);
+        const existingIsType = isTypeSequenceId(existingPrimaryId) || Boolean(existing.mycomap_type_status);
+        const takeover = incomingIsType && !existingIsType;
         const base = takeover ? Object.assign({}, incoming) : existing;
+        const other = takeover ? existing : incoming;
+        // Alan 12/23/26 - A type taking over a queued record keeps what only that record
+        // knew: above all blast_query, without which the tree lost its sequence of interest.
+        // Not what identifies or measured the other record; the label and merged_ids below
+        // carry its accession, and the metrics follow the sequence they were measured on.
+        if (takeover) {
+            const ownFields = new Set([
+                'name', 'sequence', 'hit_source', 'accession', 'internal_id', 'occurrence',
+                'display_label', 'raw_fasta_header', 'raw_ncbi_description', 'raw_mycomap_taxon',
+                'mycomap_header_format', 'mycomap_record_id', 'mycomap_dataset', 'mycomap_sequence_id',
+                'identity', 'query_cover', 'subject_cover', 'blast_metrics_available'
+            ]);
+            const isBlank = value => value === undefined || value === null || value === '';
+            Object.keys(existing).forEach(field => {
+                if (!ownFields.has(field) && isBlank(base[field]) && !isBlank(existing[field])) {
+                    base[field] = existing[field];
+                }
+            });
+        }
+        if (!base.mycomap_type_status && other.mycomap_type_status) {
+            base.mycomap_type_status = other.mycomap_type_status;
+            if (!base.mycomap_type_material && other.mycomap_type_material) {
+                base.mycomap_type_material = other.mycomap_type_material;
+            }
+        }
         const primaryId = takeover ? incomingId : existingPrimaryId;
         const primaryName = takeover
             ? String(incoming.name || '')
@@ -3838,6 +3969,8 @@
             if (source === 'mycomap_blast') {
                 const scope = document.getElementById('mycomap_blast_max_sequences_scope');
                 if (scope) scope.textContent = projectSearch ? 'all selected projects' : 'each source';
+                const typesOpt = document.getElementById('mycomap_blast_types_option');
+                if (typesOpt) typesOpt.classList.toggle('hidden', projectSearch);
             }
             const available = source !== 'mycomap_blast' || mycomapSearchAvailable || projectSearch;
             config.button.disabled = blastRunning || !isValid || !available;
@@ -3895,6 +4028,10 @@
             const csrfToken = document.querySelector('meta[name="csrf-token"]').getAttribute('content');
             const body = { query, min_identity: minIdentity, max_sequences: maxSequences };
             if (projects.length) body.projects = projects;
+            else if (source === 'mycomap_blast') {
+                const includeTypesEl = document.getElementById('mycomap_blast_include_types');
+                body.include_types = Boolean(!includeTypesEl || includeTypesEl.checked);
+            }
             if (typeOnly) body.type_material_only = true;
             const resp = await fetchInBackground(projects.length ? '/api/mycomap/project-blast' : config.endpoint, {
                 method: 'POST',
@@ -3974,7 +4111,8 @@
                 // finished the NCBI half, the local hits are in the queue now and the NCBI
                 // ones are added when they arrive.
                 if (data.ncbi_pending && data.ncbi_result_id) {
-                    collectMycomapNcbiHits(data.ncbi_result_id, minIdentity, maxSequences, added);
+                    collectMycomapNcbiHits(data.ncbi_result_id, minIdentity, maxSequences, added,
+                        Boolean(data.types_deferred));
                 }
             }
 
@@ -4144,7 +4282,9 @@
     let mycomapNcbiCollection = 0;
     // The collection still waiting, if any, so a newer search can say it replaced it.
     let mycomapNcbiPendingCollection = 0;
-    async function collectMycomapNcbiHits(resultId, minIdentity, maxSequences, localAdded) {
+    // Alan 12/23/26 - typesDeferred: the first response had no hits to choose type sequences
+    // by, so they come with the NCBI half. Otherwise it brought them already.
+    async function collectMycomapNcbiHits(resultId, minIdentity, maxSequences, localAdded, typesDeferred = false) {
         const superseded = mycomapNcbiPendingCollection === mycomapNcbiCollection
             && mycomapNcbiPendingCollection !== 0;
         const collection = ++mycomapNcbiCollection;
@@ -4167,7 +4307,8 @@
                         method: 'POST',
                         headers: {'Content-Type': 'application/json', 'X-CSRFToken': csrfToken},
                         body: JSON.stringify({ncbi_result_id: resultId, min_identity: minIdentity,
-                                              max_sequences: maxSequences})
+                                              max_sequences: maxSequences,
+                                              ...(typesDeferred ? {include_types: true} : {})})
                     });
                     data = await resp.json();
                 } catch (_) {
@@ -4469,6 +4610,14 @@
             return;
         }
 
+        // Alan 12/20/26 - A file the server cannot accept is refused before it is read
+        // into memory and uploaded (see fastaTooLargeMessage).
+        if (file.size > MAX_REQUEST_BYTES) {
+            showStatus(fastaTooLargeMessage(file.size), 'error', 15000);
+            e.target.value = '';
+            return;
+        }
+
         try {
             const text = await file.text();
             if (generation !== uploadFastaGeneration) return;
@@ -4496,7 +4645,10 @@
             addBtn.classList.remove('hidden');
         } catch (err) {
             if (generation !== uploadFastaGeneration) return;
-            showStatus('Error reading file: ' + err.message, 'error');
+            // Alan 12/20/26 - An answer from the FASTA check (too large, rate limited,
+            // server error) is not a problem reading the file; show it as it is.
+            showStatus(err.httpStatus ? err.message : 'Error reading file: ' + err.message, 'error',
+                err.httpStatus === 413 ? 15000 : 5000);
             addBtn.classList.add('hidden');
         }
     });
@@ -4580,18 +4732,47 @@
     // shared with submission validation so browser and worker symbols agree.
     let fastaRepairProposal = null;
 
+    // Alan 12/20/26 - The server refuses any request body over MAX_CONTENT_LENGTH
+    // (Flask's 413). Say so before reading or sending a file that cannot fit.
+    const MAX_REQUEST_BYTES = {{ (config.get('MAX_CONTENT_LENGTH') or 16777216) | int }};
+    function fastaTooLargeMessage(bytes) {
+        const mb = value => (value / (1024 * 1024)).toFixed(1).replace(/\.0$/, '');
+        return `This is too large to add (${mb(bytes)} MB; the limit is ${mb(MAX_REQUEST_BYTES)} MB). `
+            + 'Dikarya builds trees from barcode markers such as ITS, LSU or RPB2, '
+            + 'not from genomes or raw read sets. '
+            + 'Use a smaller FASTA file or a representative subset.';
+    }
+
     async function checkFastaText(text, source, filename = '') {
         const controller = new AbortController();
         const timeout = setTimeout(() => controller.abort(), 30000);
         try {
+            const body = JSON.stringify({ sequence: text, source, filename });
+            // Refused here rather than uploaded and bounced: a 66 MB body takes minutes
+            // on a slow link only to be answered 413. The length in characters is a
+            // lower bound on the bytes sent, so this never refuses what would fit.
+            if (body.length > MAX_REQUEST_BYTES) {
+                const tooLarge = new Error(fastaTooLargeMessage(body.length));
+                tooLarge.httpStatus = 413;   // what the server would have answered
+                throw tooLarge;
+            }
             const response = await fetch('/api/fasta/check', {
                 method: 'POST', signal: controller.signal,
                 headers: { 'Content-Type': 'application/json',
                     'X-CSRFToken': document.querySelector('meta[name="csrf-token"]').getAttribute('content') },
-                body: JSON.stringify({ sequence: text, source, filename }),
+                body,
             });
-            const data = await response.json();
-            if (!response.ok) throw httpError(response, data.error || 'Unable to check FASTA');
+            // Alan 12/20/26 - An error answer is not always JSON (a proxy's 502 page, an
+            // older server's plain-text 413), and response.json() then threw "Unexpected
+            // token 'R', "Request en"... is not valid JSON", which is what the user was shown.
+            let data = null;
+            try { data = await response.json(); } catch (parseError) { data = null; }
+            if (!response.ok) {
+                throw httpError(response, data?.error || (response.status === 413
+                    ? fastaTooLargeMessage(body.length)
+                    : `Unable to check FASTA (the server answered ${response.status}). Try again in a moment.`));
+            }
+            if (!data) throw httpError(response, 'Unable to check FASTA: the server sent an unreadable answer. Try again in a moment.');
             return data;
         } finally { clearTimeout(timeout); }
     }
@@ -4730,6 +4911,7 @@
     const mycomapUrlInput = document.getElementById('mycomap_url');
     const mycomapNcbiCheckbox = document.getElementById('mycomap_ncbi');
     const mycomapLocalCheckbox = document.getElementById('mycomap_local');
+    const mycomapTypesCheckbox = document.getElementById('mycomap_types');
     const mycomapDedupCheckbox = document.getElementById('mycomap_dedup');
     // Alan 7/10/26 - Wire the opt-in local FASTA safeguard and its location exception into the import controls.
     const mycomapFilterConflictingLocalCheckbox = document.getElementById('mycomap_filter_conflicting_local');
@@ -4751,6 +4933,11 @@
         // schedule an NCBI follow-up against it).
         return sequenceQueue.some(seq => seq && seq.source === 'mycomap' && !seq.mycomap_project)
             ? lastMycomapBlastUrl : '';
+    }
+    // Alan 12/24/26 - While sequences from a cloned tree are queued, name that tree
+    // so the server can record the MycoMap BLAST they came from.
+    function getClonedFromJobIdForPayload() {
+        return sequenceQueue.find(seq => seq && seq.cloned_from_job_id)?.cloned_from_job_id || '';
     }
     function getInaturalistSourceUrlForPayload() {
         const urls = [...new Set(sequenceQueue
@@ -5395,6 +5582,7 @@
         }
         const includeNcbi = mycomapNcbiCheckbox.checked;
         const includeLocal = mycomapLocalCheckbox.checked;
+        const includeTypes = Boolean(!mycomapTypesCheckbox || mycomapTypesCheckbox.checked);
 
         if (!url) {
             showStatus('Please enter a Mycomap URL.', 'error');
@@ -5429,8 +5617,8 @@
             return false;
         }
 
-        if (!includeNcbi && !includeLocal) {
-            showStatus('Please select at least one result type (NCBI or Local).', 'error');
+        if (!includeNcbi && !includeLocal && !includeTypes) {
+            showStatus('Please select at least one result type (NCBI, Local, or Type Sequences).', 'error');
             return false;
         }
 
@@ -5474,6 +5662,7 @@
                     url: importUrl,
                     include_ncbi: includeNcbi,
                     include_local: includeLocal,
+                    include_types: includeTypes,
                     // Alan 7/10/26 - Send the opt-in local FASTA filter policy with each MycoMap import.
                     filter_conflicting_local_fasta: Boolean(mycomapFilterConflictingLocalCheckbox?.checked),
                     allow_identical_sequences_different_locations: Boolean(mycomapAllowIdenticalLocationsCheckbox?.checked)
@@ -5609,6 +5798,7 @@
             // replicate count would only persist one that never ran.
             import_filter_details: getImportFilterDetailsForPayload(),
             mycomap_blast_url: getMycomapBlastUrlForPayload(),
+            cloned_from_job_id: getClonedFromJobIdForPayload(),
             inat_source_url: getInaturalistSourceUrlForPayload()
         };
 
@@ -5660,6 +5850,7 @@
     const inaturalistThoroughTreeBtn = document.getElementById('inaturalist_thorough_tree_btn');
     // Alan 7/10/26 - Let single-observation one-click trees control the queued local MycoMap BLAST size.
     const inaturalistTreeOptions = document.getElementById('inaturalist_tree_options');
+    const inaturalistIncludeTypesCheckbox = document.getElementById('inaturalist_include_types');
     const inaturalistRebuildNcbiCheckbox = document.getElementById('inaturalist_rebuild_ncbi');
     // Alan 8/31/26 - Hide the rebuild choice when the tree job will run a new Mycomap BLAST regardless.
     const inaturalistRebuildNcbiOption = document.getElementById('inaturalist_rebuild_ncbi_option');
@@ -6048,6 +6239,7 @@
         if (inaturalistTreeBtn) inaturalistTreeBtn.classList.add('hidden');
         // Alan 7/3/26 - Keep the MycoMap BLAST controls reset with the iNat tree action.
         if (inaturalistTreeOptions) inaturalistTreeOptions.classList.add('hidden');
+        if (inaturalistIncludeTypesCheckbox) inaturalistIncludeTypesCheckbox.checked = true;
         if (inaturalistRebuildNcbiCheckbox) inaturalistRebuildNcbiCheckbox.checked = false;
         setInaturalistRebuildNcbiVisible(true);
         if (inaturalistLocalLimitInput) inaturalistLocalLimitInput.value = '50';
@@ -6485,7 +6677,8 @@
                         local_limit: localLimit,
                         ncbi_limit: ncbiLimit,
                         include_ncbi: true,
-                        include_local: true
+                        include_local: true,
+                        include_types: Boolean(!inaturalistIncludeTypesCheckbox || inaturalistIncludeTypesCheckbox.checked)
                     })
                 });
                 const startData = await startResp.json();
@@ -6731,10 +6924,12 @@
                     .getAttribute('content');
                 const isBatch = preview && (preview.type === 'user' || preview.type === 'project');
                 const endpoint = isBatch ? '/api/inaturalist/tree/batch' : '/api/inaturalist/tree';
+                const includeTypes = Boolean(!inaturalistIncludeTypesCheckbox || inaturalistIncludeTypesCheckbox.checked);
                 const payload = isBatch
-                    ? { input, resolved_type: currentInaturalistTreeResolvedType || preview.type }
+                    ? { input, resolved_type: currentInaturalistTreeResolvedType || preview.type, include_types: includeTypes }
                     : {
                         observation: input,
+                        include_types: includeTypes,
                         rebuild_ncbi_blast: Boolean(rebuildNcbiBlast),
                         recreate_existing_tree: recreateExistingTree,
                         keep_existing_tree_url: keepExistingTreeUrl,
@@ -6826,6 +7021,7 @@
     const mushroomObserverLocalLimit = document.getElementById('mushroom_observer_local_limit');
     const mushroomObserverNcbiLimit = document.getElementById('mushroom_observer_ncbi_limit');
     const mushroomObserverRebuildNcbi = document.getElementById('mushroom_observer_rebuild_ncbi');
+    const mushroomObserverIncludeTypes = document.getElementById('mushroom_observer_include_types');
 
     let currentMushroomObserverResult = null;
     let currentMushroomObserverInput = '';
@@ -7149,6 +7345,7 @@
                 body: JSON.stringify({
                     observation: currentMushroomObserverInput,
                     sequence_id: selected.id,
+                    include_types: Boolean(!mushroomObserverIncludeTypes || mushroomObserverIncludeTypes.checked),
                     rebuild_ncbi_blast: Boolean(mushroomObserverRebuildNcbi.checked),
                     mycomap_local_limit: Math.max(1, Math.min(500, parseInt(mushroomObserverLocalLimit.value, 10) || 50)),
                     mycomap_ncbi_limit: Math.max(1, Math.min(500, parseInt(mushroomObserverNcbiLimit.value, 10) || 100)),
@@ -7243,6 +7440,7 @@
             // replicate count would only persist one that never ran.
             import_filter_details: getImportFilterDetailsForPayload(),
             mycomap_blast_url: getMycomapBlastUrlForPayload(),
+            cloned_from_job_id: getClonedFromJobIdForPayload(),
             inat_source_url: getInaturalistSourceUrlForPayload()
         };
 
@@ -7319,6 +7517,7 @@
             outgroup: outgroupForPayload(),
             import_filter_details: getImportFilterDetailsForPayload(),
             mycomap_blast_url: getMycomapBlastUrlForPayload(),
+            cloned_from_job_id: getClonedFromJobIdForPayload(),
             inat_source_url: getInaturalistSourceUrlForPayload()
         };
 
@@ -7483,6 +7682,7 @@
     const raxmlPresetContainer = document.getElementById('raxml_preset_container');
     const raxmlModelSelect = document.getElementById('raxml_model_select');
     const iqtreeModelSelect = document.getElementById('iqtree_model_select');
+    const mrbayesModelSelect = document.getElementById('mrbayes_model_select');
     const treeModelText = document.getElementById('tree_model');
     const outgroupContainer = document.getElementById('outgroup_container');
     const standardBootstrapOptions = document.getElementById('standard_bootstrap_options');
@@ -7521,7 +7721,11 @@
             const generationsLabel = stopEarly
                 ? `up to ${generations.toLocaleString('en-US')} generations, stop early at convergence criterion`
                 : `${generations.toLocaleString('en-US')} generations`;
-            advancedCurrentSummary.textContent = `Currently: ${alignment} + ${treeMethod}, ${terminalTrim}, ${generationsLabel}, ${runs} runs, ${chains} chains/run, ${burnin}% burn-in.`;
+            const mbModelValue = mrbayesModelSelect?.value || 'MFP';
+            const mbModel = mbModelValue === 'MFP' ? 'ModelFinder'
+                : mbModelValue.startsWith('Mixed') ? `nst=mixed${mbModelValue.slice('Mixed'.length)}`
+                : mbModelValue;
+            advancedCurrentSummary.textContent = `Currently: ${alignment} + ${treeMethod}, ${mbModel}, ${terminalTrim}, ${generationsLabel}, ${runs} runs, ${chains} chains/run, ${burnin}% burn-in.`;
         } else if (treeMethodSelect.value === 'iqtree') {
             const alrt = parseInt(document.getElementById('alrt_replicates')?.value, 10) || 0;
             const support = alrt > 0
@@ -7608,21 +7812,27 @@
         raxmlAdvancedOptions.classList.add('hidden');
 
         // Model Input Logic
-        // RAxML and IQ-TREE each get their own curated dropdown; every other
-        // method falls back to the free-text box.
+        // RAxML, IQ-TREE and MrBayes each get their own curated dropdown; every
+        // other method falls back to the free-text box.
         const modelHelpText = document.getElementById('model_help_text');
         const iqtreeModelHelpText = document.getElementById('iqtree_model_help_text');
+        const mrbayesModelHelpText = document.getElementById('mrbayes_model_help_text');
         raxmlModelSelect.classList.add('hidden');
         iqtreeModelSelect?.classList.add('hidden');
+        mrbayesModelSelect?.classList.add('hidden');
         treeModelText.classList.add('hidden');
         modelHelpText.classList.add('hidden');
         iqtreeModelHelpText?.classList.add('hidden');
+        mrbayesModelHelpText?.classList.add('hidden');
 
         if (method === 'raxml') {
             raxmlModelSelect.classList.remove('hidden');
         } else if (method === 'iqtree') {
             iqtreeModelSelect?.classList.remove('hidden');
             iqtreeModelHelpText?.classList.remove('hidden');
+        } else if (method === 'mrbayes') {
+            mrbayesModelSelect?.classList.remove('hidden');
+            mrbayesModelHelpText?.classList.remove('hidden');
         } else {
             treeModelText.classList.remove('hidden');
             modelHelpText.classList.remove('hidden');
@@ -7704,7 +7914,7 @@
         refreshAdvancedSummary();
     });
     ['alignment_method', 'trimming_method', 'trim_terminal_overhangs', 'fix_orientation', 'its_region', 'its_min_length',
-        'tree_model', 'bootstrap', 'outgroup_select',
+        'tree_model', 'mrbayes_model_select', 'bootstrap', 'outgroup_select',
         'enable_bootstrap', 'bootstrap_preset', 'bootstrap_cap_custom', 'bootstrap_cutoff',
         'mb_gen', 'mb_runs', 'mb_chains', 'mb_burnin', 'mb_stop_early'].forEach(id => {
         document.getElementById(id)?.addEventListener('input', refreshAdvancedSummary);
@@ -7815,7 +8025,20 @@
         refreshAdvancedSummary();
     });
 
-    /** Select a model in an IQ-TREE/RAxML dropdown, adding it if it isn't a listed preset. */
+    /** Select a model in the MrBayes dropdown. Names are matched without regard to
+     *  case (a stored "gtr+g" is the listed GTR+G); anything else a job was given
+     *  as free text before the dropdown existed is kept as a "(Custom)" entry, so
+     *  a rebuild sends exactly what the job asked for. A job that stored no model
+     *  ran the server default, Config.DEFAULT_MRBAYES_MODEL (ModelFinder). */
+    function selectMrBayesModel(model) {
+        if (!mrbayesModelSelect) return;
+        const wanted = String(model || '').trim() || 'MFP';
+        const listed = Array.from(mrbayesModelSelect.options)
+            .find(opt => opt.value.toUpperCase() === wanted.toUpperCase());
+        selectModelOption(mrbayesModelSelect, listed ? listed.value : wanted);
+    }
+
+    /** Select a model in an IQ-TREE/RAxML/MrBayes dropdown, adding it if it isn't a listed preset. */
     function selectModelOption(selectEl, model) {
         if (!selectEl || !model) return;
         const exists = Array.from(selectEl.options).some(opt => opt.value === model);
@@ -8046,6 +8269,8 @@
         } else if (treeMethodSelect.value === 'iqtree') {
             // "MFP" hands model choice to ModelFinder; anything else is a fixed model.
             model = iqtreeModelSelect?.value || 'MFP';
+        } else if (treeMethodSelect.value === 'mrbayes') {
+            model = mrbayesModelSelect?.value || 'MFP';
         }
 
         const isRaxml = treeMethodSelect.value === 'raxml';
@@ -8098,6 +8323,7 @@
             outgroup: outgroupForPayload(),
             import_filter_details: getImportFilterDetailsForPayload(),
             mycomap_blast_url: getMycomapBlastUrlForPayload(),
+            cloned_from_job_id: getClonedFromJobIdForPayload(),
             inat_source_url: getInaturalistSourceUrlForPayload()
         };
 
@@ -8266,6 +8492,8 @@
                 // Alan 11/9/26 - Carry a curator record's MycoMap ID and dataset so the viewer can show where it came from.
                 mycomap_record_id: seq.mycomap_record_id || '',
                 mycomap_dataset: seq.mycomap_dataset || '',
+                ...(seq.mycomap_type_status ? {mycomap_type_status: seq.mycomap_type_status} : {}),
+                ...(seq.mycomap_type_material ? {mycomap_type_material: seq.mycomap_type_material} : {}),
                 locus: seq.locus || '',
                 query_cover: seq.query_cover ?? null,
                 subject_cover: seq.subject_cover ?? null,
@@ -8317,6 +8545,7 @@
 
                 const sequences = parseFasta(text);
                 if (sequences.length === 0) throw new Error("No valid sequences found in source job.");
+                sequences.forEach(seq => { seq.cloned_from_job_id = CLONE_JOB_ID; });
 
                 const added = addSequences(sequences);
                 showStatus(`Loaded ${added} sequences from Job ${CLONE_JOB_ID}. You can now run a new analysis.`, 'success');
@@ -8406,6 +8635,8 @@
             selectModelOption(raxmlModelSelect, p.moose_enabled ? 'AUTO' : p.tree_model);
         } else if (method === 'iqtree') {
             selectModelOption(iqtreeModelSelect, p.tree_model || 'MFP');
+        } else if (method === 'mrbayes') {
+            selectMrBayesModel(p.tree_model);
         } else {
             setFieldValue('tree_model', p.tree_model);
         }
@@ -8503,6 +8734,8 @@
             model = raxmlModelSelect.value;
         } else if (method === 'iqtree') {
             model = iqtreeModelSelect?.value || 'MFP';
+        } else if (method === 'mrbayes') {
+            model = mrbayesModelSelect?.value || 'MFP';
         }
         const isRaxml = method === 'raxml';
 

@@ -524,7 +524,22 @@ def type_specimens_for_job(job_dir: Path, sequence_metadata: Any = None) -> Dict
     for header in headers:
         metadata = metadata_by_name.get(header) or {}
         acc = accession_root(record_accession(header, metadata))
+        raw_mm_type_status = " ".join(str(metadata.get("mycomap_type_status") or "").split())
+        mm_type_status = (classify_type_material(raw_mm_type_status) or "type") if raw_mm_type_status else ""
         if not acc:
+            if not mm_type_status:
+                continue
+            mm_id = str(metadata.get("mycomap_sequence_id") or "").strip()
+            key = f"MYCOMAP:{mm_id}" if mm_id else f"MYCOMAP_TIP:{header}"
+            records[key] = {
+                "accession": f"MycoMap#{mm_id}" if mm_id else "",
+                "status": mm_type_status,
+                "type_material": " ".join(str(metadata.get("mycomap_type_material") or "").split()),
+                "organism": str(metadata.get("taxon") or metadata.get("organism") or ""),
+                "voucher": str(metadata.get("voucher") or ""),
+                "sources": ["mycomap_types"],
+            }
+            names[header] = key
             continue
         info = records.get(acc) or lookup(acc, genbank_types, mycomap_types, curation_types)
         if info is None and FROM_TYPE_MATERIAL_RE.search(str(metadata.get("raw_ncbi_description") or "")):
@@ -533,6 +548,25 @@ def type_specimens_for_job(job_dir: Path, sequence_metadata: Any = None) -> Dict
             info = {"accession": acc, "status": "type", "type_material": "", "organism":
                     str(metadata.get("organism") or ""), "voucher": str(metadata.get("voucher") or ""),
                     "sources": ["genbank_definition"]}
+        if info is None and mm_type_status:
+            info = {
+                "accession": acc,
+                "status": mm_type_status,
+                "type_material": " ".join(str(metadata.get("mycomap_type_material") or "").split()),
+                "organism": str(metadata.get("taxon") or metadata.get("organism") or ""),
+                "voucher": str(metadata.get("voucher") or ""),
+                "sources": ["mycomap_types"],
+            }
+        elif info is not None and mm_type_status:
+            # Upgrade a generic "type" when MycoMap's Types BLAST gave a more
+            # specific status (e.g. "holotype"), without mutating shared dicts.
+            sources = list(info.get("sources") or [])
+            if "mycomap_types" not in sources:
+                sources.append("mycomap_types")
+            status = (mm_type_status
+                      if (info.get("status") == "type" and mm_type_status != "type")
+                      else info.get("status"))
+            info = {**info, "status": status, "sources": sources}
         if info is None:
             continue
         records[acc] = info

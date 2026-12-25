@@ -63,6 +63,110 @@ def test_plain_label_names_nothing(tmp_path):
     assert trs.tip_refs_for_job(job_dir, [])["names"] == {}
 
 
+def test_occurrence_suffix_does_not_hide_the_accession(tmp_path):
+    # uniquify_mycomap_sequence_names() appends "_<occurrence>" to repeated hits.
+    headers = ["JN135190_2 Neosarcodon atroviridis", "NR_175636_2 Agrocybe flexuosipes",
+               "MO644894_2 Simocybe serrulata", "ONT80-037-_E05_6973-1_2 ric=79 - 538410"]
+    job_dir = _write_job(tmp_path, headers)
+    local = {"source": "mycomap", "hit_source": "local", "occurrence": 2}
+    metadata = [dict(local, fasta_header=h, internal_id=h.split()[0]) for h in headers]
+    names = trs.tip_refs_for_job(job_dir, metadata)["names"]
+    assert names[headers[0]] == ["gb:JN135190"]
+    assert names[headers[1]] == ["gb:NR_175636"]
+    # A local hit's compact MO token stays a Mushroom Observer number.
+    assert names[headers[2]] == ["mo:644894"]
+    assert headers[3] not in names
+
+
+def test_dataset_cards_parse_bold_and_unite_and_keep_curated_labels(tmp_path):
+    bold = "NOBAS4720-17|Entoloma noordeloosii|Finn Oldervik|26-Sep-2004|Norway|More og Romsdal|ITS"
+    unite = "UDB0802468|Entoloma_noordeloosii|SH1210254.10FU"
+    curated = "TJB7874 CA Rhodopolia CA04(as myrmecophilum)"
+    gb_copy = "ON059337.1 Panaeolus antillarum"
+    plain_copy = "iNat106218927 Entoloma sp."
+    job_dir = _write_job(tmp_path, [bold, unite, curated, gb_copy, plain_copy])
+    metadata = [
+        {"fasta_header": bold, "hit_source": "local", "mycomap_dataset": "BOLD - ITS - FEB 2022.",
+         "mycomap_record_id": "df-40-46-2698", "identity": 89.5, "query_cover": 100},
+        {"fasta_header": unite, "hit_source": "local", "mycomap_dataset": "UNITE Endemic V10.0"},
+        {"fasta_header": curated, "hit_source": "local", "mycomap_dataset": "Danny Miller WC Annotations",
+         "mycomap_record_id": "df-47-72-18129"},
+        {"fasta_header": gb_copy, "hit_source": "local", "mycomap_dataset": "Danny Miller WC Annotations"},
+        {"fasta_header": plain_copy, "hit_source": "local"},
+    ]
+    names = trs.tip_refs_for_job(job_dir, metadata)["names"]
+    cards = trs.local_cards_for_job(job_dir, metadata, names, "javascript:alert(1)")
+
+    assert cards[bold]["kind"] == "bold"
+    assert cards[bold]["dataset"] == "BOLD - ITS - FEB 2022"
+    assert cards[bold]["name"] == "Entoloma noordeloosii"
+    assert {"kind": "person", "text": "Collected by Finn Oldervik", "detail": "26-Sep-2004"} in cards[bold]["rows"]
+    assert cards[bold]["links"][0]["url"] == "https://portal.boldsystems.org/record/NOBAS4720-17"
+
+    assert cards[unite]["name"] == "Entoloma noordeloosii"
+    assert any("SH1210254.10FU" in link["url"] for link in cards[unite]["links"])
+
+    # Free text: only unambiguous patterns become fields; codes stay in the name.
+    assert cards[curated]["name"] == "Rhodopolia CA04"
+    assert cards[curated]["parsed"] is True
+    rows = cards[curated]["rows"]
+    assert {"kind": "voucher", "text": "Collection TJB7874", "detail": ""} in rows
+    assert {"kind": "original", "text": "Originally identified as myrmecophilum", "detail": ""} in rows
+    assert {"kind": "place", "text": "California, US", "detail": ""} in rows
+    assert {"kind": "id", "text": "MycoMap row df-47-72-18129", "detail": "this dataset version"} in rows
+    assert "West Coast" in cards[curated]["about"]
+    # A label on a tip that already names a GenBank record is not interpreted.
+    assert cards[gb_copy]["name"] == gb_copy and "parsed" not in cards[gb_copy]
+
+    # A tip with a GenBank card still shows its dataset; a plain copy does not.
+    assert gb_copy in names and gb_copy in cards
+    assert plain_copy in names and plain_copy not in cards
+    # Only an https MycoMap link is ever offered.
+    assert all("javascript" not in link["url"] for card in cards.values() for link in card["links"])
+
+
+def test_dataset_card_reads_the_curator_header_the_import_kept(tmp_path):
+    relabelled = "MycoMap#df-47-66-18786 Stereum hirsutum"
+    renamed = "OM276748 Psilocybe zapotecorum"
+    job_dir = _write_job(tmp_path, [relabelled, renamed])
+    metadata = [
+        {"fasta_header": relabelled, "hit_source": "local", "raw_fasta_header":
+         "Stereum hirsutum sensu NA BTSP 03710 1%",
+         "mycomap_dataset": "Danny Miller WC Annotations", "mycomap_record_id": "df-47-66-18786"},
+        # An accession-led header renamed to MycoMap's name keeps GenBank's
+        # old one as raw_fasta_header; the card must not bring it back.
+        {"fasta_header": renamed, "hit_source": "local", "raw_fasta_header":
+         "OM276748 Psilocybe caerulescens", "mycomap_dataset": "Danny Miller WC Annotations"},
+    ]
+    names = trs.tip_refs_for_job(job_dir, metadata)["names"]
+    cards = trs.local_cards_for_job(job_dir, metadata, names)
+
+    assert cards[relabelled]["name"] == "Stereum hirsutum sensu NA BTSP 03710 1%"
+    assert cards[renamed]["name"] == renamed
+
+
+@pytest.mark.parametrize("label, name, expected", [
+    ("DLL9526 (as 9256) CA Rhodopolia CA02 (as myrmceophilum)", "Rhodopolia CA02",
+     [{"kind": "voucher", "text": "Collection DLL9526", "detail": "filed as 9256"}]),
+    ("Clitocybe PNW05 WA (cf Desarmillaria grass) Buck980 (4-6x3-4.5 tinted)", "Clitocybe PNW05 Buck980",
+     [{"kind": "spores", "text": "Spores 4–6 × 3–4.5 µm", "detail": "tinted"},
+      {"kind": "place", "text": "Washington, US"},
+      {"kind": "note", "text": "cf Desarmillaria grass"}]),
+    ("Russula 30 SAT 11-217-02 (Russula AK01)", "Russula 30 SAT 11-217-02",
+     [{"kind": "note", "text": "Russula AK01"}]),
+    ("02bwml22023 Gliophorus calunus OR (Bruce McCullough via JoeA)", "Gliophorus calunus",
+     [{"kind": "person", "text": "Collected by Bruce McCullough", "detail": "passed on by JoeA"}]),
+    ("Leptonia occidentalis", "Leptonia occidentalis", []),
+])
+def test_curated_label_parsing(label, name, expected):
+    parsed_name, rows, _ = trs.parse_curated_label(label)
+    assert parsed_name == name
+    for row in expected:
+        assert row in rows
+    if not expected:
+        assert rows == []
+
+
 def test_job_refs_is_distinct_and_validated():
     names = {"a": ["inat:1", "gb:AB123456"], "b": ["inat:1", "bogus:2", "mo:5"]}
     assert trs.job_refs(names) == ["inat:1", "gb:AB123456", "mo:5"]
@@ -335,3 +439,39 @@ def test_genbank_batch_never_sent_is_not_backed_off(monkeypatch):
     monkeypatch.setattr(gls, "fetch_annotation_records", fake_records)
     cards, attempted, failed = trs._fetch_genbank_within_budget(["MZ017673"], 105.0)
     assert attempted == [] and failed == []
+
+
+# --------------------------------------------------------------------------
+# MycoMap.org sequence records ("MycoMap#368555")
+# --------------------------------------------------------------------------
+
+def test_mycomap_record_cards_need_the_tips_dna(tmp_path, monkeypatch):
+    from app.services import mycomap_org_service as org
+
+    dna = "ACGTTGCA" * 20
+    bare, wrong, merged = "unlabelled_7 MycoMap#368555", "x MycoMap#12", "MycoMap#5 / MycoMap#6"
+    job_dir = _write_job(tmp_path, [])
+    (job_dir / "input" / "input_raw.fasta").write_text(
+        f">{bare}\n{dna}\n>{wrong}\n{'AACC' * 40}\n>{merged}\n{dna}\n"
+        f">MycoMap#7 iNat12345678 Russula\n{dna}\n>MycoMap#df-47-72-1\n{dna}\n")
+    names = trs.tip_refs_for_job(job_dir, [])["names"]
+    assert names == {bare: ["mm:368555"], wrong: ["mm:12"], merged: ["mm:5", "mm:6"],
+                     "MycoMap#7 iNat12345678 Russula": ["inat:12345678"]}
+
+    def fake_json(path, deadline=None):
+        ids = path.split("=")[1].split(",")
+        return {"sequences": [
+            {"id": i, "title": f"Sample - {i}", "scientificName": "", "owner": "A Person",
+             "date": "2025-06-02T22:42:32+0000", "ric": 15, "moObservationId": 482901,
+             "sequence": "TTTT" * 40 if i == "6" else dna} for i in ids]}
+
+    monkeypatch.setattr(org, "_json", fake_json)
+    cards, attempted, failed = trs.fetch_mycomap([368555, 12, 5, 6], trs.time.monotonic() + 8)
+    assert len(attempted) == 4 and not failed
+    trs.check_mycomap_cards(job_dir, names, cards)
+    good = cards["mm:368555"]
+    assert (good["title"], good["person"], good["date"], good["reads"]) == ("Sample", "A Person", "2025-06-02", 15)
+    assert good["links"][0]["url"] == "https://mushroomobserver.org/482901"
+    assert cards["mm:12"]["status"] == "different_dna" and not cards["mm:12"].get("title")
+    assert cards["mm:5"]["status"] == cards["mm:6"]["status"] == "ok"
+    assert not any("sequence" in card for card in cards.values())

@@ -3441,7 +3441,16 @@ document.addEventListener('DOMContentLoaded', async () => {
 
             // Alan 9/24/26 - Pass the chosen sort into the render so a prune, rename or rooting
             // change draws once, keeps the camera, and the Sort button's label stays true.
-            await viewer.render(newick, { sortMode: treeSortMode });
+            // Alan 12/23/26 - Pass the saved rotations: the viewer orders zero-length polytomies
+            // itself, so there the rotated file alone would not show them.
+            const rotatedIds = new Set(Array.isArray(prefetchedTreeState?.rotated_node_ids)
+                ? prefetchedTreeState.rotated_node_ids : []);
+            await viewer.render(newick, {
+                sortMode: treeSortMode,
+                isRotatedNode: rotatedIds.size
+                    ? (node) => rotatedIds.has(stableInternalNodeIdFromTipNames(getDescendantTipNames(node)))
+                    : null
+            });
 
             // Fetch tree state to get midpoint rooting status and restore selection sets
             try {

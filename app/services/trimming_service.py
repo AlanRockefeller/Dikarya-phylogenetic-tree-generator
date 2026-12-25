@@ -210,37 +210,58 @@ def describe_trim_step(trim_method: Optional[str], trim_terminal_overhangs: bool
     effective_terminal = bool(trim_terminal_overhangs)
     if not external and not effective_terminal:
         return False, "Trimming (skipped)", None
+    # Alan 12/23/26 - The method's display name, not its key ("trimal_gappy").
+    method_label = TRIM_METHOD_LABELS.get(method, method)
     if external and effective_terminal:
-        label = f"Trimming ({method} + terminal overhangs)"
+        label = f"Trimming ({method_label} + terminal overhangs)"
     elif effective_terminal:
         label = "Trimming (terminal overhangs)"
     else:
-        label = f"Trimming ({method})"
+        label = f"Trimming ({method_label})"
     tool = method if external else "terminal-overhang"
     return True, label, tool
 
 
+# The Tree Builder's names for the trimming methods (sequence_entry.html).
+TRIM_METHOD_LABELS = {
+    "trimal_gappy": "trimAl gap-threshold",
+    "trimal": "trimAl -automated1",
+    "bmge": "BMGE",
+}
+
+
 def format_trimming_detail(trim_method: Optional[str], trim_stats: Optional[Dict[str, Any]],
                            retained_columns: int) -> str:
-    """Human-readable trim summary; shared by the worker and recompute paths."""
+    """Human-readable trim summary; shared by the worker and recompute paths.
+
+    Alan 12/23/26 - Says how many columns each pass removed, by the method's
+    display name; it used to end in the raw key ("trimal_gappy applied").
+    """
     terminal_stats = (trim_stats or {}).get("terminal_overhang_trim") or {}
-    detail_parts = [f"{retained_columns} columns retained"]
+    method = (trim_method or "").lower()
+    terminal_on = bool(terminal_stats.get("enabled"))
+    input_columns = terminal_stats.get("input_columns") if terminal_on else None
 
-    if terminal_stats.get("enabled"):
-        removed = int(terminal_stats.get("removed_columns") or 0)
-        left_removed = int(terminal_stats.get("left_removed") or 0)
-        right_removed = int(terminal_stats.get("right_removed") or 0)
-        min_covered = int(terminal_stats.get("min_covered_sequences") or MIN_TERMINAL_COVERED_SEQUENCES)
-        detail_parts.append(
-            f"terminal low-coverage trim removed {removed} columns "
-            f"({left_removed} left, {right_removed} right)"
-            f" using min {min_covered} sequences"
+    removed_parts = []
+    if terminal_on and int(terminal_stats.get("removed_columns") or 0):
+        removed_parts.append(
+            f"{int(terminal_stats['removed_columns'])} terminal overhang columns "
+            f"({int(terminal_stats.get('left_removed') or 0)} left, "
+            f"{int(terminal_stats.get('right_removed') or 0)} right)"
         )
+    if method not in ("", "none"):
+        label = TRIM_METHOD_LABELS.get(method, method)
+        after_terminal = terminal_stats.get("retained_columns") if terminal_on else None
+        if after_terminal is not None:
+            removed_parts.append(f"{max(0, int(after_terminal) - retained_columns)} with {label}")
+        else:
+            removed_parts.append(f"poorly aligned columns with {label}")
 
-    if trim_method and trim_method.lower() not in {"none", ""}:
-        detail_parts.append(f"{trim_method} applied")
-
-    return "; ".join(detail_parts)
+    detail = (f"kept {retained_columns} of {input_columns} columns" if input_columns
+              else f"kept {retained_columns} columns")
+    if removed_parts:
+        detail += "; removed " + " and ".join(removed_parts)
+    return detail
 
 
 def _write_fasta_records(records: list[tuple[str, str]], path: Path) -> None:

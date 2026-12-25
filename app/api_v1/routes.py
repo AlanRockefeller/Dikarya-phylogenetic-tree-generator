@@ -41,6 +41,8 @@ from app.services.job_id_service import generate_job_id
 from app.services.raxml_validator import DEFAULT_BOOTSTRAP_CUTOFF
 from app.services.tree_parameter_validation import (
     normalize_inherited_iqtree_ufboot_count,
+    prealigned_input_error,
+    recompute_tree_model,
     submitted_tree_count_error,
     validate_iqtree_ufboot_count,
 )
@@ -75,6 +77,39 @@ def api_docs():
     """Interactive Swagger UI for the v1 API."""
     from flask import render_template
     return render_template('api_v1/docs.html')
+
+
+# No token: every Dikarya tree is public, and MycoMap.org asks from its server to
+# link a BLAST results page to the trees built from it. All of that traffic is
+# one IP, so this limit replaces the blueprint's 120 per minute.
+@bp.route('/mycomap/trees', methods=['GET'])
+@limiter.limit("1200 per minute")
+def mycomap_trees():
+    """Completed trees built from a MycoMap BLAST or sequence. Unauthenticated."""
+    from app.services.mycomap_tree_lookup_service import find_trees, parse_id
+
+    ids = {}
+    for field in ("blast_id", "sequence_id"):
+        raw = request.args.get(field)
+        if raw is None:
+            continue
+        ids[field] = parse_id(raw)
+        if ids[field] is None:
+            return error_response(
+                code="bad_request",
+                message=f"`{field}` must be a positive integer of at most 12 digits.",
+                status=400, details={"field": field},
+            )
+    if not ids:
+        return error_response(
+            code="bad_request", message="Give `blast_id`, `sequence_id` or both.", status=400,
+        )
+    try:
+        trees, total = find_trees(ids.get("blast_id"), ids.get("sequence_id"))
+    except Exception as e:
+        db.session.rollback()
+        return server_error(e, where="mycomap_trees")
+    return ok(trees, meta={"total": total})
 
 
 @bp.route('/me', methods=['GET'])
@@ -522,11 +557,9 @@ def create_job():
     notes, err = _validate_string("notes", data.get("notes"),
                                   max_len=LIMITS["notes_max"])
     if err: return err
-    # IQ-TREE ships ModelFinder, so an omitted model means "let ModelFinder pick"
+    # For IQ-TREE and MrBayes an omitted model means "let ModelFinder pick"
     # rather than a fixed GTR+G. Every other method keeps the fixed default.
-    default_tree_model = (
-        Config.DEFAULT_IQTREE_MODEL if tree_method == "iqtree" else Config.DEFAULT_ML_MODEL
-    )
+    default_tree_model = Config.default_tree_model(tree_method)
     tree_model, err = _validate_string(
         "tree_model", data.get("tree_model", default_tree_model),
         max_len=LIMITS["tree_model_max"], allow_empty=False)
@@ -721,6 +754,14 @@ def create_job():
         return error_response(
             code="validation_failed", message=count_error, status=422,
             details={"field": "sequence"},
+        )
+    # Alan 12/20/26 - alignment_method "none" on records of different lengths
+    # used to be accepted and then fail in the worker; refuse it here.
+    prealigned_error = prealigned_input_error(job_params)
+    if prealigned_error:
+        return error_response(
+            code="validation_failed", message=prealigned_error, status=422,
+            details={"field": "alignment_method"},
         )
 
     # Mint the id ourselves and commit the Job row *before* the work becomes
@@ -1224,7 +1265,10 @@ def recompute_job(job_id):
         outgroup_changed = "outgroup" in overrides and recompute_outgroup_changed(
             job_dir, overrides.get("outgroup"), params.get("outgroup")
         )
+        new_model = recompute_tree_model(params.get("tree_method"), overrides)
         params.update(overrides)
+        if new_model:
+            params["tree_model"] = new_model
         if outgroup_changed:
             params["outgroup_changed"] = True
         # Same split as the web recompute route: strict for a value the caller
@@ -2203,6 +2247,8 @@ def tools_inaturalist_tree():
             result = create_job_from_inat_observation(
                 raw,
                 user=g.api_user,
+                # Without it the finished tree's link cannot be written to iNaturalist.
+                public_base_url=request.url_root,
                 rebuild_ncbi_blast=rebuild_ncbi_blast,
                 recreate_existing_tree=recreate_existing_tree,
                 keep_existing_tree_url=keep_existing_tree_url,
@@ -2238,6 +2284,7 @@ def tools_inaturalist_tree():
                 raw,
                 resolved_type=resolved_type,
                 user=g.api_user,
+                public_base_url=request.url_root,
                 mycomap_local_limit=local_limit,
                 mycomap_ncbi_limit=ncbi_limit,
             )

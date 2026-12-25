@@ -63,6 +63,9 @@ EVENT_HEARTBEAT = "heartbeat"
 EVENT_STEP_START = "step_start"
 EVENT_STEP_DONE = "step_done"
 EVENT_STEP_FAILED = "step_failed"
+# A step this job will not run. It only tells the status page to drop the
+# step's light; the Activity Feed lists work that was done, not work that wasn't.
+EVENT_STEP_SKIPPED = "step_skipped"
 EVENT_LOG = "log"
 EVENT_OVERVIEW = "overview"
 EVENT_METRIC = "metric"
@@ -274,17 +277,19 @@ def publish_log(job_id: str, step: str, stream: str, line: str) -> None:
     if not _rate_limiter.try_consume(job_id, step, stream):
         # Rate limited - check if we should warn
         if _rate_limiter.should_warn_overflow(job_id, step, stream):
-            # Get log file name for the step
-            log_file = "pipeline.log"
-            if step == STEP_ALIGN:
-                log_file = "alignment.log"
-            elif step == STEP_TREE:
-                log_file = "tree_builder.log"
-            
-            publish_overview(
-                job_id,
-                f"(Log output truncated due to high volume; see {log_file} for full output)"
-            )
+            # The status page tab that shows this step's full log file.
+            tab = {STEP_ALIGN: "Align", STEP_TREE: "Tree"}.get(step, "Pipeline")
+
+            # The notice belongs where the lines went missing -- the terminal --
+            # not in the Activity Feed, where it appeared on half of all jobs
+            # and said nothing about the pipeline itself.
+            publish_event(job_id, {
+                "type": EVENT_LOG,
+                "step": step,
+                "stream": "stderr",
+                "line": f"(Output is coming too fast to show it all here; "
+                        f"the full log is in the {tab} tab.)",
+            })
         return
     
     publish_event(job_id, {
@@ -363,6 +368,11 @@ def publish_step_done(job_id: str, step: str, detail: str = "") -> None:
         payload["detail"] = detail
     
     publish_event(job_id, payload)
+
+
+def publish_step_skipped(job_id: str, step: str) -> None:
+    """Tell the status page a step will not run, so it hides that step's light."""
+    publish_event(job_id, {"type": EVENT_STEP_SKIPPED, "step": step})
 
 
 def publish_step_failed(

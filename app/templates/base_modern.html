@@ -9,6 +9,7 @@
     <meta name="dikarya-release" content="{{ config.RELEASE_VERSION|e }}">
     <title>{% block title %}Dikarya{% endblock %}</title>
     <meta name="description" content="{% block description %}Dikarya - Mycological Research Tools{% endblock %}">
+    {% block canonical %}<link rel="canonical" href="{{ canonical_url() }}">{% endblock %}
     {% include "partials/favicon_links.html" %}
 
     <!-- Tailwind CSS (vendored from cdn.tailwindcss.com 2026-05-11; SHA-256 in static/vendor/VENDORED_HASHES.txt) -->

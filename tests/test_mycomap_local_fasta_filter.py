@@ -251,5 +251,23 @@ class TestMycomapLocalFastaConflictFilter(unittest.TestCase):
         self.assertEqual(len(payload["sequences"]), 1)
 
 
+    def test_local_hit_keeps_the_header_mycomap_sent(self):
+        header = "Stereum hirsutum sensu NA BTSP 03710 1%"
+        result = dict(MOCK_FASTA_RESULT, local_count=1,
+                      fasta_content=f">{header}\n{QUERY_SEQUENCE}\n")
+        with (
+            patch("app.services.mycomap_service.validate_mycomap_url", return_value="42"),
+            patch("app.services.mycomap_service.fetch_mycomap_fasta", return_value=result),
+            patch("app.services.mycomap_service.fetch_mycomap_blast_metrics", return_value={}),
+            patch("app.services.blast_service.fetch_fasta_for_accessions", return_value=""),
+        ):
+            payload, error = gather_mycomap_sequences_for_queue(
+                MOCK_BLAST_URL, include_ncbi=False, include_local=True,
+            )
+
+        self.assertIsNone(error)
+        self.assertEqual(payload["sequences"][0]["raw_fasta_header"], header)
+        self.assertNotIn("_mycomap_original_name", payload["sequences"][0])
+
 if __name__ == "__main__":
     unittest.main()
