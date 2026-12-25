@@ -5844,7 +5844,12 @@ def _custom_url_change_counts(response):
 
 
 def _custom_url_request_is_noop():
-    """Allow an unchanged name or an already removed URL at the hourly limit."""
+    """Allow an unchanged name or an already removed URL at the hourly limit.
+
+    The answer is kept in ``g`` for set_custom_url(), which then writes nothing:
+    another request may change the name before the row lock, and this one has
+    skipped the limit that a real change is counted against.
+    """
     if request.method not in ('PUT', 'DELETE'):
         return False
     try:
@@ -5853,10 +5858,13 @@ def _custom_url_request_is_noop():
             return False
         from app.services.job_name_service import current_name
         if request.method == 'DELETE':
-            return current_name(job_id) is None
-        data = request.get_json(silent=True)
-        name = data.get("name") if isinstance(data, dict) else None
-        return isinstance(name, str) and current_name(job_id) == name.strip()
+            noop = current_name(job_id) is None
+        else:
+            data = request.get_json(silent=True)
+            name = data.get("name") if isinstance(data, dict) else None
+            noop = isinstance(name, str) and current_name(job_id) == name.strip()
+        g.custom_url_noop = noop
+        return noop
     except Exception:
         return False
 
@@ -5877,6 +5885,8 @@ def set_custom_url(job_id):
     db_job, error = _owner_for_custom_url(job_id)
     if error:
         return error
+    if g.get("custom_url_noop"):
+        return jsonify(_naming_payload(db_job))
     from app.services.job_name_service import JobNameError, claim, current_name, remove
     before = current_name(db_job.id)
     try:
