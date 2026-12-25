@@ -171,8 +171,10 @@ def test_a_client_cannot_choose_the_host_of_generated_links(monkeypatch):
     from flask import request, url_for
 
     from app import create_app
+    from app.config import Config
 
     monkeypatch.setenv("ALLOW_SQLITE_FALLBACK", "1")
+    monkeypatch.setattr(Config, "TRUST_PROXY_HEADERS", True)
     app = create_app("development")
     app.config.update(TESTING=True)
 

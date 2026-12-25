@@ -317,10 +317,12 @@ def test_a_pasted_table_becomes_one_record_per_row():
 @pytest.mark.parametrize("text, kind", [
     (f"Tsavo {DNA}  ", "name_sequence_table"),
     (f"Tsavo\n{DNA}  ", "first_header_marker"),
+    (f"Montana\n{DNA}", "first_header_marker"),
+    (f"Cincinnati\n{DNA}", "first_header_marker"),
 ])
 def test_a_single_named_sequence_without_a_marker_is_read(text, kind):
     repair = fasta_input.apply_unambiguous_fasta_repairs(text)
-    assert repair["kinds"] == [kind] and _records(repair) == [("Tsavo", DNA)]
+    assert repair["kinds"] == [kind] and _records(repair) == [(text.split()[0], DNA)]
 
 
 @pytest.mark.parametrize("text", [
@@ -332,6 +334,7 @@ def test_a_single_named_sequence_without_a_marker_is_read(text, kind):
     f"Gatto\n{DNA}\n",                         # mostly A/C/G/T: a row with a typo?
     f"ACGTXACGT {DNA}\n",                      # a short block of DNA with a typo in it
     f"NNNNXNNNN\n{DNA}\n",                    # unread bases with a typo, not a name
+    f"NNXNNANNTNN\n{DNA}\n",
 ])
 def test_a_table_reading_that_is_a_judgement_is_never_applied_unasked(text):
     repair = fasta_input.apply_unambiguous_fasta_repairs(text)

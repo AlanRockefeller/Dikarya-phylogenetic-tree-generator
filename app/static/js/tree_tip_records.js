@@ -212,8 +212,9 @@
             ingestNames(payload.names);
             ingestLocal(payload.local);
             Object.assign(state.records, payload.records || {});
-            // Alan 12/25/26 - Which tips each record does not belong to (recordForTip).
-            Object.assign(state.differentDna, payload.different_dna || {});
+            // Alan 12/25/26 - Which tips each record does not belong to (recordForTip). Each
+            // response is the whole answer: a tip can stop being listed once more records arrive.
+            state.differentDna = Object.assign(Object.create(null), payload.different_dna || {});
             state.pending = new Set(payload.pending || []);
             // Alan 12/13/26 - A not_found card kept from an earlier poll is not an answer once
             // its refresh has failed: drop it so the reference stays retryable.

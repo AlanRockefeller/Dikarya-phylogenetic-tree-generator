@@ -116,6 +116,10 @@ def _reads_as_short_name(text):
         return False
     if re.search(r"N{3}|-{3}", bare, re.IGNORECASE):
         return False  # a run of unread bases or gaps ("NNNNXNNNN"), not a name
+    # Unread bases count as bases only in a longer row that is nearly all of them
+    # ("NNXNNANNTNN"): "Montana" and "Cincinnati" are 70% A, C, G, T and N.
+    if len(bare) >= 8 and sum(1 for c in bare if c.upper() in "ACGTN") >= 0.8 * len(bare):
+        return False
     plain = sum(1 for c in bare if c.upper() in "ACGT")
     return plain < 0.5 * len(bare)
 
