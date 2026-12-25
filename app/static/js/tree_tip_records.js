@@ -38,6 +38,8 @@
         // BOLD, curated annotation files) keyed by header, like names.
         local: Object.create(null),
         records: Object.create(null),
+        // Alan 12/25/26 - Header -> references whose record has another tip's DNA, not this one's.
+        differentDna: Object.create(null),
         pending: new Set(),
         unavailable: new Set(),
         loadPromise: null,
@@ -74,6 +76,17 @@
         for (const [header, card] of Object.entries(local)) {
             if (card && typeof card === 'object') state.local[header] = card;
         }
+    }
+
+    // Alan 12/25/26 - A record can fit one tip and not another that names the same
+    // number, so the server's DNA check is applied per tip, not per record.
+    function recordForTip(name, ref) {
+        const exact = String(name || '').trim();
+        for (const label of [exact, normalizeLabel(exact)]) {
+            const refs = Object.prototype.hasOwnProperty.call(state.differentDna, label) ? state.differentDna[label] : null;
+            if (Array.isArray(refs) && refs.includes(ref)) return { status: 'different_dna' };
+        }
+        return state.records[ref];
     }
 
     function normalizeLabel(name) {
@@ -199,6 +212,8 @@
             ingestNames(payload.names);
             ingestLocal(payload.local);
             Object.assign(state.records, payload.records || {});
+            // Alan 12/25/26 - Which tips each record does not belong to (recordForTip).
+            Object.assign(state.differentDna, payload.different_dna || {});
             state.pending = new Set(payload.pending || []);
             // Alan 12/13/26 - A not_found card kept from an earlier poll is not an answer once
             // its refresh has failed: drop it so the reference stays retryable.
@@ -500,7 +515,8 @@
         card.appendChild(header);
         let photoShown = false;
         for (const ref of sortedRefs(refs)) {
-            const record = state.records[ref];
+            // Alan 12/25/26 - cardKey is the tip's own header (showCard).
+            const record = recordForTip(state.cardKey, ref);
             const withPhoto = !photoShown;
             if (record && record.photo && record.photo.url) photoShown = true;
             card.appendChild(recordSection(ref, record, { withPhoto }));

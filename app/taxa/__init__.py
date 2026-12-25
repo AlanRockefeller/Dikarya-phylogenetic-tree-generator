@@ -420,9 +420,10 @@ def _has_tag(head: str, pattern: str) -> bool:
 def _meta_content(head: str, key: str):
     for tag in re.findall(r"<meta\b[^>]*>", head, re.IGNORECASE):
         if re.search(r"""(?:name|property)\s*=\s*["']?%s["'\s>/]""" % re.escape(key), tag, re.IGNORECASE):
-            found = re.search(r"""content\s*=\s*(["'])(.*?)\1""", tag, re.IGNORECASE | re.DOTALL)
+            found = re.search(r"""\bcontent\s*=\s*(?:(["'])(.*?)\1|([^\s"'>]+))""", tag,
+                              re.IGNORECASE | re.DOTALL)
             if found:
-                return _squash(found.group(2))
+                return _squash(found.group(2) if found.group(1) else found.group(3))
     return None
 
 

@@ -279,6 +279,18 @@ def test_a_record_that_exists_after_all_is_returned(monkeypatch):
     assert "LK11912000.1" in records
 
 
+def test_a_refused_control_record_is_not_reported_missing(monkeypatch):
+    control = locations._EFETCH_CONTROL_ACCESSION
+    refusal = REFUSAL.replace("L K 1 1 9 1 2 0 0 0", " ".join(control))
+    request, _asked = _ncbi({
+        control: (400, refusal),
+        f"{control},{control}": (200, _gbset(control)),
+    })
+    monkeypatch.setattr(locations, "_ncbi_request", request)
+    (_batch, records), = locations.fetch_annotation_records([control])
+    assert f"{control}.1" in records
+
+
 def test_any_other_400_is_still_an_error(monkeypatch):
     request, asked = _ncbi({"LK11912000": (400, "<ERROR>Some other problem</ERROR>")})
     monkeypatch.setattr(locations, "_ncbi_request", request)
@@ -318,6 +330,8 @@ def test_a_single_named_sequence_without_a_marker_is_read(text, kind):
     f"Tsavo {DNA}\nsome note\nKenya {DNA}\n",  # not every line is a row
     f"1 {DNA}\n61 {DNA}\n",                    # line numbers, not names
     f"Gatto\n{DNA}\n",                         # mostly A/C/G/T: a row with a typo?
+    f"ACGTXACGT {DNA}\n",                      # a short block of DNA with a typo in it
+    f"NNNNXNNNN\n{DNA}\n",                    # unread bases with a typo, not a name
 ])
 def test_a_table_reading_that_is_a_judgement_is_never_applied_unasked(text):
     repair = fasta_input.apply_unambiguous_fasta_repairs(text)
@@ -458,6 +472,35 @@ def test_a_resubmitted_search_that_fails_is_dropped_for_the_first(monkeypatch, c
         assert _poll(resubmit) == "RID1"
     assert "event=blast.search_dropped rid=RID2 status=UNKNOWN waiting_on=RID1" in caplog.text
     assert [rid for rid, _when in polls].count("RID2") == 1
+
+
+def test_two_failed_searches_still_log_one_outcome(monkeypatch, caplog):
+    _clock, _polls, resubmit, _calls = _blast_harness(
+        monkeypatch, {"RID1": ["WAITING", "WAITING", "FAILED"], "RID2": ["FAILED"]})
+    monkeypatch.setattr(blast, "_forget_pending", lambda: None)
+    with caplog.at_level(logging.INFO, logger="test.blast"):
+        with pytest.raises(blast.BlastSearchUnavailable):
+            _poll(resubmit)
+    assert caplog.text.count("event=blast.resubmit_outcome") == 1
+    assert "event=blast.resubmit_outcome winner=none" in caplog.text
+
+
+def test_a_continue_keeps_the_surviving_searchs_poll_interval(tmp_path, monkeypatch):
+    clock, polls, resubmit, _calls = _blast_harness(
+        monkeypatch, {"RID1": ["WAITING"], "RID2": ["UNKNOWN"]})
+    monkeypatch.setattr(blast.time, "time", lambda: 1_000_000.0 + clock.now)
+    path = tmp_path / "search.pending.json"
+    state = {"rid": "RID1", "created_at": 1_000_000.0, "rtoe": 30}
+    path.write_text(json.dumps(state))
+    token = blast._pending_search.set((path, state))
+    try:
+        with pytest.raises(TimeoutError):
+            _poll(resubmit, max_wait=125)   # ends just after RID2 is dropped at 120 s
+    finally:
+        blast._pending_search.reset(token)
+    assert polls[-2:] == [("RID1", 90.0), ("RID2", 120.0)]
+    saved = json.loads(path.read_text())
+    assert (saved["rid"], saved["next_poll_at"]) == ("RID1", 1_000_150.0)
 
 
 def test_a_resumed_search_already_past_the_threshold_is_resubmitted_at_once(

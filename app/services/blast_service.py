@@ -885,6 +885,12 @@ def _poll_blast(rid: str, rtoe: int, config: Config, logger,
         logger.info("event=blast.resubmitted old_rid=%s new_rid=%s old_age_s=%d rtoe=%.0f",
                     stuck_rid, new_rid, age, wait)
 
+    def _log_resubmit_outcome(winner: str) -> None:
+        if second_rid is not None:
+            logger.info(
+                "event=blast.resubmit_outcome winner=%s old_rid=%s new_rid=%s waited_s=%d",
+                winner, rid, second_rid, time.monotonic() - start_time)
+
     # 2. Poll Loop
     while time.monotonic() < deadline:
         search = min(searches, key=lambda item: item["next_poll"])
@@ -945,7 +951,9 @@ def _poll_blast(rid: str, rtoe: int, config: Config, logger,
                     if context and state.get("rid") == current:
                         state.pop("ready", None)
                         state.update(rid=survivor["rid"], created_at=survivor["submitted"],
-                                     next_poll_at=time.time())
+                                     # A Continue must not poll it early either.
+                                     next_poll_at=time.time() + max(
+                                         0.0, survivor["next_poll"] - time.monotonic()))
                         _write_pending(context)
                     continue
                 _forget_pending()
@@ -964,22 +972,17 @@ def _poll_blast(rid: str, rtoe: int, config: Config, logger,
                 else:
                     # Still try to fetch - sometimes this flag is wrong
                     logger.warning("BLAST Status: READY but ThereAreHits=no (will still attempt to fetch results).")
-                if second_rid is not None:
-                    logger.info(
-                        "event=blast.resubmit_outcome winner=%s old_rid=%s new_rid=%s waited_s=%d",
-                        "new" if current == second_rid else "original", rid, second_rid,
-                        time.monotonic() - start_time)
+                _log_resubmit_outcome("new" if current == second_rid else "original")
                 return current
 
         except (BudgetExhausted, BlastSearchUnavailable):
+            _log_resubmit_outcome("none")
             raise
         except Exception as e:
              logger.warning(f"Poll exception: {e}. Retrying next cycle.")
              continue
 
-    if second_rid is not None:
-        logger.info("event=blast.resubmit_outcome winner=none old_rid=%s new_rid=%s waited_s=%d",
-                    rid, second_rid, time.monotonic() - start_time)
+    _log_resubmit_outcome("none")
     raise TimeoutError(
         f"BLAST timed out waiting for results after {max_wait:.0f}s "
         f"(RID {second_rid or rid})"

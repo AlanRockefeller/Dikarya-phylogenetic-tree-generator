@@ -544,6 +544,9 @@ def backfill_mycomap_ids_command(dry_run, batch_size):
             blast_id, sequence_id = ids_from_url(url)
             counts["jobs"] += 1
             counts["unreadable"] += not readable
+            if not url and not readable:
+                # Unknown is not "no MycoMap URL": keep whatever the row has.
+                blast_id, sequence_id = row.mycomap_blast_id, row.mycomap_sequence_id
             counts["blast"] += blast_id is not None
             counts["sequence"] += sequence_id is not None
             counts["no_url"] += not url

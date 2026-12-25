@@ -30,6 +30,8 @@ from app.services.subprocess_utils import (
     configured_tool_timeout_seconds,
     run_command,
     run_command_streaming,
+    EXIT_CODE_JOB_TIMEOUT,
+    _JOB_TIMEOUT_EXCEPTIONS,
     ToolExecutionError,
     tool_failure_message,
 )
@@ -1846,7 +1848,8 @@ def _run_mrbayes_modelfinder(
     is the dropdown-style name to run, or None when the model test failed, in
     which case ``fallback_reason`` says why. Never raises for a failed test: a
     MrBayes job that could not choose its model still runs, under
-    MRBAYES_MODELFINDER_FALLBACK, as every MrBayes job did before.
+    MRBAYES_MODELFINDER_FALLBACK, as every MrBayes job did before. It does raise
+    when the whole job's time limit is reached, because then nothing may follow.
 
     ``prefix`` is ``<mrbayes_input.nex>.modelfinder``, so the report joins the
     MrBayes file family: the Analysis Files download and a recompute's install
@@ -1871,14 +1874,17 @@ def _run_mrbayes_modelfinder(
         "mrbayes_model": None,
     }
     log_file = sanitized_fasta.parent.parent / "logs" / "tree_builder.log"
-    timeout = min(_tool_timeout_seconds(config, "IQ-TREE"), MRBAYES_MODELFINDER_MAX_SECONDS)
+    # At most half of MrBayes' own allowance, which this comes out of.
+    timeout = max(1, min(_tool_timeout_seconds(config, "IQ-TREE"), MRBAYES_MODELFINDER_MAX_SECONDS,
+                         _tool_timeout_seconds(config, "MrBayes") // 2))
+    stats: Dict[str, Any] = {}
     started = time.monotonic()
     try:
         if job_id:
             from app.workers.events import publish_command
 
             publish_command(job_id, "tree", cmd)
-            exit_code, _stats = run_command_streaming(
+            exit_code, stats = run_command_streaming(
                 cmd,
                 stderr_path=log_file,
                 on_stdout_line=_make_log_callback(job_id, "tree", "stdout"),
@@ -1888,9 +1894,15 @@ def _run_mrbayes_modelfinder(
             )
         else:
             exit_code, _stdout, _stderr = run_command(cmd, log_file=log_file, timeout=timeout)
+    except _JOB_TIMEOUT_EXCEPTIONS:
+        raise
     except Exception as exc:  # a model test must never sink the MrBayes run
         exit_code = None
         record["fallback_reason"] = f"ModelFinder could not run: {exc}"
+    if (stats or {}).get("job_time_limit_reached"):
+        raise ToolExecutionError(
+            "ModelFinder", EXIT_CODE_JOB_TIMEOUT, stats,
+            tool_failure_message("ModelFinder", EXIT_CODE_JOB_TIMEOUT))
     record["seconds"] = round(time.monotonic() - started, 1)
 
     if exit_code == 0:
@@ -2345,7 +2357,7 @@ def _run_mrbayes(
     # MrBayes run, so a +I+G retry gets what the first run left, not a fresh one.
     budget = _tool_timeout_seconds(config, "MrBayes")
     if model_selection is not None:
-        budget = max(60, int(budget - model_selection.get("seconds", 0)))
+        budget = max(1, int(budget - model_selection.get("seconds", 0)))
     started = time.monotonic()
     while True:
         _write_mrbayes_input(rates, resume=resume,

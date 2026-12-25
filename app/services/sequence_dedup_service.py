@@ -865,7 +865,9 @@ def dedupe_by_observation(
             if removed_metadata is kept_metadata:
                 # Never move a flag from a row onto itself (and then pop it).
                 continue
-            if removed_metadata and removed_metadata.get("blast_query") is True:
+            # The same goes for a type status, which has nowhere else to live.
+            if removed_metadata and (removed_metadata.get("blast_query") is True
+                                     or removed_metadata.get("mycomap_type_status")):
                 if not positional and not any(
                     kept_metadata is item for item in sequence_metadata
                 ):
@@ -873,6 +875,7 @@ def dedupe_by_observation(
                     kept_metadata = {"name": kept_name, "fasta_header": kept_name}
                     sequence_metadata.append(kept_metadata)
                     generated[kept_index] = kept_metadata
+            if removed_metadata and removed_metadata.get("blast_query") is True:
                 kept_metadata["blast_query"] = True
                 removed_metadata.pop("blast_query", None)
             if not removed_metadata or not kept_metadata:

@@ -2653,10 +2653,22 @@ def _apply_inat_genus_check(observation: Dict[str, Any], observation_id: int,
     if not sources:
         return {}
     wrong_taxa = {str(s["taxon"]).casefold() for s in sources}
+
+    def has_source_dna(record: Dict[str, Any]) -> bool:
+        # Another collection can carry the same MycoMap name; the GenBank record
+        # with that collection's DNA says nothing about this observation.
+        from app.services.mycomap_service import _IUPAC_COMPLEMENT
+        dna = _normalize_dna_for_match(record.get("sequence") or "")
+        return any(
+            _dna_matches_with_terminal_overhangs(strand, s.get("sequence") or "")
+            for s in sources for strand in (dna, dna.translate(_IUPAC_COMPLEMENT)[::-1])
+        )
+
     copied = [
         s for s in sequences
         if same_genus(s.get("taxon_before_local_match"))
         and str(s.get("taxon") or "").casefold() in wrong_taxa
+        and has_source_dna(s)
     ]
     if not copied and not same_genus(_extract_inat_species_field_label(observation)):
         logger.info(

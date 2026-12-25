@@ -74,3 +74,17 @@ def test_tip_cards_say_what_the_id_is(table, tmp_path):
     assert cards[old]["name"] == ""
     assert [row["text"] for row in cards[old]["rows"]][:2] == [f"Probably: {OLD[3]}", f"Or: {OLD[2]}"]
     assert any(row["text"].endswith("TYPE NM") for row in cards[short]["rows"])
+
+
+def test_build_script_checks_names_against_the_dataset_list(table, tmp_path, monkeypatch, capsys):
+    import importlib.util
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parent.parent / "scripts" / "dikarya_df_lookup.py"
+    spec = importlib.util.spec_from_file_location("dikarya_df_lookup", path)
+    script = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(script)
+    target = tmp_path / "built.sqlite"
+    monkeypatch.setattr(Config, "MYCOMAP_DF_TABLE", target)
+    assert script.build(tmp_path / "source") == 0
+    assert target.exists() and "8 ids in 3 versions" in capsys.readouterr().out

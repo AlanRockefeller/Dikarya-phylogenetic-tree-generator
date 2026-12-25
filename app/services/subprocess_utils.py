@@ -713,6 +713,9 @@ def run_command_streaming(
         stats["stderr_tail"].append(
             f"[TIMEOUT] {Path(args[0]).name} was stopped when the job's time limit was reached."
         )
+        # The exit code is the same as for the tool's own limit. A caller that
+        # carries on after that one must be able to tell that the job is over.
+        stats["job_time_limit_reached"] = True
         return EXIT_CODE_JOB_TIMEOUT, stats
 
     except Exception as e:

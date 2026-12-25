@@ -36,11 +36,15 @@ def build(source: Path) -> int:
     partial = target.with_name(target.name + ".new")
     counts = df.build_table(source, partial)
     Config.MYCOMAP_DF_TABLE = partial
+    with open(source / "datasets.tsv", encoding="utf-8", newline="") as handle:
+        datasets = {(row["file_id"], row["version_id"]): row["dataset"]
+                    for row in csv.DictReader(handle, delimiter="\t", quoting=csv.QUOTE_NONE)}
     with open(source / "df_index.tsv", encoding="utf-8", newline="") as handle:
         for row in csv.DictReader(handle, delimiter="\t", quoting=csv.QUOTE_NONE):
             found = df.decode(row["df_id"])
             if not found or (found["header"], found["current_df_id"], found["dataset"]) != (
-                    row["header"], row["current_df_id"], row["dataset"]):
+                    row["header"], row["current_df_id"],
+                    datasets.get((row["file_id"], row["version_id"]))):
                 partial.unlink()
                 sys.exit(f"{row['df_id']} does not read back as written; the table was not replaced")
     os.chmod(partial, 0o664)

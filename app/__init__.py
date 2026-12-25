@@ -174,9 +174,13 @@ def create_app(config_name='default'):
     # with $proxy_add_x_forwarded_for, which appends the real peer address, so the
     # rightmost value is the one nginx observed and cannot be spoofed by a client.
     # Gunicorn binds 127.0.0.1 only, so nginx is the sole possible source.
+    #
+    # Alan 12/25/26 - x_host stays 0. nginx sends the real host in Host and does
+    # not set X-Forwarded-Host, so trusting that header let any client choose the
+    # domain in every absolute link built here, tree links included.
     if app.config.get('TRUST_PROXY_HEADERS', True):
         from werkzeug.middleware.proxy_fix import ProxyFix
-        app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
+        app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=0)
 
     # Fail loud if SECRET_KEY is missing or still the dev fallback in production.
     # SECRET_KEY signs session cookies, CSRF tokens, and remember-me cookies; a
@@ -533,10 +537,10 @@ def create_app(config_name='default'):
     # deployment.
     @app.context_processor
     def inject_canonical_url():
-        def canonical_url():
+        def canonical_url(path=None):
             from flask import request
             base = (app.config.get('CANONICAL_BASE_URL') or 'https://dikarya.us').rstrip('/')
-            return base + request.path
+            return base + (path or request.path)
         return {'canonical_url': canonical_url}
 
     # Register CLI commands

@@ -187,6 +187,18 @@ def test_backfill_counts_is_repeatable_and_keeps_updated_at(app):
     assert {j.updated_at for j in Job.query} == {before}
 
 
+def test_an_unreadable_job_file_does_not_erase_stored_ids(app):
+    for job_id, info in (("brkn", "{not json"), ("miss", None)):
+        add_job(job_id, info=info, mycomap_blast_id=7)
+        result = app.test_cli_runner().invoke(backfill_mycomap_ids_command, [])
+        assert result.exit_code == 0, result.output
+        db.session.expire_all()
+        job = db.session.get(Job, job_id)
+        assert job.mycomap_blast_id == 7
+        set_mycomap_ids(job)
+        assert job.mycomap_blast_id == 7
+
+
 def test_clone_records_its_sources_url(app):
     from app.api.routes import _cloned_mycomap_url
 

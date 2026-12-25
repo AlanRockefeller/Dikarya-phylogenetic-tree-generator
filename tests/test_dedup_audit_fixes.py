@@ -129,6 +129,16 @@ class SparseMetadataTests(unittest.TestCase):
         self.assertEqual(removed, [])
         self.assertTrue(metadata[0]["blast_query"])
 
+    def test_type_status_reaches_a_survivor_without_metadata(self):
+        text = _fasta(("iNat123456 pasted", SEQUENCE), ("iNat123456 local", SEQUENCE[:-3]))
+        _text, metadata, removed = dedup.dedupe_by_observation(text, [
+            {"name": "iNat123456 local", "mycomap_type_status": "holotype",
+             "mycomap_type_material": "holotype of Foo bar"}])
+        self.assertEqual(len(removed), 1)
+        kept = [row for row in metadata if row["name"].startswith("iNat123456 pasted")]
+        self.assertEqual([row.get("mycomap_type_status") for row in kept], ["holotype"])
+        self.assertEqual(kept[0]["mycomap_type_material"], "holotype of Foo bar")
+
     def test_failure_leaves_caller_metadata_untouched(self):
         text = _fasta(("iNat123456 a", SEQUENCE), ("iNat123456 b", SEQUENCE[:-3]))
         metadata = [{"name": "iNat123456 a"}, {"name": "iNat123456 b", "blast_query": True}]

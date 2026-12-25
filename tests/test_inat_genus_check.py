@@ -57,3 +57,16 @@ def test_same_genus_keeps_mycomap_name():
     assert _apply_inat_genus_check(
         _observation("Hypomyces lactifluorum"), OBS, sequences, "Hypomyces") == {}
     assert sequences[1]["taxon"] == WRONG
+
+
+def test_another_collections_genbank_name_is_no_evidence():
+    other = "GGCCTTAA"
+    sequences = prefer_local_mycomap_taxa([
+        {"name": f"PZ011502 {RIGHT}", "accession": "PZ011502", "taxon": RIGHT,
+         "sequence": other, "hit_source": "ncbi"},
+        {"name": f"iNat17338188 {WRONG}", "taxon": WRONG, "sequence": other, "hit_source": "local"},
+        {"name": f"iNat{OBS} {WRONG}", "taxon": WRONG, "sequence": "ACGTTGCA", "hit_source": "local"},
+    ])
+    before = [s["name"] for s in sequences]
+    assert _apply_inat_genus_check(_observation(), OBS, sequences, "Panaeolus") == {}
+    assert [s["name"] for s in sequences] == before

@@ -475,3 +475,15 @@ def test_mycomap_record_cards_need_the_tips_dna(tmp_path, monkeypatch):
     assert cards["mm:12"]["status"] == "different_dna" and not cards["mm:12"].get("title")
     assert cards["mm:5"]["status"] == cards["mm:6"]["status"] == "ok"
     assert not any("sequence" in card for card in cards.values())
+
+
+def test_one_tips_dna_does_not_vouch_for_another_with_the_same_number(tmp_path):
+    dna = "ACGTTGCA" * 20
+    right, wrong = "unlabelled_7 MycoMap#368555", "unlabelled_8 MycoMap#368555"
+    job_dir = _write_job(tmp_path, [])
+    (job_dir / "input" / "input_raw.fasta").write_text(
+        f">{right}\n{dna}\n>{wrong}\n{'AACC' * 40}\n")
+    names = trs.tip_refs_for_job(job_dir, [])["names"]
+    cards = {"mm:368555": {**trs._empty_card("mm:368555", "mycomap"), "status": "ok", "sequence": dna}}
+    assert trs.check_mycomap_cards(job_dir, names, cards) == {wrong: ["mm:368555"]}
+    assert cards["mm:368555"]["status"] == "ok"

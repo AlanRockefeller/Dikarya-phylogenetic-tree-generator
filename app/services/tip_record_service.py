@@ -891,13 +891,17 @@ def mycomap_card(item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 
 
 def check_mycomap_cards(job_dir: Path, names: Dict[str, List[str]],
-                        records: Dict[str, Dict[str, Any]]) -> None:
+                        records: Dict[str, Dict[str, Any]]) -> Dict[str, List[str]]:
     """Keep a MycoMap.org card only when its DNA is the tip's; edits ``records``.
 
     The number alone proves nothing: a label can be typed by anyone, and
     MycoMap.com's own record ids are a different series (see
     _labelled_record_url() in mycomap_sequence_link_service.py). Records whose
     ids were merged into one label stand or fall together.
+
+    Two tips can name one record while only one of them has its DNA. The card
+    stays for that one, and the answer, ``{header: [refs]}``, lists the tips it
+    must not be shown for.
     """
     from app.services.artifact_storage import artifact_exists, open_artifact
     from app.services.fasta_utils import parse_fasta_records
@@ -907,13 +911,14 @@ def check_mycomap_cards(job_dir: Path, names: Dict[str, List[str]],
               if any(ref.startswith("mm:") and records.get(ref, {}).get("status") == "ok"
                      for ref in refs)}
     if not wanted:
-        return
+        return {}
     tips: Dict[str, str] = {}
     path = Path(job_dir) / "input" / "input_raw.fasta"
     if artifact_exists(path):
         with open_artifact(path, "rt", encoding="utf-8", errors="replace") as handle:
             tips = {header.strip(): sequence for header, sequence in parse_fasta_records(handle.read())}
     matched = set()
+    different: Dict[str, List[str]] = {}
     for header, refs in wanted.items():
         orientations = [dna for dna in _sequence_orientations(tips.get(header)) if len(dna) >= 100]
         for ref in refs:
@@ -923,12 +928,15 @@ def check_mycomap_cards(job_dir: Path, names: Dict[str, List[str]],
                     dna in record_dna or record_dna in dna for dna in orientations):
                 matched.update(refs)
                 break
+        else:
+            different[header] = [ref for ref in refs if ref.startswith("mm:")]
     for ref in {ref for refs in wanted.values() for ref in refs if ref in records}:
         card = records[ref]
         if card.get("status") == "ok" and ref not in matched:
             records[ref] = {**_empty_card(ref, "mycomap"), "status": "different_dna"}
         else:
             records[ref] = {key: value for key, value in card.items() if key != "sequence"}
+    return different
 
 
 def _format_authors(authors: List[str]) -> str:

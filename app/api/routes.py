@@ -4972,9 +4972,10 @@ def job_tip_records(job_id):
         mapping = tip_refs_for_job(job_dir, sequence_metadata)
         names = mapping.get("names") or {}
         result = resolve_tip_records(job_id, job_refs(names))
-        check_mycomap_cards(job_dir, names, result["records"])
+        different_dna = check_mycomap_cards(job_dir, names, result["records"])
         local = local_cards_for_job(job_dir, sequence_metadata, names, blast_url)
-        response = jsonify({"status": "ok", "names": names, "local": local, **result})
+        response = jsonify({"status": "ok", "names": names, "local": local,
+                            "different_dna": different_dna, **result})
         response.headers["Cache-Control"] = "no-store"
         return response
     except Exception as e:

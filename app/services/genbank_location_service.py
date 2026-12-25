@@ -356,8 +356,11 @@ def _confirm_no_such_records(accessions: List[str],
             "GenBank location fetch failed for %s...: NCBI refused the request and "
             "did not return the control record either", accessions[:3])
         return None
+    asked_for_control = any(
+        str(accession or "").strip().upper().split(".", 1)[0] == _EFETCH_CONTROL_ACCESSION
+        for accession in accessions)
     returned = set(parsed.get("by_acc") or {}) - {_EFETCH_CONTROL_ACCESSION}
-    if returned:
+    if returned or asked_for_control:
         # The refusal was NCBI's own failure: the records exist after all.
         return xml_text
     logger.info("event=genbank.accession_not_found accessions=%s",

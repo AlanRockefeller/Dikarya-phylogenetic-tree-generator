@@ -114,6 +114,8 @@ def _reads_as_short_name(text):
         return False
     if not any(c.isalpha() and c.upper() not in VALID_DNA_SYMBOLS for c in bare):
         return False
+    if re.search(r"N{3}|-{3}", bare, re.IGNORECASE):
+        return False  # a run of unread bases or gaps ("NNNNXNNNN"), not a name
     plain = sum(1 for c in bare if c.upper() in "ACGT")
     return plain < 0.5 * len(bare)
 
@@ -463,6 +465,8 @@ def _reads_as_damaged_dna(token):
         return False
     plain = sum(1 for c in token if c.upper() in "ACGTUN-")
     return (len(token) >= 10 and plain >= 0.8 * len(token)) or (
+        # Shorter only when it is all letters but one: "ACGTXACGT", not "CAT-1".
+        len(token) >= 8 and token.isalpha() and plain >= len(token) - 1) or (
         len(token) >= TABLE_SEQUENCE_MIN_BASES and not _looks_like_header_text(token))
 
 

@@ -128,8 +128,13 @@ def main(argv=None) -> int:
     if args.all:
         status = 0
         for post in sorted(p for p in TAXA.iterdir() if (p / "index.html").is_file()):
+            text = (post / "index.html").read_text(encoding="utf-8", errors="replace")
+            if not _JOB_LINK.search(text):
+                print(f"{post.name}: no tree link; skipped")
+                continue
             try:
-                draw(post.name)
+                if draw(post.name):
+                    status = 1
             except Exception as exc:  # one bad tree must not stop the rest
                 print(f"{post.name}: failed: {exc}", file=sys.stderr)
                 status = 1

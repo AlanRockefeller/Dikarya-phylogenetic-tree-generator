@@ -733,6 +733,8 @@ def uniquify_fasta_identifiers(fasta_text: str) -> tuple[str, dict]:
         # (submitted header, header the tools see), one pair per kept record,
         # so a caller can follow a flagged record through a rename.
         "header_map": header_map,
+        # The final header of every record passed in, in order.
+        "final_headers": [final for _header, final in header_map],
     }
     return _format_fasta_records(unique_records), stats
 
@@ -769,7 +771,8 @@ def record_blast_query_final_header(job_params: dict, header_map) -> Optional[st
 
 
 def remap_outgroup_to_final_header(job_params: dict, header_map,
-                                   cause: str = "ID uniquification") -> Optional[str]:
+                                   cause: str = "ID uniquification",
+                                   selected: Optional[str] = None) -> Optional[str]:
     """Follow the selected outgroup through ID uniquification.
 
     Headers "X first" and "X" with outgroup "X" name the second record
@@ -778,8 +781,12 @@ def remap_outgroup_to_final_header(job_params: dict, header_map,
     way the submit-time check did (exact header, else a unique first token)
     against the headers *before* the rename, and when that record was renamed,
     store its final header. Returns the new outgroup, or None if unchanged.
+
+    ``selected`` is the outgroup as it stood before ``header_map``'s first names,
+    when an earlier rename has already moved ``job_params["outgroup"]`` on.
     """
-    outgroup = str(job_params.get("outgroup") or "").strip()
+    current = str(job_params.get("outgroup") or "").strip()
+    outgroup = str(selected or "").strip() or current
     if not outgroup or not header_map:
         return None
     pairs = [(str(original).strip(), str(final).strip())
@@ -791,7 +798,7 @@ def remap_outgroup_to_final_header(job_params: dict, header_map,
     if len({final for _original, final in matches}) != 1:
         return None
     original, final = matches[0]
-    if original == final:
+    if final == current or (original == final and outgroup == current):
         return None
     job_params["outgroup"] = final
     logger.info("Outgroup %r follows its record through %s to %r",
@@ -845,15 +852,19 @@ def apply_mycomap_names_to_job(job_params: dict, fasta_text: str) -> tuple[str, 
 def dedupe_and_uniquify_fasta(fasta_text: str) -> tuple[str, dict]:
     """Drop exact records, then make the surviving tool identifiers unique."""
     records = parse_fasta_records(fasta_text)
-    seen_exact: set[tuple[str, str]] = set()
+    seen_exact: dict[tuple[str, str], int] = {}
     kept: list[tuple[str, str]] = []
     for record in records:
         if record in seen_exact:
             continue
-        seen_exact.add(record)
+        seen_exact[record] = len(kept)
         kept.append(record)
 
     unique_fasta, stats = uniquify_fasta_identifiers(_format_fasta_records(kept))
+    finals = stats["final_headers"]
+    # A dropped copy ends up under the header of the record it repeated.
+    stats["final_headers"] = ([finals[seen_exact[record]] for record in records]
+                              if len(finals) == len(kept) else [])
     stats["input_records"] = len(records)
     stats["dropped_exact_duplicates"] = len(records) - len(kept)
     return unique_fasta, stats
@@ -2446,6 +2457,8 @@ def run_phylo_job(job_params: dict) -> dict:
             validate_dna_fasta(final_fasta)
             # Before the IDs are made unique, so the header map below starts
             # from the names the tree will show.
+            submitted_outgroup = job_params.get("outgroup")
+            submitted_headers = [header for header, _seq in parse_fasta_records(final_fasta)]
             final_fasta, names_changed, names_replaced = apply_mycomap_names_to_job(
                 job_params, final_fasta)
             if names_changed:
@@ -2463,7 +2476,18 @@ def run_phylo_job(job_params: dict) -> dict:
                 final_fasta, stats = dedupe_and_uniquify_fasta(final_fasta)
             input_raw_path.write_text(final_fasta, encoding="utf-8")
             record_blast_query_final_header(job_params, stats.get("header_map"))
-            if remap_outgroup_to_final_header(job_params, stats.get("header_map")):
+            # From the submitted headers straight to the final ones: MycoMap's
+            # name can make two headers equal, and only the submitted ones still
+            # say which of the two was selected.
+            final_headers = stats.get("final_headers") or []
+            if len(final_headers) == len(submitted_headers):
+                outgroup_moved = remap_outgroup_to_final_header(
+                    job_params, list(zip(submitted_headers, final_headers)),
+                    selected=submitted_outgroup)
+            else:
+                outgroup_moved = remap_outgroup_to_final_header(
+                    job_params, stats.get("header_map"))
+            if outgroup_moved:
                 _save_job_params(input_info_path, job_params)
 
             logger.info(

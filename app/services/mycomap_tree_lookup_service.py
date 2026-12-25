@@ -73,9 +73,15 @@ def stored_mycomap_url(job_id: str, metrics_url=None) -> Tuple[str, bool]:
 
 
 def set_mycomap_ids(db_job) -> None:
-    """Set both id columns from the job's URL. Never raises, never commits."""
+    """Set both id columns from the job's URL. Never raises, never commits.
+
+    When input_info.json cannot be read and nothing else names a URL, the ids
+    already stored are kept: an unknown source is not the absence of one.
+    """
     try:
-        url, _ = stored_mycomap_url(db_job.id, provenance_url(db_job.metrics))
+        url, readable = stored_mycomap_url(db_job.id, provenance_url(db_job.metrics))
+        if not url and not readable:
+            return
         db_job.mycomap_blast_id, db_job.mycomap_sequence_id = ids_from_url(url)
     except Exception:
         logger.exception("event=mycomap_tree_lookup.set_ids_failed job=%s",
