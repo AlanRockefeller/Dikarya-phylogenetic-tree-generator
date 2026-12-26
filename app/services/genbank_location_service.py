@@ -76,7 +76,7 @@ def _clean_location_text(value: str) -> str:
 # segments below the country consistently -- "USA: Seattle, King County,
 # Washington" and "USA: Washington, Seattle" are both written -- so when one of
 # these appears anywhere in the value it is the segment worth keeping.
-_ADMIN_REGION_NAMES = frozenset({
+_US_STATE_NAMES = frozenset({
     "alabama", "alaska", "arizona", "arkansas", "california", "colorado",
     "connecticut", "delaware", "florida", "georgia", "hawaii", "idaho",
     "illinois", "indiana", "iowa", "kansas", "kentucky", "louisiana", "maine",
@@ -86,11 +86,69 @@ _ADMIN_REGION_NAMES = frozenset({
     "oklahoma", "oregon", "pennsylvania", "rhode island", "south carolina",
     "south dakota", "tennessee", "texas", "utah", "vermont", "virginia",
     "washington", "west virginia", "wisconsin", "wyoming",
+    "district of columbia",
+})
+_ADMIN_REGION_NAMES = _US_STATE_NAMES | frozenset({
     "alberta", "british columbia", "manitoba", "new brunswick",
     "newfoundland and labrador", "northwest territories", "nova scotia",
     "nunavut", "ontario", "prince edward island", "quebec", "saskatchewan",
     "yukon",
 })
+
+# Alan 12/23/26 - Postal abbreviations, which GenBank values also use
+# ("USA: The Adirondack Park, Saranac Lake, NY, US"). Matched only as a whole
+# upper-case segment and only for their own country, since several are words
+# or another country's code (IN, OR, ME, ON, CA).
+_US_STATE_ABBREVIATIONS = {
+    "AL": "Alabama", "AK": "Alaska", "AZ": "Arizona", "AR": "Arkansas",
+    "CA": "California", "CO": "Colorado", "CT": "Connecticut", "DE": "Delaware",
+    "DC": "District of Columbia", "FL": "Florida", "GA": "Georgia",
+    "HI": "Hawaii", "ID": "Idaho", "IL": "Illinois", "IN": "Indiana",
+    "IA": "Iowa", "KS": "Kansas", "KY": "Kentucky", "LA": "Louisiana",
+    "ME": "Maine", "MD": "Maryland", "MA": "Massachusetts", "MI": "Michigan",
+    "MN": "Minnesota", "MS": "Mississippi", "MO": "Missouri", "MT": "Montana",
+    "NE": "Nebraska", "NV": "Nevada", "NH": "New Hampshire", "NJ": "New Jersey",
+    "NM": "New Mexico", "NY": "New York", "NC": "North Carolina",
+    "ND": "North Dakota", "OH": "Ohio", "OK": "Oklahoma", "OR": "Oregon",
+    "PA": "Pennsylvania", "RI": "Rhode Island", "SC": "South Carolina",
+    "SD": "South Dakota", "TN": "Tennessee", "TX": "Texas", "UT": "Utah",
+    "VT": "Vermont", "VA": "Virginia", "WA": "Washington",
+    "WV": "West Virginia", "WI": "Wisconsin", "WY": "Wyoming",
+}
+_CANADIAN_PROVINCE_ABBREVIATIONS = {
+    "AB": "Alberta", "BC": "British Columbia", "MB": "Manitoba",
+    "NB": "New Brunswick", "NL": "Newfoundland and Labrador",
+    "NT": "Northwest Territories", "NS": "Nova Scotia", "NU": "Nunavut",
+    "ON": "Ontario", "PE": "Prince Edward Island", "QC": "Quebec",
+    "SK": "Saskatchewan", "YT": "Yukon",
+}
+
+
+def _region_abbreviations(country: str) -> Dict[str, str]:
+    key = str(country or "").casefold().strip(" .")
+    if key in {"usa", "us", "united states", "united states of america"}:
+        return _US_STATE_ABBREVIATIONS
+    if key in {"canada", "ca"}:
+        return _CANADIAN_PROVINCE_ABBREVIATIONS
+    return {}
+
+
+# Alan 12/19/26 - A tip label names the region below the country only in large
+# countries, where it says a lot about where something grew; in Poland or
+# Switzerland the country is enough. GenBank spellings and ISO codes (MycoMap.org
+# writes "US", "CA").
+_LARGE_COUNTRY_NAMES = frozenset({
+    "usa", "us", "united states", "united states of america",
+    "canada", "ca", "mexico", "mx", "brazil", "br", "argentina", "ar",
+    "russia", "ru", "russian federation", "china", "cn", "india", "in",
+    "australia", "au",
+})
+
+
+def country_keeps_region(country: str) -> bool:
+    """True when a label should name the state/province below this country."""
+    return str(country or "").casefold().strip(" .") in _LARGE_COUNTRY_NAMES
+
 
 # A region name is a couple of words ("British Columbia", "Baja California
 # Sur"); anything longer is prose about the collection site.
@@ -113,6 +171,9 @@ def shorten_location(value: str) -> str:
     ``USA: Colorado, Jefferson County``           -> ``USA: Colorado``
     ``USA: Seattle, King County, Washington``     -> ``USA: Washington``
     ``Switzerland: Stein, Mastrils, Landquart, Graubuenden`` -> ``Switzerland``
+    ``Poland: Tatra Mountains``                   -> ``Poland``
+
+    Only large countries keep a region (``country_keeps_region``).
 
     Returns the cleaned original when it has no country/region structure to
     trim, so a value that is already short passes through untouched.
@@ -130,10 +191,16 @@ def shorten_location(value: str) -> str:
     segments = [part for part in segments if part]
     if not segments:
         return country
+    if not country_keeps_region(country):
+        return country
 
     for segment in segments:
         if segment.casefold() in _ADMIN_REGION_NAMES:
             return f"{country}: {segment}"
+    abbreviations = _region_abbreviations(country)
+    for segment in segments:
+        if segment in abbreviations:
+            return f"{country}: {abbreviations[segment]}"
 
     first = segments[0]
     if (len(segments) <= _MAX_SEGMENTS_KEEPING_FIRST
@@ -246,9 +313,65 @@ def _location_from_record(record: Dict) -> str:
     return ""
 
 
+# Alan 12/20/26 - NCBI answers a request for ONE accession it does not have
+# with HTTP 400 ("Failed to retrieve sequence: LK11912000"), where the same id
+# beside others just comes back absent from an HTTP 200. The 400 was read as an
+# outage: the id was never cached as not found, so every view of a tree with an
+# accession-shaped voucher label (LK11912000 is a collection number) asked NCBI
+# again and logged an ERROR (jobs a790, p27v). NCBI is also known to give that
+# same answer for a real record when its sequence backend is failing, so the
+# refusal is believed only after the id is asked for again beside a record that
+# certainly exists: the control coming back without it is a real "no such
+# record"; anything else stays a failed lookup.
+_EFETCH_CONTROL_ACCESSION = "MW592827"   # Amanita sp. 'NW04' ITS, a small record
+_EMPTY_GBSET_XML = '<?xml version="1.0" encoding="UTF-8" ?>\n<GBSet>\n</GBSet>\n'
+
+
+def _refusal_names_every_id(body: str, accessions: List[str]) -> bool:
+    """True when an efetch error says each requested id could not be retrieved.
+
+    NCBI spaces the message out letter by letter ("F a i l e d  t o  ..."), so
+    it is compared with all whitespace removed.
+    """
+    compact = re.sub(r"\s+", "", str(body or "")).upper()
+    wanted = [str(accession or "").strip().upper() for accession in accessions]
+    return bool(wanted) and all(
+        accession and (f"FAILEDTORETRIEVESEQUENCE:{accession}" in compact
+                       or f"FAILEDTOUNDERSTANDID:{accession}" in compact)
+        for accession in wanted
+    )
+
+
+def _confirm_no_such_records(accessions: List[str],
+                             deadline: Optional[float]) -> Optional[str]:
+    """Re-ask beside the control record; XML to parse, or None when unsure."""
+    xml_text = _fetch_annotation_xml(
+        list(accessions) + [_EFETCH_CONTROL_ACCESSION], deadline=deadline,
+        confirming=True)
+    if not xml_text:
+        return None
+    parsed = _parse_genbank_xml(xml_text)
+    if parsed.get("parse_error") or _EFETCH_CONTROL_ACCESSION not in (parsed.get("by_acc") or {}):
+        logger.error(
+            "GenBank location fetch failed for %s...: NCBI refused the request and "
+            "did not return the control record either", accessions[:3])
+        return None
+    asked_for_control = any(
+        str(accession or "").strip().upper().split(".", 1)[0] == _EFETCH_CONTROL_ACCESSION
+        for accession in accessions)
+    returned = set(parsed.get("by_acc") or {}) - {_EFETCH_CONTROL_ACCESSION}
+    if returned or asked_for_control:
+        # The refusal was NCBI's own failure: the records exist after all.
+        return xml_text
+    logger.info("event=genbank.accession_not_found accessions=%s",
+                ",".join(str(accession) for accession in accessions[:10]))
+    return _EMPTY_GBSET_XML
+
+
 def _fetch_annotation_xml(accessions: List[str],
                           deadline: Optional[float] = None,
-                          raise_unsent: bool = False) -> Optional[str]:
+                          raise_unsent: bool = False,
+                          confirming: bool = False) -> Optional[str]:
     """Fetch GenBank XML for a batch, without the sequence data.
 
     ``deadline`` is a ``time.monotonic()`` instant this call must not run past.
@@ -293,6 +416,10 @@ def _fetch_annotation_xml(accessions: List[str],
         response = _ncbi_request("POST", NCBI_EFETCH_URL, data=params,
                                  max_retries=max_retries, deadline=deadline,
                                  timeout=(connect_timeout, read_timeout))
+        if (response.status_code == 400 and not confirming
+                and _refusal_names_every_id(response.text, accessions)):
+            # "No such record", if NCBI still says so beside a record that exists.
+            return _confirm_no_such_records(accessions, deadline)
         response.raise_for_status()
         return response.text
     except BudgetExhaustedBeforeSend:
@@ -335,15 +462,19 @@ def fetch_annotation_records(accessions: List[str],
                 yield rest, None
             return
         try:
+            # Alan 12/18/26 - Always raise: a caller without an unasked list
+            # (lookup_locations, the observation lookup) otherwise kept asking
+            # the pacer for every later batch during the same cooldown.
             xml_text = _fetch_annotation_xml(batch, deadline=deadline,
-                                             raise_unsent=unasked is not None)
+                                             raise_unsent=True)
         except BudgetExhaustedBeforeSend:
             # Alan 12/16/26 - The pacer had no slot before the deadline; every
             # later batch would ask Redis only to be refused the same way, so
             # report them all as unasked now.
             for remaining_start in range(start, len(accessions), EFETCH_BATCH_SIZE):
                 rest = accessions[remaining_start:remaining_start + EFETCH_BATCH_SIZE]
-                unasked.extend(rest)
+                if unasked is not None:
+                    unasked.extend(rest)
                 yield rest, None
             return
         if not xml_text:

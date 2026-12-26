@@ -500,12 +500,9 @@ def build_recompute_job_params(
         trim_terminal_overhangs=_bool_param(params_dict, "trim_terminal_overhangs", True),
     )
 
-    # Mirror the worker's per-method model default so a recompute of an IQ-TREE
-    # job that never stored a model runs ModelFinder rather than a fixed GTR+G.
-    default_model = (
-        Config.DEFAULT_IQTREE_MODEL
-        if tree_method == "iqtree" else Config.DEFAULT_ML_MODEL
-    )
+    # Same per-method model default as the worker, so a recompute of an IQ-TREE
+    # or MrBayes job that never stored a model runs ModelFinder, not GTR+G.
+    default_model = Config.default_tree_model(tree_method)
 
     tree_params = TreeBuilderParams(
         method=tree_method,
@@ -819,6 +816,15 @@ def rotate_node(job_dir: Path, tree_json: Dict, node_id: str) -> Dict:
             raise TreeEditRefused("Unknown internal node", "rotate_node_not_found")
 
         target_clade.clades.reverse()
+        # The viewer sorts the children of a contracted zero-length polytomy itself,
+        # so file order alone cannot show this rotation there. It reverses the nodes
+        # listed here; rotating again takes the node off the list.
+        stable_id = _stable_internal_node_id(target_clade)
+        rotated = [value for value in tree_json.get("rotated_node_ids") or []
+                   if value != stable_id]
+        if stable_id and len(rotated) == len(tree_json.get("rotated_node_ids") or []):
+            rotated.append(stable_id)
+        tree_json["rotated_node_ids"] = rotated
 
         valid_path = job_dir / "tree"
         valid_path.mkdir(parents=True, exist_ok=True)
@@ -948,7 +954,22 @@ def prune_taxa(job_dir: Path, tree_json: Dict, taxa_names: List[str]) -> Dict:
             auto_modes = ("auto", "most_divergent_hit")
             tree_json["needs_sequence_of_interest"] = (tree_json.get("root_mode") or "").lower() in auto_modes
              
+        # A node's stable ID hashes its tips, so pruning renames every node above
+        # the pruned tips; carry the user's rotations over to the new IDs.
+        rotated_ids = set(tree_json.get("rotated_node_ids") or [])
+        rotated_clades = [
+            clade for clade in tree.get_nonterminals()
+            if len(clade.clades) > 1 and _stable_internal_node_id(clade) in rotated_ids
+        ] if rotated_ids else []
+
         _remove_clades(tree, to_prune)
+
+        if rotated_ids:
+            surviving = {id(clade) for clade in tree.get_nonterminals()}
+            tree_json["rotated_node_ids"] = [
+                _stable_internal_node_id(clade) for clade in rotated_clades
+                if id(clade) in surviving and len(clade.clades) > 1
+            ]
 
         # Save
         valid_path = job_dir / "tree"
@@ -1324,6 +1345,7 @@ def apply_state_to_structure(node: Dict, renames: Dict, pruned_taxa: Set[str]):
 def _write_rerooted_tree(job_dir: Path, tree_json: Dict, tree, root_target: str) -> Dict:
     """Persist an already rerooted Bio.Phylo tree and mirror it into tree state."""
     ladderize_tree(tree, focal_tip=tree_json.get("sequence_of_interest"))
+    tree_json.pop("rotated_node_ids", None)  # ladderizing undid every rotation
 
     new_structure = _clade_to_json(tree.root)
 
@@ -1755,6 +1777,7 @@ def midpoint_root(job_dir: Path, tree_json: Dict) -> Dict:
 
         # Ladderize (Deterministic)
         ladderize_tree(tree, focal_tip=tree_json.get("sequence_of_interest"))
+        tree_json.pop("rotated_node_ids", None)  # ladderizing undid every rotation
 
         # Build structure
         new_structure = _clade_to_json(tree.root)
@@ -1814,6 +1837,7 @@ def undo_midpoint_root(job_dir: Path, tree_json: Dict) -> Dict:
 
         # Ladderize for consistent display
         ladderize_tree(tree, focal_tip=tree_json.get("sequence_of_interest"))
+        tree_json.pop("rotated_node_ids", None)  # ladderizing undid every rotation
 
         # Build structure
         new_structure = _clade_to_json(tree.root)
@@ -2655,6 +2679,8 @@ def commit_recompute_tree_state(job_dir: Path,
             set(state.get("pruned_taxa") or []),
         )
         state["tree_structure"] = structure
+        # The new tree is in the builder's order; no rotation of the old one is in it.
+        state.pop("rotated_node_ids", None)
 
         # Clade annotations are user-authored display metadata, so recompute
         # keeps them: only members whose leaves genuinely disappeared are
@@ -2899,7 +2925,8 @@ def _recompute_tree_staged(
         from app.workers.events import (
             STEP_INPUT, STEP_ORIENT, STEP_BLAST, STEP_ITS, STEP_ALIGN, STEP_TRIM, STEP_TREE, STEP_POST,
             STATE_RUNNING, STATE_DONE, STATE_SKIPPED,
-            publish_step_start, publish_step_done, publish_overview, update_step_meta,
+            publish_step_start, publish_step_done, publish_step_skipped, publish_overview,
+            update_step_meta,
         )
 
         def start_step(step, label, detail="", tool=""):
@@ -2916,6 +2943,8 @@ def _recompute_tree_staged(
 
         def skip_step(step, label):
             update_step_meta(rq_job, step, {"state": STATE_SKIPPED, "label": label})
+            # Alan 12/23/26 - Hides the step's light; skipped steps get no feed line.
+            publish_step_skipped(event_job_id, step)
 
         def overview(message, icon=STATE_RUNNING, key=""):
             publish_overview(event_job_id, message, icon=icon, key=key)
@@ -2952,16 +2981,15 @@ def _recompute_tree_staged(
     if use_current_input:
         if tree_json.get("pruned_taxa"):
             extract_pruned_fasta(input_raw, tree_json, alignment_pruned_path)
-            input_detail = f"{_count_fasta_records(alignment_pruned_path)} queued unpruned sequence(s)"
         else:
             shutil.copy(input_raw, alignment_pruned_path)
-            input_detail = f"{_count_fasta_records(alignment_pruned_path)} queued sequence(s)"
     else:
         extract_pruned_fasta(input_raw, tree_json, alignment_pruned_path)
-        input_detail = f"{_count_fasta_records(alignment_pruned_path)} selected sequence(s)"
+    input_count = _count_fasta_records(alignment_pruned_path)
+    input_detail = f"{input_count} sequence{'' if input_count == 1 else 's'}"
     # One feed line per step: finish_step() already draws the completed line,
     # so a matching overview() only repeated it under a "still running" icon.
-    finish_step("input", f"Recompute input ready: {input_detail}")
+    finish_step("input", f"Input ready: {input_detail}")
     skip_step("orient", "Orientation Check (skipped)")
     skip_step("blast", "BLAST Search (skipped)")
     skip_step("its", "ITS Region Extraction (skipped)")
@@ -2992,8 +3020,11 @@ def _recompute_tree_staged(
         orient_uncertain_headers=orient_uncertain,
         orient_unclassified_headers=orient_unclassified,
     )
-    align_detail = f"{_count_fasta_records(alignment_pruned_aligned_path)} sequence(s) aligned"
-    finish_step("align", f"Alignment complete: {align_detail}")
+    aligned_count = _count_fasta_records(alignment_pruned_aligned_path)
+    finish_step(
+        "align",
+        f"Alignment complete: {aligned_count} sequence{'' if aligned_count == 1 else 's'}",
+    )
     
     # 4. Re-trim
     trim_params = job_params.trimming_params or TrimmingParams(method="none")
@@ -3014,11 +3045,6 @@ def _recompute_tree_staged(
             trim_terminal_overhangs=False,
         )
         skip_step("trim", trim_label)
-        # skip_step() only records meta, so this is the step's one live line.
-        # key matches job_status.js's skip:<step> line rebuilt from job.meta, so
-        # a reconnecting page shows this once. "skipped" is STATE_SKIPPED, which
-        # is not imported when events are off.
-        overview("Trimming skipped (method: none)", icon="skipped", key="skip:trim")
     else:
         start_step("trim", trim_label, "", tool=trim_tool)
         trim_stats = run_trimming(
@@ -3041,7 +3067,13 @@ def _recompute_tree_staged(
     
     from app.services.tree_builder_service import run_tree_builder
     tree_method = (tree_params.method or "nj").lower()
-    start_step("tree", f"Tree Building ({tree_method.upper()})", tree_params.model or "", tool=tree_method)
+    try:
+        from app.workers.tasks import _tree_method_display
+        method_label = _tree_method_display(tree_method)
+    except Exception:
+        method_label = str(tree_method or "").upper()
+    # Alan 12/23/26 - Display name, as the first run shows it, not "IQTREE_FAST".
+    start_step("tree", f"Tree Building ({method_label})", tree_params.model or "", tool=tree_method)
     metadata = run_tree_builder(
         alignment_pruned_trimmed_path,
         tree_pruned_newick,
@@ -3056,11 +3088,6 @@ def _recompute_tree_staged(
     # metadata so Generation Details never combines new final dimensions with
     # the old terminal-crop counts.
     metadata["trimming_details"] = trim_stats
-    try:
-        from app.workers.tasks import _tree_method_display
-        method_label = _tree_method_display(tree_method)
-    except Exception:
-        method_label = str(tree_method or "").upper()
     finish_step("tree", f"Tree rebuilt using {method_label}")
     
     # 6. Update State

@@ -14,6 +14,15 @@
 # (the installed file was identical to this one before that edit).
 # 2026-12-08: the TrypLabs include copied back from the installed file, then the
 # 502/504 error page (map + error_page + two internal locations) added.
+# 2026-12-23: www.dikarya.us now 301s to https://dikarya.us. It used to serve
+# every page itself, and Google Search Console showed both hosts indexed
+# separately (www.dikarya.us/finder and /about drew their own impressions),
+# which splits ranking between two copies of each page. Port 80 sends www
+# straight to the bare host in one hop.
+# 2026-12-25: /api/ is served on www again and only the rest redirects (map
+# $dikarya_www_page). A client following a 301 repeats a POST as a GET without
+# its body, and most drop the Authorization header when the host changes, so
+# API submissions to https://www.dikarya.us failed.
 
 # 2026-12-08: Dikarya's own page (or JSON, under /api/) instead of nginx's bare
 # "502 Bad Gateway" while Gunicorn is restarting or too slow. The files are
@@ -28,6 +37,14 @@ map $uri $dikarya_unavailable_page {
     default  /__dikarya_unavailable.html;
 }
 
+# 1 for a page asked for on www, which has one address (the bare host); "" for
+# /api/ there and for everything on the bare host.
+map "$host$uri" $dikarya_www_page {
+    ~^www\.dikarya\.us/api/  "";
+    ~^www\.dikarya\.us/  1;
+    default  "";
+}
+
 server {
     server_name dikarya.us www.dikarya.us;
     include snippets/tryplabs-staging.conf;  # TrypLabs staging, 2026-12-08 (~alan/tryplabs-staging-nginx-20261208.sh)
@@ -40,6 +57,10 @@ server {
     # ImageBot alone was 88% of all requests in the 12-14 Aug 2026 sample.
     if ($blocked_bot) {
         return 403;
+    }
+
+    if ($dikarya_www_page) {
+        return 301 https://dikarya.us$request_uri;
     }
 
     # Served straight off disk so crawlers fetching it cost no Python at all.
@@ -263,7 +284,7 @@ server {
 }
 server {
     if ($host = www.dikarya.us) {
-        return 301 https://$host$request_uri;
+        return 301 https://dikarya.us$request_uri;
     } # managed by Certbot
 
 

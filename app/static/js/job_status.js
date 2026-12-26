@@ -364,14 +364,11 @@ class JobStatusClient {
             this._stepLabels[stepKey] = label;
             if (step.started_at) this._stepStarts[stepKey] = step.started_at * 1000;
 
-            if (step.state === 'skipped') {
-                this.appendOverview({
-                    message: step.detail || `${label} skipped`,
-                    icon: 'skipped',
-                    key: `skip:${stepKey}`,
-                });
-                return;
-            }
+            // Alan 12/23/26 - The feed lists work that was done. A skipped step
+            // ("ITS extraction skipped (not requested)") gets no line, and
+            // neither does Post-Processing (see _isQuietStep).
+            if (step.state === 'skipped') return;
+            if (this._isQuietStep(stepKey) && step.state !== 'failed') return;
 
             if (step.state === 'running' || step.state === 'done' || step.state === 'failed') {
                 const startItem = this.appendOverview({
@@ -412,7 +409,8 @@ class JobStatusClient {
         if (job.status === 'queued' && this._feedItems.size === 0) {
             // Alan 7/18/26 - Identify the high-priority Mushroom Observer lane without claiming the current task can be preempted.
             const waitingMessage = job.meta?.source === 'mushroom_observer_single_tree'
-                ? 'Mushroom Observer tree queued in the high-priority lane; waiting for the worker to finish its current task.'
+                // Alan 12/23/26 - Shorter; "high-priority lane" meant nothing to a reader.
+                ? 'Mushroom Observer tree queued; it starts when the worker finishes its current task.'
                 : 'Job queued; waiting for a worker to start it.';
             // Alan 7/18/26 - Keep the queue state visible until normal worker overview events arrive.
             this.appendOverview({ message: waitingMessage, icon: 'running', key: 'job:queued' });
@@ -420,6 +418,13 @@ class JobStatusClient {
 
         // 4. Handle terminal states
         if (job.status === 'completed') {
+            // Alan 12/23/26 - Same key as the worker's live "Job complete" line.
+            this.appendOverview({
+                message: 'Job complete',
+                icon: 'done',
+                ts: this._parseTimestamp(job.ended_at),
+                key: 'job:completed',
+            });
             this.showSuccessState(job.result_files);
 
             // Check for transition from running -> completed via snapshot (missed event case)
@@ -476,9 +481,19 @@ class JobStatusClient {
             case 'log':
                 this.appendLog(event);
                 break;
+            case 'step_skipped':
+                this.handleStepSkipped(event);
+                break;
             case 'overview':
+                // Alan 12/23/26 - A worker started before step_skipped existed
+                // still announces skips as "skip:<step>" overview lines; treat
+                // them as step_skipped and print nothing.
+                if (String(event.key || '').startsWith('skip:')) {
+                    this.handleStepSkipped({ step: event.key.slice(5) });
+                    break;
+                }
                 // Server-sent messages carry their own key when they have a
-                // meta-backed twin (the skip notices); otherwise dedupe on text.
+                // meta-backed twin ("Job started"); otherwise dedupe on text.
                 this.appendOverview({
                     ...event,
                     key: event.key || `msg:${event.message}`,
@@ -546,14 +561,9 @@ class JobStatusClient {
     }
 
     handleStepStart(event) {
-        // Show optional steps when they start (blast, trim)
-        const optionalSteps = ['blast', 'its', 'trim'];
-        if (optionalSteps.includes(event.step)) {
-            const stepEl = this.stepElements[event.step];
-            if (stepEl) {
-                stepEl.style.display = '';
-            }
-        }
+        // A step that starts is part of this job, so its light is shown
+        const stepEl = this.stepElements[event.step];
+        if (stepEl) stepEl.style.display = '';
 
         // Update timeline
         this.updateStepState(event.step, 'running');
@@ -566,6 +576,8 @@ class JobStatusClient {
         const startedAt = event.ts ? event.ts * 1000 : Date.now();
         this._stepStarts[event.step] = startedAt;
         this._noteActivity();
+        // Alan 12/23/26 - Its light still runs; the feed skips its line.
+        if (this._isQuietStep(event.step)) return;
         const item = this.appendOverview({
             message: `Starting ${event.label}...`,
             icon: 'running',
@@ -586,6 +598,8 @@ class JobStatusClient {
         // Add to overview
         this._noteActivity();
         this._freezeLiveEntry();
+        // Alan 12/23/26 - See _isQuietStep.
+        if (this._isQuietStep(event.step)) return;
         const started = this._stepStarts[event.step];
         this.appendOverview({
             message: event.detail || `${this._stepLabels[event.step] || event.step} complete`,
@@ -594,6 +608,23 @@ class JobStatusClient {
             duration: started ? ((event.ts ? event.ts * 1000 : Date.now()) - started) / 1000 : null,
             key: `done:${event.step}`,
         });
+    }
+
+    // Alan 12/23/26 - Post-Processing does no work of its own in a normal run
+    // (every file is written by the steps before it), so its "Starting
+    // Post-Processing..." / "All files ready" pair, a second apart, only stood
+    // between the tree and "Job complete". It keeps its light and its failure line.
+    _isQuietStep(stepKey) {
+        return stepKey === 'post';
+    }
+
+    // Alan 12/23/26 - A step this job will not run: hide its light and print
+    // nothing. The feed used to say "ITS extraction skipped (not requested)".
+    handleStepSkipped(event) {
+        const stepEl = this.stepElements[event.step];
+        if (!stepEl) return;
+        this.updateStepState(event.step, 'skipped');
+        stepEl.style.display = 'none';
     }
 
     handleStepFailed(event) {
@@ -642,22 +673,16 @@ class JobStatusClient {
     }
 
     updateTimeline(steps) {
-        // Optional steps that should only be shown if they're actually being used
-        const optionalSteps = ['blast', 'its', 'trim'];
-
         for (const [stepKey, stepInfo] of Object.entries(steps)) {
             const stepEl = this.stepElements[stepKey];
             if (!stepEl) continue;
 
-            // Show optional steps only if they have a non-skipped state
-            // (i.e., they're actually part of this job's pipeline)
-            if (optionalSteps.includes(stepKey)) {
-                if (stepInfo.state && stepInfo.state !== 'skipped') {
-                    stepEl.style.display = '';  // Show
-                } else {
-                    stepEl.style.display = 'none';  // Keep hidden
-                }
-            }
+            // Alan 12/23/26 - Only steps that are part of this job get a light.
+            // "undecided" marks a step the worker does not expect to run; it
+            // appears if the step starts after all (see handleStepStart).
+            const notInJob = !stepInfo.state || stepInfo.state === 'skipped'
+                || (stepInfo.state === 'queued' && stepInfo.undecided);
+            stepEl.style.display = notInJob ? 'none' : '';
 
             this.updateStepState(stepKey, stepInfo.state, stepInfo.label);
         }
@@ -704,7 +729,9 @@ class JobStatusClient {
     updateCurrentStepFailed(event) {
         this.setCurrentStepState('failed');
 
-        this.elements.currentStepName.textContent = `${event.step} Failed`;
+        // Alan 12/23/26 - The step's label, not its key ("tree Failed").
+        this.elements.currentStepName.textContent =
+            `${this._stepLabels[event.step] || event.step} failed`;
         this.elements.currentStepDetail.textContent = event.error;
     }
 
@@ -1005,10 +1032,13 @@ class JobStatusClient {
             btn.href = this.treeUrl;
         }
 
-        // Add success to overview
+        // Alan 12/23/26 - Was a second, keyless "Pipeline complete! View your tree
+        // below." under the worker's "Job complete", stamped with the page-load
+        // time. Same key now, so it only fills in when nothing else said it.
         this.appendOverview({
-            message: 'Pipeline complete! View your tree below.',
-            icon: 'done'
+            message: 'Job complete',
+            icon: 'done',
+            key: 'job:completed',
         });
     }
 

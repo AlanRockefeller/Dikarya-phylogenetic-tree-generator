@@ -8,6 +8,7 @@
     <title>{% block title %}Dikarya - Mycological Journal{% endblock %}</title>
     <meta name="description"
         content="{% block meta_description %}Dikarya: A peer-reviewed journal dedicated to fungal taxonomy, systematics, and phylogenetics.{% endblock %}">
+    {% block canonical %}<link rel="canonical" href="{{ canonical_url() }}">{% endblock %}
     {% include "partials/favicon_links.html" %}
     <link rel="stylesheet" href="{{ url_for('static', filename='css/journal.css') }}?v=8">
     <!-- Font Awesome (vendored; see static/vendor/VENDORED_HASHES.txt) -->

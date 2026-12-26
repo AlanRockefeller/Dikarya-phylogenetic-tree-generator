@@ -33,9 +33,15 @@ def _isolate_ncbi_pacing():
     # Nor pause the live tree viewer's MycoMap record refreshes.
     refresh_pause_prefix = mycomap_org_service.REFRESH_PAUSE_KEY_PREFIX
     mycomap_org_service.REFRESH_PAUSE_KEY_PREFIX = f"dikarya:test:mycomap-org:refresh-paused:{run_id}:"
+    types_pause_key = mycomap_org_service.TYPES_PAUSE_KEY
+    mycomap_org_service.TYPES_PAUSE_KEY = f"dikarya:test:mycomap-org:aux-blast-paused:{run_id}"
+    types_key_refused = mycomap_org_service.TYPES_KEY_REFUSED_KEY
+    mycomap_org_service.TYPES_KEY_REFUSED_KEY = f"dikarya:test:mycomap-org:aux-blast-key-refused:{run_id}"
     try:
         yield
     finally:
+        mycomap_org_service.TYPES_PAUSE_KEY = types_pause_key
+        mycomap_org_service.TYPES_KEY_REFUSED_KEY = types_key_refused
         mycomap_org_service.REFRESH_PAUSE_KEY_PREFIX = refresh_pause_prefix
         ncbi_pacing.KEY_PREFIX = original
         mycomap_org_service.SEARCH_AUTH_KEY_PREFIX = auth_prefix
@@ -166,6 +172,19 @@ def _isolate_tip_record_cache(tmp_path_factory):
 
 
 @pytest.fixture(autouse=True, scope="session")
+def _isolate_mycomap_df_table(tmp_path_factory):
+    """Keep tests off the real df- table, which is not in git."""
+    from app.config import Config
+
+    original = Config.MYCOMAP_DF_TABLE
+    Config.MYCOMAP_DF_TABLE = tmp_path_factory.mktemp("mycomap-df") / "none.sqlite"
+    try:
+        yield
+    finally:
+        Config.MYCOMAP_DF_TABLE = original
+
+
+@pytest.fixture(autouse=True, scope="session")
 def _isolate_type_specimen_cache(tmp_path_factory):
     """Keep GenBank /type_material answers from tests out of the real cache.
 
@@ -184,6 +203,27 @@ def _isolate_type_specimen_cache(tmp_path_factory):
     finally:
         type_specimen_service.DATA_DIR = original
         type_specimen_service.BUNDLED_MYCOMAP_PATH = bundled_original
+
+
+@pytest.fixture(autouse=True)
+def _no_mycomap_org_types_blast(monkeypatch):
+    """Keep existing MycoMap/iNat/MO tests off mycomap.org's Types BLAST endpoint.
+
+    Tests of the Types BLAST integration restore ``_real_fetch_type_hits`` or
+    monkeypatch it explicitly.
+    """
+    from app.services import mycomap_org_service
+
+    monkeypatch.setattr(mycomap_org_service, "_real_fetch_type_hits",
+                        mycomap_org_service.fetch_type_hits, raising=False)
+    monkeypatch.setattr(
+        mycomap_org_service,
+        "fetch_type_hits",
+        lambda *args, **kwargs: {
+            "sequences": [], "types_count": 0, "annotated_existing": 0,
+            "database": "", "searched_at": "", "reason": "",
+        },
+    )
 
 
 @pytest.fixture(autouse=True, scope="session")

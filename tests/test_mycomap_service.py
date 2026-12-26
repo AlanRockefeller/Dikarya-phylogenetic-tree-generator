@@ -917,6 +917,11 @@ class TestMycomapBlastCreation(unittest.TestCase):
             def read(self):
                 return b'{"status":"queued"}'
 
+        def still_queued(_title, warnings=None, pending_out=None, fresh=False):
+            self.assertTrue(fresh)
+            pending_out.update({"blast_id": "787546", "id_kind": "job"})
+            return None
+
         with (
             patch.object(
                 mycomap_service,
@@ -931,7 +936,7 @@ class TestMycomapBlastCreation(unittest.TestCase):
             patch.object(
                 mycomap_service,
                 "find_mycomap_blast_by_title",
-                return_value=None,
+                side_effect=still_queued,
             ),
         ):
             created = mycomap_service.create_mycomap_blast(
@@ -942,6 +947,10 @@ class TestMycomapBlastCreation(unittest.TestCase):
         self.assertTrue(created["record_pending"])
         self.assertEqual(created["title"], "iNat365269897 DNA Barcode ITS")
         self.assertNotIn("blast_id", created)
+        # The queued search's ID is what the queue-position lookup needs.
+        self.assertEqual(
+            created["pending_creation"], {"blast_id": "787546", "id_kind": "job"}
+        )
 
 
 class TestExistingBlastResolution(unittest.TestCase):

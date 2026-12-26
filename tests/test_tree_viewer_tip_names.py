@@ -57,6 +57,31 @@ class TreeViewerTipNameTests(unittest.TestCase):
             "iNat3 Pisolithus albus Hawaii US",
         ])
 
+    def test_occurrence_suffix_does_not_hide_the_record_link(self):
+        node = shutil.which("node")
+        if not node:
+            raise unittest.SkipTest("node is not installed")
+        source = VIEWER.read_text(encoding="utf-8")
+        start = source.index(SLICE_START)
+        extracted = source[start:source.index(SLICE_END, start)]
+        names = ["iNat197183572_2 Laccaria", "iNat197183572 Laccaria",
+                 "MO645282_2 Auricularia", "iNat197183572_abc Laccaria"]
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "extracted.js"
+            script.write_text(extracted, encoding="utf-8")
+            harness = Path(tmp) / "harness.js"
+            harness.write_text(HARNESS.replace(
+                "cleanTipDisplayName(name)",
+                "findTipRecordLinks(name).map(link => link.url)"), encoding="utf-8")
+            proc = subprocess.run(
+                [node, str(harness), str(script), json.dumps(names)],
+                capture_output=True, text=True, timeout=60,
+            )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        inat = "https://www.inaturalist.org/observations/197183572"
+        self.assertEqual(json.loads(proc.stdout), [
+            [inat], [inat], ["https://mushroomobserver.org/obs/645282"], []])
+
 
 if __name__ == "__main__":
     unittest.main()

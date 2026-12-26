@@ -376,6 +376,27 @@ class NonObjectBodyTests(unittest.TestCase):
                     self.assertEqual(
                         response.get_json()["error"]["code"], "bad_request")
 
+    def test_inaturalist_tree_passes_the_site_address(self):
+        """Without it the worker cannot write the tree link to iNaturalist."""
+        app = Flask(__name__)
+        service = "app.services.inaturalist_tree_service."
+        for body, creator, result in (
+            ({"observation": "420604857"}, "create_job_from_inat_observation", {"job_id": "aaaa"}),
+            ({"observation": "some_user", "resolved_type": "user"},
+             "create_jobs_from_inat_scope", {"job_ids": []}),
+        ):
+            with self.subTest(creator=creator), \
+                    patch(service + creator, return_value=result) as create, \
+                    patch.object(v1, "Job") as job, patch.object(v1, "db"), \
+                    app.test_request_context(method="POST", json=body,
+                                             base_url="https://dikarya.us"):
+                job.query.get.return_value = None
+                g.api_user = SimpleNamespace(id=7)
+                g.api_token = SimpleNamespace(id=3)
+                response = _undecorated(v1.tools_inaturalist_tree)()
+                self.assertEqual(response.status_code, 202)
+                self.assertEqual(create.call_args.kwargs["public_base_url"], "https://dikarya.us/")
+
 
 # ---------------------------------------------------------------------------
 # CodeRabbit #13 -- deletion must be failure-safe

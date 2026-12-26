@@ -834,7 +834,12 @@ ACGTACGTACGT...</code></pre>
                     <div>
                         <h3 class="dk-h3 text-journal-dark dark:text-journal-gold-light">MrBayes (Bayesian)</h3>
                         <p class="mt-2 leading-relaxed">
-                            MrBayes uses Bayesian phylogenetic inference. The form exposes a maximum generation count,
+                            MrBayes uses Bayesian phylogenetic inference. Its substitution model defaults to
+                            <strong>ModelFinder</strong>, which tests the models MrBayes can run (JC, F81, K80, HKY, SYM
+                            and GTR, each with or without +I and +G) and runs MrBayes under the best fit by BIC; the
+                            chosen model is reported with the tree. You can instead fix one of those models, or choose
+                            <strong>nst=mixed</strong>, which averages over all time-reversible substitution models
+                            during the run and usually needs more generations to converge. The form exposes a maximum generation count,
                             independent runs, chains per run, and burn-in. By default Dikarya runs up to 1,000,000
                             generations with two independent runs and lets MrBayes stop earlier, as soon as the average
                             standard deviation of split frequencies between those runs falls below 0.01. That avoids

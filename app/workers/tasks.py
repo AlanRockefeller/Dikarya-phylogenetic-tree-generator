@@ -36,7 +36,7 @@ from app.workers.events import (
     STATE_QUEUED, STATE_RUNNING, STATE_DONE, STATE_SKIPPED, STATE_FAILED,
     get_initial_steps_meta,
     publish_job_running, publish_job_queued, publish_job_completed, publish_job_failed,
-    publish_step_start, publish_step_done, publish_step_failed,
+    publish_step_start, publish_step_done, publish_step_failed, publish_step_skipped,
     step_heartbeat,
     publish_overview, publish_log, publish_metric,
     update_job_meta, update_step_meta,
@@ -428,12 +428,19 @@ def _pipeline_param(job_params, name, default=None):
 # How a tree method's name is spelled in the step label and the completion
 # line. Only a method whose identifier does not read well upper-cased needs an
 # entry: "iqtree_fast".upper() is "IQTREE_FAST".
-_TREE_METHOD_DISPLAY = {"iqtree_fast": "IQ-TREE QUICK"}
+# Alan 12/23/26 - The Tree Builder's names ("IQ-TREE", "RAxML-NG", "Neighbor
+# Joining"), not upper-cased keys ("IQTREE", "RAXML", "NJ", "IQ-TREE QUICK").
+# Quick Tree drops TREE_METHOD_LABELS' "(IQ-TREE)" so the step label does not
+# read "Tree Building (Quick Tree (IQ-TREE))".
+_TREE_METHOD_DISPLAY = {"iqtree_fast": "Quick Tree"}
 
 
 def _tree_method_display(method) -> str:
+    from app.services.tree_parameter_validation import TREE_METHOD_LABELS
+
     text = str(method or "")
-    return _TREE_METHOD_DISPLAY.get(text.lower(), text.upper())
+    key = text.lower()
+    return _TREE_METHOD_DISPLAY.get(key) or TREE_METHOD_LABELS.get(key) or text.upper()
 
 
 def _support_expected(job_params) -> Optional[bool]:
@@ -726,6 +733,8 @@ def uniquify_fasta_identifiers(fasta_text: str) -> tuple[str, dict]:
         # (submitted header, header the tools see), one pair per kept record,
         # so a caller can follow a flagged record through a rename.
         "header_map": header_map,
+        # The final header of every record passed in, in order.
+        "final_headers": [final for _header, final in header_map],
     }
     return _format_fasta_records(unique_records), stats
 
@@ -761,7 +770,9 @@ def record_blast_query_final_header(job_params: dict, header_map) -> Optional[st
     return None
 
 
-def remap_outgroup_to_final_header(job_params: dict, header_map) -> Optional[str]:
+def remap_outgroup_to_final_header(job_params: dict, header_map,
+                                   cause: str = "ID uniquification",
+                                   selected: Optional[str] = None) -> Optional[str]:
     """Follow the selected outgroup through ID uniquification.
 
     Headers "X first" and "X" with outgroup "X" name the second record
@@ -770,8 +781,12 @@ def remap_outgroup_to_final_header(job_params: dict, header_map) -> Optional[str
     way the submit-time check did (exact header, else a unique first token)
     against the headers *before* the rename, and when that record was renamed,
     store its final header. Returns the new outgroup, or None if unchanged.
+
+    ``selected`` is the outgroup as it stood before ``header_map``'s first names,
+    when an earlier rename has already moved ``job_params["outgroup"]`` on.
     """
-    outgroup = str(job_params.get("outgroup") or "").strip()
+    current = str(job_params.get("outgroup") or "").strip()
+    outgroup = str(selected or "").strip() or current
     if not outgroup or not header_map:
         return None
     pairs = [(str(original).strip(), str(final).strip())
@@ -783,29 +798,81 @@ def remap_outgroup_to_final_header(job_params: dict, header_map) -> Optional[str
     if len({final for _original, final in matches}) != 1:
         return None
     original, final = matches[0]
-    if original == final:
+    if final == current or (original == final and outgroup == current):
         return None
     job_params["outgroup"] = final
-    logger.info("Outgroup %r follows its record through ID uniquification to %r",
-                outgroup, final)
+    logger.info("Outgroup %r follows its record through %s to %r",
+                outgroup, cause, final)
     return final
+
+
+def apply_mycomap_names_to_job(job_params: dict, fasta_text: str) -> tuple[str, bool, int]:
+    """Give GenBank-accession tips MycoMap's curated name before alignment.
+
+    Alan 12/21/26 - MycoMap's names override GenBank's, but until now only on
+    labels Dikarya built itself (fetch_fasta_for_accessions). A header that was
+    pasted, uploaded or sent through the API kept whatever name it came with,
+    and so did BLAST hits cached while MycoMap.org was down. This runs on the
+    final input, where all of them are together, and records every tip whose
+    name differs from GenBank's in job_params["mycomap_name_details"], which
+    the viewer lists under the tree.
+
+    The stored submitted FASTA, the metadata rows and the outgroup follow a
+    renamed header, as they do for a label the observation dedup merged, so a
+    rebuild starts from the names the tree shows. Returns ``(fasta_text,
+    job_params_changed, renamed_count)``. Best effort: any failure leaves the
+    labels as submitted and never fails the job.
+    """
+    try:
+        from app.services.mycomap_name_service import (
+            apply_mycomap_names, follow_renames_in_metadata, record_name_details,
+            rename_headers_in_fasta,
+        )
+
+        result = apply_mycomap_names(fasta_text, job_params.get("sequence_metadata"))
+        new_headers = result.get("new_headers") or {}
+        changed = record_name_details(job_params, result)
+        if not new_headers:
+            return fasta_text, changed, 0
+        stored = job_params.get("sequence")
+        if isinstance(stored, str) and stored.strip():
+            job_params["sequence"] = rename_headers_in_fasta(stored, new_headers)
+        follow_renames_in_metadata(job_params.get("sequence_metadata"), new_headers)
+        remap_outgroup_to_final_header(
+            job_params, result.get("header_map"), cause="the MycoMap name override")
+        return result["text"], True, len(new_headers)
+    except Exception:
+        logger.warning(
+            "event=mycomap_names.failed The GenBank tips were not compared with "
+            "MycoMap's names; their labels are as submitted.", exc_info=True,
+        )
+        return fasta_text, False, 0
 
 
 def dedupe_and_uniquify_fasta(fasta_text: str) -> tuple[str, dict]:
     """Drop exact records, then make the surviving tool identifiers unique."""
     records = parse_fasta_records(fasta_text)
-    seen_exact: set[tuple[str, str]] = set()
+    seen_exact: dict[tuple[str, str], int] = {}
     kept: list[tuple[str, str]] = []
     for record in records:
         if record in seen_exact:
             continue
-        seen_exact.add(record)
+        seen_exact[record] = len(kept)
         kept.append(record)
 
     unique_fasta, stats = uniquify_fasta_identifiers(_format_fasta_records(kept))
+    finals = stats["final_headers"]
+    # A dropped copy ends up under the header of the record it repeated.
+    stats["final_headers"] = ([finals[seen_exact[record]] for record in records]
+                              if len(finals) == len(kept) else [])
     stats["input_records"] = len(records)
     stats["dropped_exact_duplicates"] = len(records) - len(kept)
     return unique_fasta, stats
+
+
+def _count_noun(count: int, singular: str, plural: str = "") -> str:
+    """'1 sequence' / '3 sequences', for Activity Feed lines."""
+    return f"{count} {singular if count == 1 else (plural or singular + 's')}"
 
 
 def fasta_record_count(fasta_text: str) -> int:
@@ -906,6 +973,25 @@ def blast_expected_at_start(input_type: str | None, blast_mode: str) -> Optional
         # BLAST it needs is being run.
         return None
     # Unknown input type: the input step raises before BLAST is reached.
+    return False
+
+
+def _blast_light_expected(input_type: str | None, job_params: dict, input_raw_path) -> bool:
+    """Should the status page show the BLAST light before the step is reached?
+
+    Display only, for jobs whose BLAST is not disabled: a single record is
+    BLASTed, several are not, and a one-click tree's prepared set has many.
+    ``_should_blast_single_only`` still makes the real decision.
+    """
+    if input_type == "accession_list":
+        return True
+    if input_type == "pasted_sequence":
+        return str(job_params.get("sequence") or "").count(">") <= 1
+    if input_type == "fasta_upload":
+        try:
+            return input_raw_path.read_text(encoding="utf-8", errors="replace").count(">") <= 1
+        except OSError:
+            return False
     return False
 
 
@@ -1039,8 +1125,12 @@ def run_recompute_job(job_id: str, params_dict: dict) -> dict:
                 db_job.status = "completed"
                 from app.services.job_title_service import refresh_auto_title
                 refresh_auto_title(db_job)
+                from app.services.mycomap_tree_lookup_service import set_mycomap_ids
+                set_mycomap_ids(db_job)
                 db.session.commit()
 
+        # Before the completion event, for the same reason as run_phylo_job.
+        publish_overview(job_id, "Recompute complete", icon=STATE_DONE, key="job:completed")
         publish_job_completed(
             job_id,
             view_url=_tree_page_path(job_id),
@@ -1054,7 +1144,6 @@ def run_recompute_job(job_id: str, params_dict: dict) -> dict:
                    if artifact_exists(job_dir / "alignment" / "alignment_trimmed_report.html") else {}),
             }
         )
-        publish_overview(job_id, "Recompute complete! Redirecting to tree viewer...", icon=STATE_DONE)
 
         return {
             "job_id": job_id,
@@ -1346,13 +1435,14 @@ def run_mycomap_blast_refresh_job(params: dict) -> dict:
         url,
         include_ncbi=bool(params.get("include_ncbi", True)),
         include_local=bool(params.get("include_local", True)),
+        include_types=bool(params.get("include_types", True)),
     )
     if err is not None:
         body, _status = err
         return {"status": "error", "error": body.get("error", "MycoMap BLAST refresh failed.")}
 
     if warnings:
-        payload["warnings"] = warnings
+        payload["warnings"] = warnings + list(payload.get("warnings") or [])
     return payload
 
 
@@ -1459,10 +1549,9 @@ def _defer_for_inat_rate_limit(job, job_id: str, exc: Exception) -> Optional[Ret
         db.session.commit()
     publish_overview(
         job_id,
-        f"{detail} Dikarya will try "
-        + ("again in a minute" if wait_seconds < 120
-           else f"again in about {round(wait_seconds / 60)} minutes")
-        + "; nothing about this job needs to change.",
+        f"{detail} Trying again automatically in "
+        + ("a minute." if wait_seconds < 120
+           else f"about {round(wait_seconds / 60)} minutes."),
     )
     publish_job_queued(job_id)
     # RQ counts retries cumulatively on the job, so allow exactly one more
@@ -1622,6 +1711,20 @@ def run_phylo_job(job_params: dict) -> dict:
                     # the pre-mark and the final state cannot describe the same
                     # decision differently.
                     job.meta["steps"][STEP_BLAST]["detail"] = "BLAST skipped (disabled)"
+                elif not _blast_light_expected(input_type, job_params, input_raw_path):
+                    # Undecided but not expected: the status page leaves the
+                    # light out unless the step actually starts.
+                    job.meta["steps"][STEP_BLAST]["undecided"] = True
+
+                # Region extraction runs only when it was asked for. The ITS
+                # step sets the final state itself, on both branches.
+                from app.services.its_extraction_service import describe_its_step, normalize_region
+                should_extract_its, its_label = describe_its_step(
+                    normalize_region(job_params.get("its_region")))
+                job.meta["steps"][STEP_ITS]["label"] = its_label
+                if not should_extract_its:
+                    job.meta["steps"][STEP_ITS]["state"] = STATE_SKIPPED
+                    job.meta["steps"][STEP_ITS]["detail"] = "ITS extraction skipped (not requested)"
 
                 # Trim is skipped only when both external and terminal trimming are disabled.
                 should_trim, _trim_label, _trim_tool = describe_trim_step(trim_method, trim_terminal_overhangs)
@@ -1638,7 +1741,9 @@ def run_phylo_job(job_params: dict) -> dict:
             
             # Publish job running
             publish_job_running(job_id)
-            publish_overview(job_id, "Starting pipeline...")
+            # Same text and key as the line job_status.js rebuilds from
+            # started_at, so a reload does not show the start twice.
+            publish_overview(job_id, "Job started", key="job:started")
 
             if tree_preparation_pending:
                 current_step = STEP_INPUT
@@ -1697,6 +1802,7 @@ def run_phylo_job(job_params: dict) -> dict:
                                 int(tree_preparation["observation_id"]),
                                 include_ncbi=bool(tree_preparation.get("include_ncbi", True)),
                                 include_local=bool(tree_preparation.get("include_local", True)),
+                                include_types=bool(tree_preparation.get("include_types", True)),
                                 rebuild_ncbi_blast=bool(tree_preparation.get("rebuild_ncbi_blast")),
                                 recreate_existing_tree=bool(
                                     tree_preparation.get("recreate_existing_tree")
@@ -1879,21 +1985,22 @@ def run_phylo_job(job_params: dict) -> dict:
                             and not int(rerun_details.get("ncbi_poll_attempt") or 0))
                         or (not auto_created and wait_attempts == 1)
                     )
+                    # Alan 12/23/26 - Say what is being waited for, not the polling
+                    # schedule: "checking again in 15 seconds, then less often the
+                    # longer it takes" was stale by the time anyone read it.
                     if auto_created:
                         if rerun_details.get("creation_throttled"):
                             waiting_message = (
-                                "Waiting for a MycoMap BLAST slot. Dikarya keeps "
-                                "only a limited number of batch searches running "
-                                "on MycoMap at once; this one starts when a slot "
-                                "frees up."
+                                "Waiting for a free MycoMap BLAST slot (batch "
+                                "searches run a few at a time)."
                             )
                         elif (rerun_details.get("creation_unconfirmed")
                               and not rerun_details.get("creation_pending_blast_id")
                               and not rerun_details.get("creation_pending_job_id")):
                             waiting_message = (
-                                "MycoMap did not answer the request to create the "
-                                "BLAST search in time. Dikarya is checking whether "
-                                "it was created, and will send it again if not."
+                                "MycoMap did not confirm the new BLAST search in "
+                                "time; checking whether it was created before "
+                                "sending it again."
                             )
                         elif rerun_details.get("creation_pending"):
                             # Deliberately short. The retry cadence and the
@@ -1906,23 +2013,18 @@ def run_phylo_job(job_params: dict) -> dict:
                         else:
                             if tree_preparation_kind == "mo":
                                 waiting_message = (
-                                    "MycoMap BLAST was created from the selected Mushroom "
-                                    "Observer ITS sequence. NCBI results are not ready yet; "
-                                    f"checking again in {wait_seconds} seconds, then less "
-                                    "often the longer it takes."
+                                    "Created a MycoMap BLAST search from the Mushroom "
+                                    "Observer ITS sequence. Waiting for its NCBI results..."
                                 )
                             else:
                                 url_note = (
-                                    "its URL could not be added to iNaturalist"
+                                    " (its link could not be added to iNaturalist)"
                                     if rerun_details.get("inat_mycomap_field_status") == "failed"
-                                    else "its URL was added to iNaturalist"
+                                    else " and added its link to iNaturalist"
                                 )
                                 waiting_message = (
-                                    "MycoMap BLAST was created from the observation's DNA "
-                                    f"Barcode ITS and {url_note}. "
-                                    "NCBI results are not ready yet; checking again in "
-                                    f"{wait_seconds} seconds, then less often the longer "
-                                    "it takes."
+                                    "Created a MycoMap BLAST search from the observation's "
+                                    f"ITS barcode{url_note}. Waiting for its NCBI results..."
                                 )
                     elif org_rerun:
                         org_sources = " and ".join(
@@ -1931,15 +2033,12 @@ def run_phylo_job(job_params: dict) -> dict:
                         )
                         waiting_message = (
                             f"Waiting for MycoMap.org to finish the {org_sources or 'BLAST'} "
-                            f"rerun. This tree will check again in about {wait_seconds} "
-                            "seconds; other tree jobs can run meanwhile."
+                            "rerun..."
                         )
                     else:
                         waiting_message = (
-                            "MycoMap NCBI BLAST rebuild was queued. Most finish "
-                            "within a few minutes; this tree checks again in "
-                            f"{wait_seconds} seconds, then less often the longer it "
-                            "takes. Other tree jobs can run while it waits."
+                            "MycoMap queued the NCBI BLAST rebuild; most finish within "
+                            "a few minutes. Waiting for the results..."
                         )
 
 
@@ -2074,11 +2173,16 @@ def run_phylo_job(job_params: dict) -> dict:
                     job.save_meta()
                 for warning in refresh_warnings:
                     publish_overview(job_id, warning, icon=STATE_FAILED)
-                publish_overview(
-                    job_id,
-                    "MycoMap results imported. Validating the tree input...",
-                    icon=STATE_DONE,
-                )
+                publish_overview(job_id, "MycoMap results imported", icon=STATE_DONE)
+                # Alan 12/23/26 - The dedup above runs on ~40% of jobs and changes
+                # the tip set, but the Activity Feed never mentioned it.
+                if removed_duplicates:
+                    publish_overview(
+                        job_id,
+                        f"Removed {_count_noun(removed_duplicates, 'duplicate record')} "
+                        "of the same observation",
+                        icon=STATE_DONE,
+                    )
             
             # =========================================================
             # STEP: INPUT PROCESSING
@@ -2144,6 +2248,15 @@ def run_phylo_job(job_params: dict) -> dict:
                         exc_info=True,
                     )
 
+            # Alan 12/23/26 - Reported like the first dedup pass; it used to be log-only.
+            if resolved_duplicates:
+                publish_overview(
+                    job_id,
+                    f"Removed {_count_noun(resolved_duplicates, 'duplicate record')} "
+                    "of the same observation, identified from GenBank annotations",
+                    icon=STATE_DONE,
+                )
+
             publish_step_start(job_id, STEP_INPUT, "Input Processing", "Validating input data")
             update_step_meta(job, STEP_INPUT, {
                 "state": STATE_RUNNING,
@@ -2183,6 +2296,10 @@ def run_phylo_job(job_params: dict) -> dict:
                 sequence, capped = cap_fasta_headers(sequence)
                 if capped:
                     logger.warning(f"Capped {capped} over-long FASTA header(s) in pasted input")
+                    publish_overview(
+                        job_id, f"Shortened {_count_noun(capped, 'over-long sequence name')}",
+                        icon=STATE_DONE,
+                    )
 
                 # Always write what the user gave us
                 input_raw_path.write_text(sequence + "\n", encoding="utf-8")
@@ -2220,6 +2337,10 @@ def run_phylo_job(job_params: dict) -> dict:
                 uploaded, capped = cap_fasta_headers(uploaded)
                 if capped:
                     logger.warning(f"Capped {capped} over-long FASTA header(s) in uploaded file")
+                    publish_overview(
+                        job_id, f"Shortened {_count_noun(capped, 'over-long sequence name')}",
+                        icon=STATE_DONE,
+                    )
                     input_raw_path.write_text(uploaded, encoding="utf-8")
 
                 logger.info(f"Uploaded FASTA records: {n_records}")
@@ -2235,7 +2356,7 @@ def run_phylo_job(job_params: dict) -> dict:
             # Alan 8/31/26 - One completion message per step, used for the SSE event
             # and the stored meta alike. These used to be three different strings, so
             # the feed showed each completion twice live and a third wording on reload.
-            input_detail = f"Input validated: {n_records} sequence(s)"
+            input_detail = f"Input validated: {_count_noun(n_records, 'sequence')}"
             publish_step_done(job_id, STEP_INPUT, input_detail)
             update_step_meta(job, STEP_INPUT, {"state": STATE_DONE, "detail": input_detail})
 
@@ -2303,7 +2424,9 @@ def run_phylo_job(job_params: dict) -> dict:
                             hit_count, fasta_path,
                         )
 
-                    blast_detail = f"BLAST complete: {hit_count} related sequences found"
+                    blast_detail = (
+                        f"BLAST complete: found {_count_noun(hit_count, 'related sequence')}"
+                    )
                     publish_step_done(job_id, STEP_BLAST, blast_detail)
                     update_step_meta(job, STEP_BLAST, {"state": STATE_DONE, "detail": blast_detail})
             else:
@@ -2315,9 +2438,9 @@ def run_phylo_job(job_params: dict) -> dict:
                     "label": "BLAST Search (skipped)",
                     "detail": blast_skip_detail,
                 })
-                publish_overview(
-                    job_id, blast_skip_detail, icon=STATE_SKIPPED, key=f"skip:{STEP_BLAST}"
-                )
+                # Alan 12/23/26 - The Activity Feed lists only work that was done,
+                # so a skipped step only hides its light on the status page.
+                publish_step_skipped(job_id, STEP_BLAST)
                 logger.info(f"Skipping BLAST ({skip_reason})")
 
             # Final guard: alignment requires input_raw.fasta
@@ -2332,13 +2455,39 @@ def run_phylo_job(job_params: dict) -> dict:
             # After input is finalized: ensure enough sequences to build alignment/tree
             final_fasta = input_raw_path.read_text(encoding="utf-8", errors="replace")
             validate_dna_fasta(final_fasta)
+            # Before the IDs are made unique, so the header map below starts
+            # from the names the tree will show.
+            submitted_outgroup = job_params.get("outgroup")
+            submitted_headers = [header for header, _seq in parse_fasta_records(final_fasta)]
+            final_fasta, names_changed, names_replaced = apply_mycomap_names_to_job(
+                job_params, final_fasta)
+            if names_changed:
+                _save_job_params(input_info_path, job_params)
+            if names_replaced:
+                publish_overview(
+                    job_id,
+                    f"Replaced GenBank's name with MycoMap's curated name on "
+                    f"{names_replaced} record{'' if names_replaced == 1 else 's'}",
+                    icon=STATE_DONE,
+                )
             if job_params.get("preserve_exact_duplicate_records"):
                 final_fasta, stats = uniquify_fasta_identifiers(final_fasta)
             else:
                 final_fasta, stats = dedupe_and_uniquify_fasta(final_fasta)
             input_raw_path.write_text(final_fasta, encoding="utf-8")
             record_blast_query_final_header(job_params, stats.get("header_map"))
-            if remap_outgroup_to_final_header(job_params, stats.get("header_map")):
+            # From the submitted headers straight to the final ones: MycoMap's
+            # name can make two headers equal, and only the submitted ones still
+            # say which of the two was selected.
+            final_headers = stats.get("final_headers") or []
+            if len(final_headers) == len(submitted_headers):
+                outgroup_moved = remap_outgroup_to_final_header(
+                    job_params, list(zip(submitted_headers, final_headers)),
+                    selected=submitted_outgroup)
+            else:
+                outgroup_moved = remap_outgroup_to_final_header(
+                    job_params, stats.get("header_map"))
+            if outgroup_moved:
                 _save_job_params(input_info_path, job_params)
 
             logger.info(
@@ -2348,6 +2497,26 @@ def run_phylo_job(job_params: dict) -> dict:
                 stats["dropped_exact_duplicates"],
                 stats["renamed_due_to_duplicate_ids"],
             )
+
+            # Alan 12/23/26 - Both change what ends up in the tree, so say so.
+            cleanup_parts = []
+            if stats.get("dropped_exact_duplicates"):
+                cleanup_parts.append(
+                    "removed " + _count_noun(stats["dropped_exact_duplicates"],
+                                             "exact duplicate record")
+                )
+            if stats.get("renamed_due_to_duplicate_ids"):
+                cleanup_parts.append(
+                    "renamed " + _count_noun(stats["renamed_due_to_duplicate_ids"],
+                                             "record that shared a name",
+                                             "records that shared a name")
+                    + " (added _2, _3, ...)"
+                )
+            if cleanup_parts:
+                cleanup_message = "; ".join(cleanup_parts)
+                publish_overview(
+                    job_id, cleanup_message[0].upper() + cleanup_message[1:], icon=STATE_DONE,
+                )
 
             final_n = fasta_record_count(final_fasta)
             logger.info(f"Final FASTA records going into alignment: {final_n}")
@@ -2387,36 +2556,39 @@ def run_phylo_job(job_params: dict) -> dict:
             uncertain_headers = list(orient_stats.get("uncertain_headers") or [])
             chimeric_count = orient_stats.get("self_chimeric", 0)
 
-            if input_is_prealigned:
+            # Alan 12/23/26 - Worded to follow "Orientation check: " (added
+            # below), which the old "Orientation correction skipped ..." repeated.
+            if input_is_prealigned or not fix_orientation:
                 orient_detail = (
-                    "Orientation correction skipped (input is already aligned)"
+                    "left as submitted (input is already aligned)" if input_is_prealigned
+                    else "correction turned off"
                 )
                 if reversed_count > 0:
-                    orient_detail += f"; {reversed_count} reverse sequence(s) detected"
-                if uncertain_count > 0:
-                    orient_detail += f", {uncertain_count} uncertain"
-            elif not fix_orientation:
-                orient_detail = "Orientation correction disabled"
-                if reversed_count > 0:
-                    orient_detail += f"; {reversed_count} reverse sequence(s) detected"
+                    orient_detail += (
+                        f"; {_count_noun(reversed_count, 'sequence looks', 'sequences look')}"
+                        " reversed"
+                    )
                 if uncertain_count > 0:
                     orient_detail += f", {uncertain_count} uncertain"
             elif reversed_count > 0:
-                orient_detail = f"{reversed_count} sequence(s) reverse complemented"
+                orient_detail = (
+                    f"reverse-complemented {_count_noun(reversed_count, 'sequence')}"
+                )
                 if uncertain_count > 0:
                     orient_detail += f", {uncertain_count} uncertain"
             elif uncertain_count > 0:
-                orient_detail = f"All forward, {uncertain_count} uncertain orientation"
+                orient_detail = f"all forward, {uncertain_count} uncertain"
             else:
-                orient_detail = "All sequences correctly oriented"
+                orient_detail = "all sequences forward"
 
             # A read holding its own reverse complement is bad input that the
             # tree cannot show -- it aligns as one more tip -- so say so where
             # the user is already watching.
             if chimeric_count > 0:
                 orient_detail += (
-                    f"; {chimeric_count} sequence(s) appear to contain their own "
-                    "reverse complement (possible chimeric read)"
+                    "; " + _count_noun(chimeric_count, "sequence contains its",
+                                       "sequences contain their")
+                    + " own reverse complement (possible chimeric read)"
                 )
 
             logger.info(
@@ -2532,6 +2704,7 @@ def run_phylo_job(job_params: dict) -> dict:
                     "label": current_step_label,
                     "detail": "ITS extraction skipped (not requested)",
                 })
+                publish_step_skipped(job_id, STEP_ITS)
 
             # Persist for the job viewer's Generation Details panel.
             job_params["its_extraction_details"] = its_stats
@@ -2675,10 +2848,7 @@ def run_phylo_job(job_params: dict) -> dict:
                     "label": "Trimming (skipped)",
                     "detail": "Trimming skipped (method: none)",
                 })
-                publish_overview(
-                    job_id, "Trimming skipped (method: none)",
-                    icon=STATE_SKIPPED, key=f"skip:{STEP_TRIM}",
-                )
+                publish_step_skipped(job_id, STEP_TRIM)
                 current_tool = None
                 current_step_label = "Trimming (skipped)"
 
@@ -2687,14 +2857,11 @@ def run_phylo_job(job_params: dict) -> dict:
             # =========================================================
             current_step = STEP_TREE
             tree_method = job_params.get("tree_method", "nj")
-            # IQ-TREE defaults to ModelFinder (MFP) rather than a fixed GTR+G.
-            # Resolved here, not in the web form, so the API, iNaturalist and
-            # Mushroom Observer paths get the same default. An explicitly
-            # supplied model always wins.
-            if tree_method == "iqtree":
-                tree_model = job_params.get("tree_model") or Config.DEFAULT_IQTREE_MODEL
-            else:
-                tree_model = job_params.get("tree_model") or Config.DEFAULT_ML_MODEL
+            # IQ-TREE and MrBayes default to ModelFinder (MFP) rather than a
+            # fixed GTR+G. Resolved here, not in the web form, so the API,
+            # iNaturalist and Mushroom Observer paths get the same default. An
+            # explicitly supplied model always wins.
+            tree_model = job_params.get("tree_model") or Config.default_tree_model(tree_method)
             bootstrap = validate_iqtree_ufboot_count(
                 tree_method,
                 job_params.get("bootstrap", Config.DEFAULT_BOOTSTRAPS),
@@ -2754,11 +2921,14 @@ def run_phylo_job(job_params: dict) -> dict:
                 _save_job_params(input_info_path, job_params)
 
             # "MFP"/"MF" mean nothing to a mycologist reading the progress line.
-            detail_parts = [
-                "ModelFinder (auto-select)"
-                if tree_method == "iqtree" and tree_model.upper() in ("MFP", "MF", "TEST", "TESTNEW")
-                else tree_model
-            ]
+            if (tree_method in ("iqtree", "mrbayes")
+                    and tree_model.upper() in ("MFP", "MF", "TEST", "TESTNEW")):
+                model_detail = "ModelFinder (auto-select)"
+            elif tree_method == "mrbayes" and tree_model.upper().startswith("MIXED"):
+                model_detail = f"Mixed{tree_model[len('mixed'):]} (nst=mixed, averaged over all substitution models)"
+            else:
+                model_detail = tree_model
+            detail_parts = [model_detail]
             if tree_method in ("raxml", "iqtree") and bootstrap:
                 label = "UFBoot" if tree_method == "iqtree" else "bootstraps"
                 detail_parts.append(f"{bootstrap} {label}")
@@ -2888,6 +3058,8 @@ def run_phylo_job(job_params: dict) -> dict:
                 db_job.status = "completed"
                 from app.services.job_title_service import refresh_auto_title
                 refresh_auto_title(db_job)
+                from app.services.mycomap_tree_lookup_service import set_mycomap_ids
+                set_mycomap_ids(db_job)
                 db.session.commit()
 
                 # If this tree was built from local-only MycoMap results
@@ -2974,7 +3146,7 @@ def run_phylo_job(job_params: dict) -> dict:
                     if inat_result.get("status") == "success":
                         publish_overview(
                             job_id,
-                            "Posted Phylogenetic Tree link to iNaturalist observation.",
+                            "Added the tree link to the iNaturalist observation",
                             icon=STATE_DONE,
                         )
                     elif (inat_result.get("status") == "skipped"
@@ -2984,8 +3156,7 @@ def run_phylo_job(job_params: dict) -> dict:
                         # announced as a failed update.
                         publish_overview(
                             job_id,
-                            "Tree built. The observation's existing Phylogenetic "
-                            "Tree link on iNaturalist was left unchanged.",
+                            "Kept the observation's existing tree link on iNaturalist",
                             icon=STATE_DONE,
                         )
                     else:
@@ -2994,10 +3165,8 @@ def run_phylo_job(job_params: dict) -> dict:
                         inat_reason = str(inat_result.get("user_message") or "").strip()
                         publish_overview(
                             job_id,
-                            "Tree built, but its link could not be added to the "
-                            "iNaturalist observation. "
-                            + (f"{inat_reason} " if inat_reason else "")
-                            + "The tree is still available.",
+                            "Could not add the tree link to the iNaturalist observation."
+                            + (f" {inat_reason}" if inat_reason else ""),
                             icon=STATE_FAILED,
                         )
             except Exception as _inat_err:
@@ -3051,14 +3220,13 @@ def run_phylo_job(job_params: dict) -> dict:
                     if mo_result.get("status") == "success":
                         publish_overview(
                             job_id,
-                            "Posted the phylogenetic tree link to Mushroom Observer.",
+                            "Posted the tree link to Mushroom Observer",
                             icon=STATE_DONE,
                         )
                     else:
                         publish_overview(
                             job_id,
-                            "Tree built; the Mushroom Observer comment did not succeed "
-                            "(the tree is still available).",
+                            "Could not post the tree link to Mushroom Observer",
                             icon=STATE_FAILED,
                         )
             except Exception as _mo_err:
@@ -3068,6 +3236,12 @@ def run_phylo_job(job_params: dict) -> dict:
                     "Tree completed but the Mushroom Observer delivery hook failed",
                     exception=type(_mo_err).__name__,
                 )
+
+            # Alan 12/23/26 - Before the completion event: the SSE stream closes
+            # 0.5 s after that event without reading further, so the old
+            # "Pipeline complete! Redirecting..." line sent after it never
+            # reached a live page (which adds its own "Redirecting" line).
+            publish_overview(job_id, "Job complete", icon=STATE_DONE, key="job:completed")
 
             # Publish completion
             publish_job_completed(
@@ -3083,10 +3257,6 @@ def run_phylo_job(job_params: dict) -> dict:
                        if artifact_exists(job_dir / "alignment" / "alignment_trimmed_report.html") else {}),
                 }
             )
-            publish_overview(
-                job_id, "Pipeline complete! Redirecting to tree viewer...", icon=STATE_DONE
-            )
-
             return {
                 "job_id": job_id,
                 "status": "completed",

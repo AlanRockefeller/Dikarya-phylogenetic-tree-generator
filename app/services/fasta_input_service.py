@@ -88,11 +88,53 @@ def _is_dna(text):
     return bool(bare) and all(c.upper() in VALID_DNA_SYMBOLS for c in bare)
 
 
+def _could_be_dna(text):
+    """Like _is_dna(), and also reads X, a base hidden by a masking program."""
+    return _is_dna(text.replace("X", "N").replace("x", "n"))
+
+
+def _may_be_sequence(text):
+    """A word that leaves open which part of a row is the name.
+
+    With an X only from five letters up: "MX" and "TX" are places in many names.
+    """
+    return _is_dna(text) or (len(text) >= 5 and _could_be_dna(text))
+
+
 def _looks_like_header_text(text):
     """Name-like text: several symbols that are not DNA, not a stray typo."""
     bare = "".join(text.split())
     invalid = sum(1 for c in bare if c.upper() not in VALID_DNA_SYMBOLS)
     return invalid >= 3 and invalid >= 0.15 * len(bare)
+
+
+SHORT_NAME_MAX_CHARS = 40
+
+
+def _reads_as_short_name(text):
+    """A short word or two that is a name, not a DNA row with a stray letter.
+
+    Alan 12/20/26 - _looks_like_header_text() wants three symbols that are no
+    nucleotide code, which most letters are: "Tsavo" has one (o), "Sabi Sands"
+    one (i), "Kenya" one (e). So a name line above its sequence was left for
+    the preview (2026-12-16, pasted twice). What a row of DNA with a typo
+    cannot be is mostly something other than A, C, G and T: such a row is
+    nearly all plain bases, a name rarely is ("Gatto", four of five, stays in
+    the preview).
+    """
+    bare = "".join(text.split())
+    if not bare or len(bare) > SHORT_NAME_MAX_CHARS:
+        return False
+    if not any(c.isalpha() and not _could_be_dna(c) for c in bare):
+        return False
+    if re.search(r"N{3}|-{3}", bare, re.IGNORECASE):
+        return False  # a run of unread bases or gaps ("NNNNXNNNN"), not a name
+    # Unread bases count as bases only in a longer row that is nearly all of them
+    # ("NNXNNANNTNN"): "Montana" and "Cincinnati" are 70% A, C, G, T and N.
+    if len(bare) >= 8 and sum(1 for c in bare if c.upper() in "ACGTN") >= 0.8 * len(bare):
+        return False
+    plain = sum(1 for c in bare if c.upper() in "ACGT")
+    return plain < 0.5 * len(bare)
 
 
 def _shorten(text, limit=60):
@@ -316,7 +358,8 @@ def _unambiguous_repairs(text, *, automatic=False):
         if (not header.startswith(">") and not (automatic and ">" in header)
                 and not (automatic and not any(
                     c.isalpha() and c.upper() not in VALID_DNA_SYMBOLS for c in header))
-                and not (automatic and not _looks_like_header_text(header))
+                and not (automatic and not (_looks_like_header_text(header)
+                                            or _reads_as_short_name(header)))
                 and not all(c.upper() in VALID_DNA_SYMBOLS for c in re.sub(r"\s+", "", header))
                 and following and all(c.upper() in VALID_DNA_SYMBOLS for c in "".join("".join(following).split()))):
             raw_lines[first] = ">" + header
@@ -416,6 +459,156 @@ def _split_sequence_from_header_lines(text, *, automatic=False):
     return "\n".join(out), changes
 
 
+# Alan 12/20/26 - Sequences copied out of a spreadsheet or a table arrive as one
+# row per sequence, "name<tab>ACGT..." or "name ACGT...", with no '>' anywhere.
+# That was refused with "No FASTA records were found" and no usable preview
+# (2026-12-16: one visitor tried eight times in 25 minutes, ten rows such as
+# "Fannie Roberts <tab>TTCTCC..."). When EVERY line is a name followed by its
+# sequence, each row is one record. A tab says where the name ends; without
+# one the name ends where the sequence starts, which is only certain when no
+# word of the name could itself be DNA ("Sabi Sands ACGT...": Sands is all
+# nucleotide codes) -- those rows are offered in the preview, not applied.
+TABLE_SEQUENCE_MIN_BASES = 30
+
+
+def _reads_as_damaged_dna(token):
+    """A block of sequence holding a stray letter, rather than a name.
+
+    Alan 12/23/26 - "ACGT...X...ACGT ACGT..." (two blocks of one sequence, a typo
+    in the first) was read as a name and its sequence, which turned the first
+    block's bases into the record's name without asking.
+    """
+    if _is_dna(token):
+        return False
+    plain = sum(1 for c in token if c.upper() in "ACGTUN-")
+    return (len(token) >= 10 and plain >= 0.8 * len(token)) or (
+        # Shorter only when it is all letters but one: "ACGTXACGT", not "CAT-1".
+        len(token) >= 8 and token.isalpha() and plain >= len(token) - 1) or (
+        # Ambiguity codes and a masked base: "RYSWRYSWXRY".
+        len(token) >= 8 and _could_be_dna(token)) or (
+        len(token) >= TABLE_SEQUENCE_MIN_BASES and not _looks_like_header_text(token))
+
+
+def _table_row(line):
+    """Split one "name, sequence" row into ``(name, bases, sure)``, else None."""
+    if "\t" in line:
+        cells = [cell.strip() for cell in line.split("\t") if cell.strip()]
+        if len(cells) < 2:
+            return None
+        bases = "".join(cells[-1].split())
+        name = " ".join(" ".join(cells[:-1]).split())
+        if not _is_dna(bases) or len(bases) < TABLE_SEQUENCE_MIN_BASES:
+            return None
+        if not any(c.isalpha() for c in name):
+            return None  # a row number, not a name
+        damaged = [_reads_as_damaged_dna(token) for token in name.split()]
+        if any(damaged) and all(
+                bad or _is_dna(token) for bad, token in zip(damaged, name.split())):
+            return None  # sequence with a typo in it, and no name at all
+        # A cell that could itself be DNA (a barcode or index column, a second
+        # sequence) leaves it open which column is the name.
+        sure = not any(damaged) and not any(_may_be_sequence(cell) for cell in cells[:-1])
+        return name, bases, sure
+    tokens = line.split()
+    count = 0
+    for token in reversed(tokens):
+        if not _is_dna(token) or len(token) < TABLE_SEQUENCE_MIN_BASES:
+            break
+        count += 1
+    name_tokens, dna_tokens = tokens[:len(tokens) - count], tokens[len(tokens) - count:]
+    if not name_tokens or not dna_tokens:
+        return None
+    name = " ".join(name_tokens)
+    if not any(c.isalpha() for c in name):
+        return None  # "61 ACGT...": a line number, not a name
+    damaged = [_reads_as_damaged_dna(token) for token in name_tokens]
+    if any(damaged) and all(
+            bad or _is_dna(token) for bad, token in zip(damaged, name_tokens)):
+        return None  # sequence with a typo in it, and no name at all
+    bases = "".join(dna_tokens)
+    sure = (count == 1 and "-" not in bases and not any(damaged)
+            and not any(_may_be_sequence(token) for token in name_tokens))
+    return name, bases, sure
+
+
+def _reads_as_column_titles(line):
+    """A first line such as "Name<tab>Sequence": words, and no sequence in it.
+
+    Alan 12/25/26 - Any first line without a full-length sequence used to count, so
+    "SampleA<tab>" and 29 bases was left out as titles and its record lost.
+    """
+    tokens = line.split()
+    if any((_is_dna(token) and len(token) >= 10) or _reads_as_damaged_dna(token)
+           for token in tokens):
+        return False
+    letters = "".join(c for c in tokens[-1] if c.isalpha())
+    # "DNA", "mtDNA" and "strand" are spelled with nucleotide codes only.
+    if re.fullmatch(r"[a-z]{0,2}DNA|strand", letters, re.IGNORECASE):
+        return True
+    # A sequence too short to be sure of ("ACGTX", "ACG?T", "ACGTE") is not a title.
+    return not (_could_be_dna(letters) or (
+        letters and sum(1 for c in letters if c.upper() in "ACGTUN") >= 0.8 * len(letters)))
+
+
+def _split_name_sequence_table(text, *, automatic=False):
+    """Turn "name, sequence" rows into FASTA records: ``(text, changes)`` or None.
+
+    ``automatic`` applies only what has one reading: every nonempty line is a
+    row, and each row's name is certain (see _table_row). The preview
+    (``automatic=False``) also takes rows whose name boundary is a judgement,
+    saying so, and leaves out a first line of column titles ("Name<tab>Sequence").
+    """
+    if ">" in text:
+        return None
+    lines = [(number, raw.strip()) for number, raw in enumerate(text.split("\n"), 1)
+             if raw.strip()]
+    if not lines:
+        return None
+    rows = [(number, _table_row(line)) for number, line in lines]
+    changes = []
+    if (not automatic and len(rows) > 1 and rows[0][1] is None
+            and _reads_as_column_titles(lines[0][1])):
+        changes.append(f"Leave out line {rows[0][0]} ('{_shorten(lines[0][1])}'): "
+                       "it holds column titles, not a sequence.")
+        rows = rows[1:]
+    if any(row is None for _number, row in rows):
+        return None
+    unsure = [number for number, row in rows if not row[2]]
+    if automatic and unsure:
+        return None
+    # Alan 12/23/26 - A name on more than one row is usually an interleaved alignment
+    # ("seqA ACGT.. / seqB ACGT.. / blank line / seqA ACGT.."), whose rows are pieces
+    # of one record; it can also be two sequences of one species. Not one reading.
+    lines_by_name = {}
+    for number, (name, _bases, _sure) in rows:
+        lines_by_name.setdefault(name, []).append(number)
+    repeated = {name: numbers for name, numbers in lines_by_name.items() if len(numbers) > 1}
+    if automatic and repeated:
+        return None
+    out = []
+    for _number, (name, bases, _sure) in rows:
+        out.extend([">" + name, bases])
+    first, last = rows[0][0], rows[-1][0]
+    where = f"line {first}" if len(rows) == 1 else f"lines {first}-{last}"
+    changes.append(
+        f"Read {where} as a table, one sequence per line: the name, then its "
+        f"sequence ({len(rows)} record{'s' if len(rows) != 1 else ''}).")
+    if unsure:
+        changes.append(
+            "Check where the names end on line(s) "
+            + ", ".join(map(str, unsure[:20])) + (", ..." if len(unsure) > 20 else "")
+            + ": a word there could be read as DNA.")
+    if repeated:
+        name, numbers = next(iter(repeated.items()))
+        changes.append(
+            f"Check the repeated names: '{_shorten(name)}' is on lines "
+            + ", ".join(map(str, numbers[:10])) + (", ..." if len(numbers) > 10 else "")
+            + (f", and {len(repeated) - 1} more name(s) repeat" if len(repeated) > 1 else "")
+            + ". Each line becomes its own record. If this is an interleaved alignment, "
+            "do not apply this: join each name's pieces, or export it as FASTA.")
+    return "\n".join(out) + "\n", changes
+
+
 # Alan 11/29/26 - A sequence pasted with no header line at all was refused
 # with "No FASTA records were found" behind a preview the user had to Apply
 # (2026-11-23: pasted twice, then given up on in favour of BLAST). One
@@ -470,6 +663,12 @@ def apply_unambiguous_fasta_repairs(text):
     changes.extend(header_dna)
     if header_dna:
         kinds.append("sequence_on_header_line")
+    table = _split_name_sequence_table(candidate, automatic=True)
+    table_changes = []
+    if table:
+        candidate, table_changes = table
+        changes.extend(table_changes)
+        kinds.append("name_sequence_table")
     named = _name_lone_bare_sequence(candidate)
     if named:
         candidate = named
@@ -493,6 +692,11 @@ def apply_unambiguous_fasta_repairs(text):
             if len(header_dna) == 1 else
             f"moved {len(header_dna)} sequences that were pasted on their header lines "
             "onto their own lines")
+    if table:
+        count = analysis["record_count"]
+        summary.append(
+            "read the line as a name followed by its sequence" if count == 1 else
+            f"read the {count} lines as a table, each a name followed by its sequence")
     return {"sequence": candidate, "changes": changes, "summary": summary, "kinds": kinds,
             "record_count": analysis["record_count"], "total_bases": analysis["total_bases"]}
 
@@ -505,6 +709,10 @@ def propose_fasta_repair(text):
     Unknown punctuation and empty records remain visible as errors.
     """
     candidate, changes, _kinds = _unambiguous_repairs(text)
+    table = _split_name_sequence_table(candidate)
+    if table:
+        candidate, table_changes = table
+        changes.extend(table_changes)
     candidate, header_changes = _repair_header_text_on_sequence_lines(candidate)
     changes.extend(header_changes)
     candidate, header_dna = _split_sequence_from_header_lines(candidate)

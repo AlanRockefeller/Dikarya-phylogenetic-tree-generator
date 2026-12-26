@@ -174,9 +174,13 @@ def create_app(config_name='default'):
     # with $proxy_add_x_forwarded_for, which appends the real peer address, so the
     # rightmost value is the one nginx observed and cannot be spoofed by a client.
     # Gunicorn binds 127.0.0.1 only, so nginx is the sole possible source.
+    #
+    # Alan 12/25/26 - x_host stays 0. nginx sends the real host in Host and does
+    # not set X-Forwarded-Host, so trusting that header let any client choose the
+    # domain in every absolute link built here, tree links included.
     if app.config.get('TRUST_PROXY_HEADERS', True):
         from werkzeug.middleware.proxy_fix import ProxyFix
-        app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
+        app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=0)
 
     # Fail loud if SECRET_KEY is missing or still the dev fallback in production.
     # SECRET_KEY signs session cookies, CSRF tokens, and remember-me cookies; a
@@ -421,6 +425,30 @@ def create_app(config_name='default'):
                     ),
                 }
             }), 413
+        if request.path.startswith("/api/"):
+            # Alan 12/20/26 - The Tree Builder reads every /api/ answer as
+            # JSON, so the plain-text 413 below surfaced as "Error reading
+            # file: Unexpected token 'R', "Request en"... is not valid JSON"
+            # (2026-12-16: one visitor tried a 17 MB and a 66 MB FASTA six
+            # times). Same shape as the other internal API errors.
+            from app.services.fasta_utils import MAX_RECORD_COUNT, MAX_TOTAL_BASES
+            from app.services.request_diagnostics import note_request_failure
+            note_request_failure("payload_too_large")
+            limit_mb = (app.config.get("MAX_CONTENT_LENGTH") or 0) / (1024 * 1024)
+            sent = request.content_length
+            sent_text = f" ({sent / (1024 * 1024):.1f} MB)" if sent else ""
+            return jsonify({
+                "status": "error",
+                "code": "payload_too_large",
+                "error": (
+                    f"That is too much data for one request{sent_text}: the "
+                    f"limit is {limit_mb:g} MB. Dikarya builds trees from "
+                    "barcode markers such as ITS, LSU or RPB2 (at most "
+                    f"{MAX_RECORD_COUNT:,} sequences and {MAX_TOTAL_BASES:,} "
+                    "bases in one tree), not from genomes or raw read sets. "
+                    "Use a smaller FASTA file or a representative subset."
+                ),
+            }), 413
         return "Request entity too large", 413
 
     # Register Blueprints
@@ -500,6 +528,20 @@ def create_app(config_name='default'):
         # that do not render the shell skip the My Jobs count query.
         from app.navigation import site_nav
         return {'site_nav': site_nav}
+
+    # Alan 12/23/26 - Every page names one fixed address as its canonical URL.
+    # www.dikarya.us served the same pages as dikarya.us and Google indexed
+    # both, splitting their ranking; a canonical built from the request host
+    # would have repeated that. The query string is dropped, so /finder?q=x
+    # counts as /finder. CANONICAL_BASE_URL overrides the host for another
+    # deployment.
+    @app.context_processor
+    def inject_canonical_url():
+        def canonical_url(path=None):
+            from flask import request
+            base = (app.config.get('CANONICAL_BASE_URL') or 'https://dikarya.us').rstrip('/')
+            return base + (path or request.path)
+        return {'canonical_url': canonical_url}
 
     # Register CLI commands
     from app import cli

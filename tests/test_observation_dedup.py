@@ -35,6 +35,26 @@ def _fasta(*records):
     return "".join(f">{name}\n{sequence}\n" for name, sequence in records)
 
 
+class JoinedAmpliconTests(unittest.TestCase):
+    JOINED = SEQUENCE + "AGGCTTCCAGGTTAGCAATACGTGGTCCA" + SEQUENCE[180:]
+
+    def test_clean_read_is_kept_over_one_with_a_joined_on_copy(self):
+        clean = SEQUENCE[5:]
+        for records in (
+            [("iNat197183572 Laccaria", clean), ("iNat197183572_2 Laccaria", self.JOINED)],
+            [("iNat197183572 Laccaria", self.JOINED), ("iNat197183572_2 Laccaria", clean)],
+        ):
+            text, _, removed = dedup.dedupe_by_observation(_fasta(*records))
+            self.assertEqual([r["sequence"] for r in removed], [self.JOINED])
+            self.assertEqual([r["sequence"] for r in dedup._parse_fasta(text)], [clean])
+
+    def test_short_fragment_does_not_replace_a_read_with_a_repeat(self):
+        text, _, removed = dedup.dedupe_by_observation(_fasta(
+            ("iNat197183572 Laccaria", SEQUENCE[:150]),
+            ("iNat197183572_2 Laccaria", self.JOINED)))
+        self.assertEqual([r["sequence"] for r in removed], [SEQUENCE[:150]])
+
+
 class GenBankObservationReferenceTests(unittest.TestCase):
     def test_reference_is_read_from_the_definition_line(self):
         record = {

@@ -137,14 +137,16 @@
     // fasta_utils.GENBANK_ACCESSION_RE rather than phylotree's looser menu parser, because here a
     // false match puts a wrong link on every matching tip at once. No i flag: GenBank prefixes
     // are capitals, and "ric12345" must never read as an accession.
+    // Alan 12/23/26 - "(?:_[0-9]{1,3})?" admits the occurrence suffix Dikarya gives a repeated
+    // MycoMap hit ("iNat197183572_2"); without it those tips had no link.
     const TIP_RECORD_LINK_PATTERNS = [
         {
-            re: /\b[iI][nN][aA][tT](?:[uU][rR][aA][lL][iI][sS][tT])?\s*#?\s*([0-9]{5,12})\b/g,
+            re: /\b[iI][nN][aA][tT](?:[uU][rR][aA][lL][iI][sS][tT])?\s*#?\s*([0-9]{5,12})(?:_[0-9]{1,3})?\b/g,
             url: id => `https://www.inaturalist.org/observations/${id}`,
             title: id => `iNaturalist observation ${id}`
         },
         {
-            re: /\b(?:MO|[Mm]ushroom\s?[Oo]bserver)\s*#?\s*([0-9]{5,7})\b(?!\.[0-9])/g,
+            re: /\b(?:MO|[Mm]ushroom\s?[Oo]bserver)\s*#?\s*([0-9]{5,7})(?:_[0-9]{1,3})?\b(?!\.[0-9])/g,
             url: id => `https://mushroomobserver.org/obs/${id}`,
             title: id => `Mushroom Observer observation ${id}`
         },
@@ -154,7 +156,7 @@
             title: id => `UNITE species hypothesis ${id}`
         },
         {
-            re: /\b(UDB[0-9]{6,9})\b/g,
+            re: /\b(UDB[0-9]{6,9})(?:_[0-9]{1,3})?\b/g,
             url: id => `https://unite.ut.ee/bl_forw.php?nimi=${id}`,
             title: id => `UNITE sequence ${id}`
         },
@@ -266,7 +268,8 @@
         genbank_definition: 'NCBI definition ("from TYPE material")',
         mycomap: 'MycoMap type specimen list',
         // Alan 11/8/26 - Types a curator flagged on MycoMap.org (genbank-curation isType), e.g. OP739129.
-        mycomap_curation: 'MycoMap.org curation'
+        mycomap_curation: 'MycoMap.org curation',
+        mycomap_types: 'MycoMap Types BLAST'
     };
 
     // Alan 9/24/26 - Own-property read, so a label such as "constructor" can never resolve to
@@ -1212,6 +1215,11 @@
                 return;
             }
 
+            // Alan 12/23/26 - Which nodes the user has rotated (tree_state's rotated_node_ids); the
+            // zero-length grouping below orders polytomies itself and has to honour them.
+            this._isRotatedNode = typeof renderOptions.isRotatedNode === 'function'
+                ? renderOptions.isRotatedNode : null;
+
             // 2. CREATE TREE
             this.tree = new phylotreeLib.phylotree(newick);
 
@@ -1386,7 +1394,7 @@
                     n.menu_items.push([
                         () => 'Show record card',
                         (node) => window.DikaryaTipRecords?.showCardForNode(node, { pinned: true }),
-                        (node) => Boolean(window.DikaryaTipRecords?.refsForNode(node).length)
+                        (node) => Boolean(window.DikaryaTipRecords?.hasCardForNode?.(node))
                     ]);
                     // Alan 12/17/26 - A ready-to-paste comment for this tip's own iNaturalist or
                     // Mushroom Observer observation: a frozen picture of the tree centred on it
@@ -1659,6 +1667,30 @@
             return ids;
         }
 
+        /**
+         * Alan 12/23/26 - Tip order with the user's rotations taken back out. The saved tree
+         * file already holds them, and the polytomy sort breaks ties by this order, so reading
+         * the rotated file would reverse equal-distance tips twice.
+         */
+        _tipOrderBeforeRotations(root) {
+            if (!this._rotatedNodes?.size) return this._tipOrderFromModel();
+            const ids = [];
+            const pending = [root];
+            while (pending.length) {
+                const node = pending.pop();
+                const children = node.children || [];
+                if (!children.length) {
+                    const id = this._getNodeId(node);
+                    if (id) ids.push(id);
+                    continue;
+                }
+                // A stack pops last-in first, so push in reverse of the wanted order.
+                const wanted = this._rotatedNodes.has(node) ? children.slice().reverse() : children;
+                for (let i = wanted.length - 1; i >= 0; i -= 1) pending.push(wanted[i]);
+            }
+            return ids;
+        }
+
         _selectionRunCount(order, members) {
             const wanted = members instanceof Set ? members : new Set(members || []);
             let runs = 0;
@@ -1748,64 +1780,89 @@
             if (boundaryChildren.length < 2) return false;
 
             const componentTips = new Set(polytomy.tips || []);
-            const positionCache = new WeakMap();
-            const firstOriginalPosition = (node) => {
-                if (positionCache.has(node)) return positionCache.get(node);
-                const children = node.children || node.data?.children || [];
-                if (!children.length) {
-                    const id = this._getNodeId(node);
-                    const position = originalPositions.get(id) ?? Number.MAX_SAFE_INTEGER;
-                    positionCache.set(node, position);
-                    return position;
-                }
-                const position = Math.min(...children.map(firstOriginalPosition));
-                positionCache.set(node, position);
-                return position;
-            };
-            boundaryChildren.sort((left, right) => {
-                // Once the near-zero edges are contracted, all unresolved tips are peers.
-                // Put those peers in one block and retain source order within each block.
-                const leftTip = componentTips.has(left) ? 0 : 1;
-                const rightTip = componentTips.has(right) ? 0 : 1;
-                return leftTip - rightTip
-                    || firstOriginalPosition(left) - firstOriginalPosition(right);
-            });
-            // Alan 11/8/26 - Draw the unresolved tips beside their nearest side clade, not above all of them.
-            this._placeTipBlockBesideNearestClade(boundaryChildren, componentTips);
+            // Alan 12/21/26 - Order all contracted polytomy children by ascending nearest-tip
+            // distance (zero-length component tips first in original source order), so short-branch
+            // singletons stay beside the zero-length block instead of stranding past divergent clades.
+            this._sortPolytomyChildrenByDistance(boundaryChildren, originalPositions, componentTips);
+            // Alan 12/23/26 - "Rotate node" on this polytomy reverses the default order.
+            if (this._rotatedNodes?.has(anchor)) boundaryChildren.reverse();
             anchor.children = boundaryChildren;
             boundaryChildren.forEach((child) => { child.parent = anchor; });
             return true;
         }
 
         /**
-         * Alan 11/8/26 - The unresolved tips of a soft polytomy used to lead it, above every
-         * side clade. When the polytomy also holds a large clade, that put the tips far from the
-         * clade they differ from by a base or two (job cewq: two P. inyoensis drawn above 108
-         * pistillaris, away from the 18-tip inyoensis clade). Move the tip block to sit directly
-         * before the side clade whose nearest tip is closest by branch length; ties keep the
-         * earlier clade, so a block already beside its nearest clade does not move. Display
-         * order only -- topology, files and clade ids are untouched. In-place on `children`.
+         * Alan 12/21/26 - Order the children of a contracted zero-length soft polytomy in place
+         * by ascending nearest-tip branch-length distance from the polytomy node. Zero-length
+         * tips have distance 0 so they stay together at the top in original source order; all
+         * remaining children (singletons and clades) follow monotonically, using
+         * firstOriginalPosition as the tiebreaker and Infinity for missing/non-finite lengths.
+         * Display order only -- topology, exports and clade IDs are untouched.
          */
-        _placeTipBlockBesideNearestClade(children, componentTips) {
-            const tips = children.filter((child) => componentTips.has(child));
-            const clades = children.filter((child) => !componentTips.has(child));
-            if (!tips.length || clades.length < 2) return;
-            const nearestTipDistance = (node) => {
-                const own = this._branchLength(node);
-                if (own === null) return Infinity;
+        _sortPolytomyChildrenByDistance(children, originalPositions, componentTips = null) {
+            if (!Array.isArray(children) || children.length < 2) return;
+            const positionCache = new WeakMap();
+            const firstOriginalPosition = (node) => {
+                if (positionCache.has(node)) return positionCache.get(node);
                 const kids = node.children || node.data?.children || [];
-                if (!kids.length) return Math.max(0, own);
-                return Math.max(0, own) + Math.min(...kids.map(nearestTipDistance));
+                let position;
+                if (!kids.length) {
+                    const id = this._getNodeId(node);
+                    position = originalPositions.get(id) ?? Number.MAX_SAFE_INTEGER;
+                } else {
+                    position = Number.MAX_SAFE_INTEGER;
+                    for (const child of kids) {
+                        const childPos = firstOriginalPosition(child);
+                        if (childPos < position) position = childPos;
+                    }
+                }
+                positionCache.set(node, position);
+                return position;
             };
-            const distances = clades.map(nearestTipDistance);
-            const nearest = Math.min(...distances);
-            if (!Number.isFinite(nearest)) return;
-            // Alan 11/8/26 - Move only for a clear winner: the target is the earliest clade
-            // within 2x of the closest, so near-ties (1.56e-3 vs 1.56e-3) keep today's order.
-            const nearestIndex = distances.findIndex((distance) => distance <= nearest * 2);
-            if (nearestIndex <= 0) return;
-            const ordered = clades.slice(0, nearestIndex).concat(tips, clades.slice(nearestIndex));
-            children.splice(0, children.length, ...ordered);
+            const isZeroTip = (node) => {
+                const kids = node.children || node.data?.children || [];
+                return !kids.length && (Boolean(componentTips && componentTips.has(node))
+                    || this._hasZeroLengthIncomingBranch(node));
+            };
+            const distanceCache = new WeakMap();
+            const nearestTipDistance = (node) => {
+                if (distanceCache.has(node)) return distanceCache.get(node);
+                const kids = node.children || node.data?.children || [];
+                let distance;
+                if (!kids.length && componentTips && componentTips.has(node)) {
+                    distance = 0;
+                } else {
+                    const own = this._branchLength(node);
+                    if (own === null) {
+                        distance = Infinity;
+                    } else {
+                        const edge = this._hasZeroLengthIncomingBranch(node) ? 0 : Math.max(0, own);
+                        if (!kids.length) {
+                            distance = edge;
+                        } else {
+                            let minChild = Infinity;
+                            for (const child of kids) {
+                                const childDist = nearestTipDistance(child);
+                                if (childDist < minChild) minChild = childDist;
+                            }
+                            distance = edge + minChild;
+                        }
+                    }
+                }
+                distanceCache.set(node, distance);
+                return distance;
+            };
+            children.sort((left, right) => {
+                const leftDistance = nearestTipDistance(left);
+                const rightDistance = nearestTipDistance(right);
+                if (leftDistance !== rightDistance) {
+                    return leftDistance < rightDistance ? -1 : 1;
+                }
+                const leftZero = isZeroTip(left) ? 0 : 1;
+                const rightZero = isZeroTip(right) ? 0 : 1;
+                if (leftZero !== rightZero) return leftZero - rightZero;
+                return firstOriginalPosition(left) - firstOriginalPosition(right);
+            });
         }
 
         _refreshHierarchyMetrics(root) {
@@ -1826,13 +1883,20 @@
          * Alan 9/23/26 - Contract every remaining internal branch at or below the zero-length
          * floor (ZERO_LENGTH_POLYTOMY_EPSILON), including ones between two positive-length
          * clades, which the tip-component pass above never reaches. Each such node's children
-         * are spliced into its parent at its own position, so tip order is unchanged. Display
-         * only: the tree files, the backend's stable clade ids and every edit endpoint still see
-         * the binary tree, and this reruns on every parse. Children of the root are left alone
-         * so a rooted tree keeps its two-way root split.
+         * are spliced into its parent, and surviving contracted multifurcations are ordered by
+         * ascending nearest-tip distance (matching _contractZeroLengthPolytomy). Display only:
+         * the tree files, the backend's stable clade ids and every edit endpoint still see the
+         * binary tree, and this reruns on every parse. Children of the root are left alone so a
+         * rooted tree keeps its two-way root split.
          */
-        _contractZeroLengthInternalBranches(root) {
+        // Alan 12/21/26 - Accept originalPositions and sort surviving contracted multifurcations
+        // by ascending nearest-tip distance so 0- and 1-zero-tip polytomies match multi-tip ones.
+        _contractZeroLengthInternalBranches(root, originalPositions = null) {
             let contracted = 0;
+            const positions = originalPositions || new Map(
+                this._tipOrderFromModel().map((id, index) => [id, index])
+            );
+            const affectedParents = new Set();
             // Walk the LIVE hierarchy from the root: the tip-component pass leaves its removed
             // nodes still linked to one another, so a node list taken before it would splice
             // children onto detached nodes. Preorder walked backwards contracts the deepest
@@ -1860,8 +1924,17 @@
                 children.forEach((child) => { child.parent = parent; });
                 node.children = [];
                 node.parent = null;
+                affectedParents.add(parent);
                 contracted += 1;
             }
+            // Alan 12/21/26 - Reorder only surviving non-root parents that absorbed a zero-length branch.
+            affectedParents.forEach((parent) => {
+                if (parent.children && parent.children.length > 1) {
+                    this._sortPolytomyChildrenByDistance(parent.children, positions);
+                    // Alan 12/23/26 - "Rotate node" on this polytomy reverses the default order.
+                    if (this._rotatedNodes?.has(parent)) parent.children.reverse();
+                }
+            });
             return contracted;
         }
 
@@ -1974,8 +2047,12 @@
             const root = nodes.find((node) => !node.parent);
             if (!root) return 0;
 
+            // Alan 12/23/26 - Found before contraction, while the nodes are still the backend's.
+            this._rotatedNodes = new Set(this._isRotatedNode
+                ? nodes.filter((node) => (node.children || []).length > 1 && this._isRotatedNode(node))
+                : []);
             const originalPositions = new Map(
-                this._tipOrderFromModel().map((id, index) => [id, index])
+                this._tipOrderBeforeRotations(root).map((id, index) => [id, index])
             );
             const components = new Map();
             nodes.forEach((node) => {
@@ -1992,7 +2069,8 @@
             polytomies.forEach((polytomy) => {
                 if (this._contractZeroLengthPolytomy(polytomy, originalPositions)) grouped += 1;
             });
-            if (this._contractZeroLengthInternalBranches(root)) grouped += 1;
+            // Alan 12/21/26 - Pass originalPositions so 0/1-zero-tip contracted polytomies tiebreak cleanly.
+            if (this._contractZeroLengthInternalBranches(root, originalPositions)) grouped += 1;
             if (grouped) this._refreshHierarchyMetrics(root);
 
             // A contraction makes the unresolved tips direct siblings and therefore
@@ -3774,9 +3852,9 @@
         _buildGenbankProvenanceKeys(records) {
             const keys = new Set();
             if (!Array.isArray(records)) return keys;
-            const genbank = new Set(['genbank', 'ncbi', 'blast', 'nuccore']);
+            const genbank = new Set(['genbank', 'ncbi', 'blast', 'nuccore', 'types_ncbi']);
             const observation = new Set(['inat', 'inaturalist', 'mo', 'mushroom_observer',
-                'mushroomobserver', 'mycomap', 'mo_observation', 'inat_observation', 'local']);
+                'mushroomobserver', 'mycomap', 'mo_observation', 'inat_observation', 'local', 'types_local']);
             for (const record of records) {
                 if (!record || typeof record !== 'object') continue;
                 let provenance = '';
@@ -3944,7 +4022,7 @@
                     if (inRun) runEnd = link.end;
                     const first = isFirst && inRun;
                     isFirst = false;
-                    const token = text.slice(link.start, link.end);
+                    const token = text.slice(link.start, link.end).replace(/_[0-9]{1,3}$/, '');
                     if (!first || !/^MO[0-9]+$/.test(token)) return [link];
                     if (!/^MO[0-9]{6}$/.test(token)) return [];
                     return [{ ...link, url: `https://www.ncbi.nlm.nih.gov/nuccore/${token}`, title: `GenBank ${token}` }];
@@ -3954,7 +4032,7 @@
             // is not one unless the tip came from GenBank (record_accession()'s rule); without this
             // "MP343708 Galerina PNW12" linked to a patent sequence. A versioned "MP343708.1" stays.
             if (links.length && !genbankProvenance) {
-                links = links.filter(link => !/^MP[0-9]{5,12}$/.test(text.slice(link.start, link.end)));
+                links = links.filter(link => !/^MP[0-9]{5,12}(?:_[0-9]{1,3})?$/.test(text.slice(link.start, link.end)));
             }
             // A MycoMap id still on show (no public number beside it) opens its MycoMap record
             // through the same resolver as the tip menu's "Open sequence in MycoMap". A curator

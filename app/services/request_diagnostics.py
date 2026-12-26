@@ -361,14 +361,21 @@ def _actor_key():
     return actor_key(request.remote_addr if has_request_context() else None)
 
 
-def _is_loopback_request():
-    """True when the client address is loopback (127.0.0.0/8 or ::1)."""
+# This server's own LAN address. /etc/hosts points dikarya.us at it (not at
+# 127.0.0.1, which the agent sandbox refuses), so a request made on this host
+# reaches nginx from here. Exact address only: other LAN clients are scored.
+_OWN_HOST_ADDRESSES = frozenset({"10.250.250.100"})
+
+
+def _is_local_host_request():
+    """True when the client is this host: loopback or its own LAN address."""
     import ipaddress
 
     try:
-        return ipaddress.ip_address(str(request.remote_addr or "").strip()).is_loopback
+        address = ipaddress.ip_address(str(request.remote_addr or "").strip())
     except ValueError:
         return False
+    return address.is_loopback or str(address) in _OWN_HOST_ADDRESSES
 
 
 def _honeytoken(status):
@@ -656,12 +663,11 @@ def install_request_diagnostics(app):
 
         # Score the actor whatever the status was: enumeration shows up as
         # 404s, denied edits as 403s, and route breadth mostly as 200s.
-        # Loopback is never scored. Behind ProxyFix only a request that did
-        # not come through nginx has a loopback address -- the restart
-        # wrapper's /health check, an operator's curl -- and those escalated
-        # 127.0.0.0/24 on 2026-11-08. The failure records above still apply.
+        # This host is never scored (loopback, or its own LAN address): the
+        # restart wrapper's /health check, an operator's or agent's curl.
+        # Those escalated 127.0.0.0/24 on 2026-11-08. The failure records above still apply.
         try:
-            signals = [] if _is_loopback_request() else _collect_signals(
+            signals = [] if _is_local_host_request() else _collect_signals(
                 app, status, bucket, reason,
                 request.url_rule.rule if request.url_rule is not None else None,
                 state["browser"].seen(actor),

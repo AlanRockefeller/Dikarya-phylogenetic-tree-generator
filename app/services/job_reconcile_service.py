@@ -233,6 +233,8 @@ def reconcile_job_statuses(
                 job.metrics = metrics
                 job.status = "completed"
                 job.updated_at = now
+                from app.services.mycomap_tree_lookup_service import set_mycomap_ids
+                set_mycomap_ids(job)
             continue
 
         if status in RQ_DEAD_STATUSES:

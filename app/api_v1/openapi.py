@@ -55,6 +55,23 @@ TIMESTAMP_FILTER_DESCRIPTION = (
 
 def _schemas():
     return {
+        "MycomapTree": {
+            "type": "object",
+            "required": ["id", "title", "url", "created_at", "tree_method", "matched_by"],
+            "properties": {
+                "id": {"type": "string", "example": "qov0"},
+                "title": {"type": ["string", "null"], "example": "Peziza \u2014 iNat 420621036"},
+                "url": {"type": "string", "format": "uri",
+                        "description": "The tree's page: its custom URL if it has one.",
+                        "example": "https://dikarya.us/job/qov0"},
+                "created_at": {"type": ["string", "null"], "format": "date-time",
+                               "description": "UTC, with an explicit offset.",
+                               "example": "2026-12-24T02:00:50.025967+00:00"},
+                "tree_method": {"type": ["string", "null"], "example": "iqtree_fast"},
+                "matched_by": {"type": "string", "enum": ["blast_id", "sequence_id"],
+                               "description": "`blast_id` when both match."},
+            },
+        },
         "Error": {
             "type": "object",
             "required": ["error"],
@@ -475,7 +492,14 @@ def _schemas():
                 "tree_method": {"type": "string",
                                  "enum": ["nj", "raxml", "iqtree", "iqtree_fast",
                                           "mrbayes", "fasttree"]},
-                "tree_model": {"type": "string", "maxLength": 64},
+                "tree_model": {
+                    "type": "string", "maxLength": 64,
+                    "description": (
+                        "Substitution model. When omitted, the stored model is kept, "
+                        "unless tree_method changes: then the new method's default "
+                        "model is used (see POST /jobs)."
+                    ),
+                },
                 "alignment_method": {"type": "string",
                                       "enum": ["mafft", "muscle", "clustalo", "default"]},
                 "trimming_method": {"type": "string",
@@ -589,7 +613,11 @@ def _schemas():
                         "into the request body. Use real DNA bases, not "
                         "placeholders. Max 5 MB; the overall request body is "
                         "capped at 16 MB (413 returned beyond that). Not "
-                        "accepted with `accession_list`."
+                        "accepted with `accession_list`. A header that starts "
+                        "with a GenBank accession and carries GenBank's organism "
+                        "name is relabelled with MycoMap.org's curated name when "
+                        "the two differ (best effort); the tree page lists every "
+                        "record this applies to."
                     ),
                     "example": ">Sample_A\nATGCGTACGTAGCTAGCTAGCTA\n>Sample_B\nATGCGTACGTAGCTAGCTAGCTA",
                 },
@@ -651,9 +679,13 @@ def _schemas():
                     "type": "string",
                     "description": (
                         "Substitution model. When omitted, tree_method=iqtree runs "
-                        "ModelFinder (-m MFP) to select the best-fit model by BIC; "
-                        "other maximum-likelihood methods use the server's "
-                        "DEFAULT_ML_MODEL (normally GTR+G). RAxML with moose_enabled "
+                        "ModelFinder (-m MFP) to select the best-fit model by BIC, "
+                        "and tree_method=mrbayes does the same among the models "
+                        "MrBayes can run (JC, F81, K80, HKY, SYM, GTR with +I/+G) "
+                        "before running MrBayes under the winner; other methods use "
+                        "the server's DEFAULT_ML_MODEL (normally GTR+G). For MrBayes, "
+                        "\"Mixed+I+G\" or \"Mixed+G\" sets nst=mixed (reversible-jump "
+                        "averaging over all time-reversible models). RAxML with moose_enabled "
                         "also substitutes its own pick. Whenever the fitted model "
                         "differs from the requested one it is reported as "
                         "model_selected in tree_metadata.json, with model_selector "
@@ -821,8 +853,8 @@ def build_spec():
             "title": "Dikarya Public API",
             "version": "1.0.0",
             "description": (
-                "Public API for Dikarya. All endpoints under `/api/v1` require a "
-                "bearer token; mint one at `/user/tokens`. Tokens are scoped; see the "
+                "Public API for Dikarya. Endpoints under `/api/v1` require a "
+                "bearer token unless marked otherwise; mint one at `/user/tokens`. Tokens are scoped; see the "
                 "Authentication section below."
             ),
             "contact": {"name": "Dikarya", "url": contact_url},
@@ -911,6 +943,48 @@ def build_spec():
                     "description": "No authentication required. Returns `{status, api_version}`.",
                     "security": [],
                     "responses": {"200": {"description": "OK", "content": _data_response("HealthStatus")}},
+                }
+            },
+            "/mycomap/trees": {
+                "get": {
+                    "tags": ["Tools"],
+                    "summary": "Find the trees built from a MycoMap BLAST",
+                    "description": (
+                        "No authentication required. Returns the completed trees whose "
+                        "MycoMap result link names this BLAST or sequence, newest first, "
+                        "at most 20; `meta.total` counts every match. Give at least one "
+                        "parameter; with both, a tree matching either is returned once. "
+                        "BLAST ids and sequence ids are different numbers: a tree saved "
+                        "with a sequence link is found only by `sequence_id`, and one "
+                        "saved with a BLAST link only by `blast_id`. No match is a 200 "
+                        "with an empty list. Limited to 1200 requests per minute per IP."
+                    ),
+                    "security": [],
+                    "parameters": [
+                        {"name": "blast_id", "in": "query", "required": False,
+                         "description": "The number in mycomap.org/mycoblast/<id>, or after `-r` "
+                                        "in a mycomap.com/genetics/blast-search link.",
+                         "schema": {"type": "integer", "minimum": 1, "maximum": 999999999999,
+                                    "example": 787547}},
+                        {"name": "sequence_id", "in": "query", "required": False,
+                         "description": "The last number in "
+                                        "mycomap.org/blast-results/<observation>/<sequence>.",
+                         "schema": {"type": "integer", "minimum": 1, "maximum": 999999999999}},
+                    ],
+                    "responses": {
+                        "200": {"description": "Matching trees (possibly none)",
+                                "content": {"application/json": {"schema": {
+                                    "type": "object",
+                                    "required": ["data", "meta"],
+                                    "properties": {
+                                        "data": {"type": "array", "maxItems": 20, "items": {
+                                            "$ref": "#/components/schemas/MycomapTree"}},
+                                        "meta": {"type": "object", "required": ["total"],
+                                                 "properties": {"total": {"type": "integer"}}},
+                                    },
+                                }}}},
+                        **{k: v for k, v in COMMON_ERRORS.items() if k in ("400", "429", "500")},
+                    },
                 }
             },
             "/me": {

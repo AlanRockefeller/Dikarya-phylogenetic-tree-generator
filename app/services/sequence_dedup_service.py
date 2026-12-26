@@ -21,7 +21,7 @@ point built the job.
 
 import logging
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -82,10 +82,10 @@ def _format_fasta(records: List[Dict[str, str]]) -> str:
 # panel the record arrived through, `hit_source` distinguishes a MycoMap
 # local-database hit from a MycoMap NCBI hit, and it wins when the two disagree
 # because it is the more specific of the two.
-_GENBANK_SOURCES = frozenset({"genbank", "ncbi", "blast", "nuccore"})
+_GENBANK_SOURCES = frozenset({"genbank", "ncbi", "blast", "nuccore", "types_ncbi"})
 _OBSERVATION_SOURCES = frozenset({
     "inat", "inaturalist", "mo", "mushroom_observer", "mushroomobserver",
-    "mycomap", "mo_observation", "inat_observation", "local",
+    "mycomap", "mo_observation", "inat_observation", "local", "types_local",
 })
 
 # "MO123456.1" -- a version suffix is a GenBank thing. Mushroom Observer labels
@@ -220,6 +220,52 @@ def _difference_count(
     return mycomap_sequence_difference_count(
         first, second, max_distance=max_differences
     )
+
+
+def is_imported_type_record(record: Optional[Dict[str, Any]]) -> bool:
+    """A record the import knows as a type specimen's sequence.
+
+    Alan 12/23/26 - A type often has exactly the DNA of an observation of its species.
+    It is another collection, so it must not be relabelled as that observation; the
+    caller checks first whether the record's own label names the observation.
+    """
+    record = record or {}
+    return (str(record.get("hit_source") or "").strip().lower() in ("types_ncbi", "types_local")
+            or bool(str(record.get("mycomap_type_status") or "").strip()))
+
+
+def _voucher_key(value: Any) -> str:
+    """Comparison key for a voucher, or '' when it is too generic to identify
+    a collection (a bare collector's number such as "4777")."""
+    key = re.sub(r"[^a-z0-9]+", "", str(value or "").lower())
+    if len(key) < 5 or not re.search(r"[a-z]", key) or not re.search(r"\d", key):
+        return ""
+    return key
+
+
+def record_is_linked_to_observation(
+    header: str,
+    record: Optional[Dict[str, Any]],
+    accessions: Iterable[str] = (),
+    vouchers: Iterable[str] = (),
+) -> bool:
+    """Whether the observation's own accessions or vouchers name this record.
+
+    Alan 12/24/26 - Identical DNA is not evidence of shared provenance: one-click
+    trees used to stamp the observation number on whichever hit had the same
+    sequence, so PP992732 (Hampshire, 2024) was shown as iNat420621036
+    (Worcestershire, 2026) and the observation lost its own tip. Relabelling a
+    record as the observation now needs one of these links. A GenBank record
+    whose annotation names the observation is merged later, by the worker's
+    dedupe_by_observation(resolve_genbank_references=True) pass.
+    """
+    accession = record_accession(header, record).split(".", 1)[0]
+    if accession and accession in {
+        str(value or "").strip().upper().split(".", 1)[0] for value in accessions
+    }:
+        return True
+    voucher = _voucher_key((record or {}).get("voucher"))
+    return bool(voucher) and voucher in {_voucher_key(value) for value in vouchers}
 
 
 def _header_key(value: Any) -> str:
@@ -550,6 +596,47 @@ def _concrete_base_count(sequence: str) -> int:
     return sum(upper.count(base) for base in "ACGT")
 
 
+# A stretch this long that occurs twice, in the same direction, marks a read as
+# probably carrying a joined-on copy of its own amplicon.
+_REPEAT_SEED_LENGTH = 25
+_REPEAT_MIN_BASES = 100
+# How much of its length such a read is credited with when the representative
+# is chosen. Below 1 so a clean read of the whole barcode wins; not 0, because
+# some ITS regions (Leccinum) really do hold long repeats, and a short clean
+# fragment must not replace a full-length read.
+_REPEAT_LENGTH_CREDIT = 0.45
+
+
+def _has_long_internal_repeat(sequence: str) -> bool:
+    """Does the read contain at least ``_REPEAT_MIN_BASES`` of itself twice?"""
+    upper = "".join(str(sequence or "").split()).upper()
+    first_seen: Dict[str, int] = {}
+    repeated = 0
+    covered_to = 0
+    for start in range(len(upper) - _REPEAT_SEED_LENGTH + 1):
+        end = start + _REPEAT_SEED_LENGTH
+        seed = upper[start:end]
+        if seed.strip("ACGT"):
+            continue
+        if start - first_seen.setdefault(seed, start) >= _REPEAT_MIN_BASES:
+            repeated += end - max(start, covered_to)
+            covered_to = end
+            if repeated >= _REPEAT_MIN_BASES:
+                return True
+    return False
+
+
+def _representative_score(sequence: str) -> float:
+    """Concrete bases, discounted for a read that repeats part of itself.
+
+    Alan 12/23/26 - Job qeop kept a 954 bp iNat197183572 read whose last 236 bp
+    were a second copy of its ITS2, and removed the clean 672 bp read of the
+    same specimen, because the artifact made it "the most complete".
+    """
+    bases = _concrete_base_count(sequence)
+    return bases * _REPEAT_LENGTH_CREDIT if _has_long_internal_repeat(sequence) else bases
+
+
 def dedupe_by_observation(
     sequence_text: str,
     sequence_metadata: Optional[List[Dict[str, Any]]] = None,
@@ -690,11 +777,13 @@ def dedupe_by_observation(
             # the most complete read of the observation and the shorter
             # trimmings are the ones removed -- never the other way round.
             # Concrete bases (A/C/G/T) rank before raw length: N matches
-            # anything, so a run of Ns would otherwise beat the real read.
+            # anything, so a run of Ns would otherwise beat the real read. A
+            # read holding a second copy of part of itself is discounted, or
+            # that artifact would make it the "most complete" one.
             ordered = sorted(
                 indexes,
                 key=lambda i: (
-                    -_concrete_base_count(records[i].get("sequence") or ""),
+                    -_representative_score(records[i].get("sequence") or ""),
                     -len(records[i].get("sequence") or ""),
                     i,
                 ),
@@ -776,7 +865,9 @@ def dedupe_by_observation(
             if removed_metadata is kept_metadata:
                 # Never move a flag from a row onto itself (and then pop it).
                 continue
-            if removed_metadata and removed_metadata.get("blast_query") is True:
+            # The same goes for a type status, which has nowhere else to live.
+            if removed_metadata and (removed_metadata.get("blast_query") is True
+                                     or removed_metadata.get("mycomap_type_status")):
                 if not positional and not any(
                     kept_metadata is item for item in sequence_metadata
                 ):
@@ -784,10 +875,18 @@ def dedupe_by_observation(
                     kept_metadata = {"name": kept_name, "fasta_header": kept_name}
                     sequence_metadata.append(kept_metadata)
                     generated[kept_index] = kept_metadata
+            if removed_metadata and removed_metadata.get("blast_query") is True:
                 kept_metadata["blast_query"] = True
                 removed_metadata.pop("blast_query", None)
             if not removed_metadata or not kept_metadata:
                 continue
+            # Carry MycoMap Types BLAST status onto a surviving duplicate of the
+            # same record/observation so the type marker is never lost on dedup.
+            if (removed_metadata.get("mycomap_type_status")
+                    and not kept_metadata.get("mycomap_type_status")):
+                kept_metadata["mycomap_type_status"] = removed_metadata["mycomap_type_status"]
+                if removed_metadata.get("mycomap_type_material") and not kept_metadata.get("mycomap_type_material"):
+                    kept_metadata["mycomap_type_material"] = removed_metadata["mycomap_type_material"]
             if accessions[kept_index] or not accessions[index]:
                 continue
             # In an observation group the survivor's own label must name this

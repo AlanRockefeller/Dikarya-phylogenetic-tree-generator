@@ -329,6 +329,13 @@ SITEMAP_ENDPOINTS = (
     ('main.todo', 'monthly', '0.4'),
 )
 
+# Alan 12/24/26 - Pages on dikarya.us served by something other than this app,
+# so they have no endpoint. /labels is the separate labelmaker app
+# (/home/labels/labels) behind nginx; it was missing from the sitemap entirely.
+SITEMAP_EXTRA_PATHS = (
+    ('/labels', 'monthly', '0.7'),
+)
+
 
 @bp.route('/sitemap.xml')
 def sitemap_xml():
@@ -346,6 +353,12 @@ def sitemap_xml():
             continue
         lines.append(
             f'  <url><loc>{escape(loc)}</loc>'
+            f'<changefreq>{changefreq}</changefreq>'
+            f'<priority>{priority}</priority></url>'
+        )
+    for path, changefreq, priority in SITEMAP_EXTRA_PATHS:
+        lines.append(
+            f'  <url><loc>{escape(request.host_url.rstrip("/") + path)}</loc>'
             f'<changefreq>{changefreq}</changefreq>'
             f'<priority>{priority}</priority></url>'
         )
@@ -1266,7 +1279,18 @@ def _render_job_viewer(job_id, job_name, db_job):
             job_details["inat_source_url"] = inat_source_url
         else:
             job_details.pop("inat_source_url", None)
-            
+
+    # Alan 12/23/26 - The Mushroom Observer counterpart. Rebuilt from the stored
+    # observation number, so only a canonical link can reach the page.
+    job_details.pop("mo_source_url", None)
+    if db_job and isinstance(db_job.metrics, dict):
+        try:
+            mo_observation_id = int(db_job.metrics.get("mo_observation_id") or 0)
+        except (TypeError, ValueError):
+            mo_observation_id = 0
+        if mo_observation_id > 0:
+            job_details["mo_source_url"] = f"https://mushroomobserver.org/obs/{mo_observation_id}"
+
     # Hide the Claude review control entirely when no API key is configured,
     # rather than offering a button that can only ever answer 503.
     from app.services.tree_analysis_service import (
@@ -1311,6 +1335,15 @@ def _render_job_viewer(job_id, job_name, db_job):
     except Exception:
         logger.exception("Could not resolve tip record references for job %s", job_id)
         tip_record_refs = {"names": {}}
+    # Alan 12/23/26 - Cards for MycoMap dataset records (UNITE, BOLD, curated
+    # annotation files) that name no external record; built offline.
+    try:
+        from app.services.tip_record_service import local_cards_for_job
+        tip_record_refs["local"] = local_cards_for_job(
+            job_dir, job_details.get("sequence_metadata"), tip_record_refs.get("names"),
+            job_details.get("mycomap_blast_url"))
+    except Exception:
+        logger.exception("Could not build MycoMap dataset cards for job %s", job_id)
 
     # Suspected dirty read ends (dirty_read_service.py), shared by the tree and alignment viewers.
     # Display metadata only, like the type markers; a failure must never stop the tree rendering.

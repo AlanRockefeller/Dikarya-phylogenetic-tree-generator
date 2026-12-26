@@ -35,8 +35,66 @@ class InatSourceMatchingTests(unittest.TestCase):
         self.assertEqual(sequences[0]["name"], "iNat654321 Foo bar Oregon US")
         self.assertEqual(len(sequences), 2)
 
+    def _match(self, fields, record):
+        its = SEQUENCE[:300]
+        observation = {"ofvs": [{"name": "DNA Barcode ITS", "value": its}] + [
+            {"name": name, "value": value} for name, value in fields]}
+        sequences = [dict(record, sequence=its)]
+        return _maybe_add_inat_its_sequence(observation, 420621036, sequences), sequences
+
+    def test_identical_dna_alone_does_not_relabel_a_genbank_record(self):
+        # Job qov0: PP992732 is a 2024 collection, the observation is from 2026.
+        record = {"name": "PP992732 Peziza sp. HFRG_RW240301_1 England GB",
+                  "accession": "PP992732", "voucher": "HFRG_RW240301_1",
+                  "source": "mycomap", "hit_source": "ncbi"}
+        for fields in ([], [("Genbank Accession Number", "OR987270")],
+                       [("genbank name", "PP992732")]):
+            (added, matched), sequences = self._match(fields, record)
+            self.assertIsNone(matched)
+            self.assertTrue(added.startswith("iNat420621036"))
+            self.assertEqual(sequences[0]["name"], record["name"])
+            self.assertEqual(len(sequences), 2)
+
+    def test_the_observations_own_genbank_record_is_relabelled(self):
+        record = {"name": "PP992732 Peziza sp. HFRG_RW240301_1 England GB",
+                  "accession": "PP992732", "voucher": "HFRG_RW240301_1",
+                  "source": "mycomap", "hit_source": "ncbi"}
+        for field in (("Genbank Accession Number", "PP992732.1"),
+                      ("GenBank number (URL)",
+                       "https://www.ncbi.nlm.nih.gov/nuccore/PP992732"),
+                      ("Voucher Number(s)", "HFRG RW240301-1")):
+            (added, matched), sequences = self._match([field], record)
+            self.assertIsNone(added)
+            self.assertEqual(
+                matched, "PP992732 iNat420621036 Peziza sp. HFRG_RW240301_1 England GB")
+            self.assertEqual(len(sequences), 1)
+
+    def test_added_tip_merges_with_a_genbank_record_annotated_with_it(self):
+        (added, _), sequences = self._match([], {
+            "name": "PP992732 Peziza sp.", "accession": "PP992732",
+            "source": "mycomap", "hit_source": "ncbi"})
+        fasta = _fasta(*((s["name"], s["sequence"]) for s in sequences))
+        with patch("app.services.genbank_observation_service.lookup_observation_references",
+                   return_value={"PP992732": "inat:420621036"}):
+            result = dedup.dedupe_by_observation(
+                fasta, sequences, resolve_genbank_references=True)
+        text = result[0] if isinstance(result, tuple) else result["fasta"]
+        self.assertEqual(text.count(">"), 1)
+        self.assertIn("iNat420621036", text)
+        self.assertIn("PP992732", text)
+
 
 class MushroomObserverSourceTests(unittest.TestCase):
+    def test_identical_genbank_record_needs_the_sequences_accession(self):
+        for accession, relabelled in (("", False), ("OR987270", False), ("PP992732", True)):
+            sequences = [{"name": "PP992732 Peziza sp.", "accession": "PP992732",
+                          "hit_source": "ncbi", "sequence": SEQUENCE}]
+            added, matched = _ensure_source_sequence(sequences, {
+                "observation_id": 123456, "sequence_id": 9, "sequence": SEQUENCE,
+                "accession": accession})
+            self.assertEqual(matched, "PP992732 MO123456 Peziza sp." if relabelled else None)
+            self.assertEqual(len(sequences), 1 if relabelled else 2)
+
     def test_identical_dna_of_an_inat_record_is_not_stamped_as_mo(self):
         sequences = [{"name": "iNat654321 Foo bar", "sequence": SEQUENCE}]
         added, matched = _ensure_source_sequence(sequences, {
@@ -70,6 +128,16 @@ class SparseMetadataTests(unittest.TestCase):
         _text, _meta, removed = dedup.dedupe_by_observation(text, metadata)
         self.assertEqual(removed, [])
         self.assertTrue(metadata[0]["blast_query"])
+
+    def test_type_status_reaches_a_survivor_without_metadata(self):
+        text = _fasta(("iNat123456 pasted", SEQUENCE), ("iNat123456 local", SEQUENCE[:-3]))
+        _text, metadata, removed = dedup.dedupe_by_observation(text, [
+            {"name": "iNat123456 local", "mycomap_type_status": "holotype",
+             "mycomap_type_material": "holotype of Foo bar"}])
+        self.assertEqual(len(removed), 1)
+        kept = [row for row in metadata if row["name"].startswith("iNat123456 pasted")]
+        self.assertEqual([row.get("mycomap_type_status") for row in kept], ["holotype"])
+        self.assertEqual(kept[0]["mycomap_type_material"], "holotype of Foo bar")
 
     def test_failure_leaves_caller_metadata_untouched(self):
         text = _fasta(("iNat123456 a", SEQUENCE), ("iNat123456 b", SEQUENCE[:-3]))

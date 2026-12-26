@@ -119,7 +119,7 @@ def _metadata_for_tip(job_info, original_name):
     if row is None:
         raise MycoMapSequenceLinkError("No unique MycoMap source record was saved for this tip.")
     if (str(row.get("source") or "").lower() != "mycomap"
-            or str(row.get("hit_source") or "").lower() not in {"local", "sequence_record"}):
+            or str(row.get("hit_source") or "").lower() not in {"local", "sequence_record", "types_local"}):
         raise MycoMapSequenceLinkError("This tip is not a MycoMap sequence record.", 422)
     return row
 
@@ -193,6 +193,65 @@ def _resolve_remote_record(reference, sequences, label):
     return f"https://mycomap.org/sequences/{matches[0]['id']}"
 
 
+# "MycoMap#906427 Gyroporus cyanescens": the label Dikarya gives a MycoMap.org
+# sequence record (mycomap_org_service.fetch_sequence and its local BLAST hits).
+_LABELLED_RECORD_RE = re.compile(r"^MycoMap#(\d{1,12})(?![A-Za-z0-9-])")
+
+
+def _labelled_record_url(job_dir, job_info, names):
+    """The MycoMap.org page a ``MycoMap#<id>`` label names, checked by its DNA.
+
+    Alan 12/20/26 - A sequence added to a finished tree through the Tree
+    Builder ("Add / Remove Sequences" -> a mycomap.org/sequences/<id> link)
+    reaches the job as FASTA only: /sequences/add stores no sequence_metadata
+    row, so the viewer's record link for that tip answered 404 "No unique
+    MycoMap source record was saved for this tip" (jobs xr6m, mf8x). The label
+    still names the record, so ask MycoMap.org for it -- and believe the
+    answer only when its DNA is the DNA saved for this tip, because the
+    digits alone prove nothing: a label can be typed by anyone, and
+    MycoMap.com's own record ids ("MycoMap#9406") are a different series.
+    Returns None when the label names no record or the DNA differs, so the
+    caller reports its original reason.
+    """
+    from app.services.mycomap_org_service import OrgResultError, fetch_sequence
+
+    record_ids = []
+    for name in names:
+        match = _LABELLED_RECORD_RE.match(_normalize_tip_label(name))
+        if match and match.group(1) not in record_ids:
+            record_ids.append(match.group(1))
+    if len(record_ids) != 1:
+        return None  # no MycoMap# id, or the saved and shown labels disagree
+    sequences = _tip_sequences(job_dir, job_info, names[0])
+    if not sequences:
+        return None
+    try:
+        record = fetch_sequence(record_ids[0])
+    except OrgResultError as exc:
+        if exc.status in (404, 422):
+            return None  # MycoMap.org has no such record, or none with DNA
+        raise MycoMapSequenceLinkError(str(exc), exc.status) from exc
+    if _normalize_dna(record.get("sequence")) not in sequences:
+        return None
+    return f"https://mycomap.org/sequences/{record_ids[0]}"
+
+
+def _short_mo_reference(metadata):
+    """``mo:25`` for a MycoMap header that starts "MO25 ", or "".
+
+    Alan 12/24/26 - The shared extractor wants five digits after a compact
+    "MO", so job 9xvg's "MO25 Gymnopus bakerensis" tips answered 422. A short
+    number is safe only here, where the record must also have the tip's exact
+    DNA. Read from MycoMap's own header, not the tip name: the "_2" in
+    "MO25_2" is Dikarya's suffix for a repeated name.
+    """
+    for field in ("raw_fasta_header", "display_label"):
+        match = re.match(r"MO(\d{1,4})(?!\S)", _normalize_tip_label(metadata.get(field)))
+        if match:
+            return f"mo:{match.group(1)}"
+    return ""
+
+
 def resolve_job_tip_url(job_dir, tip_name):
     """Return the canonical MycoMap URL for one original or displayed tip."""
     job_dir = Path(job_dir)
@@ -208,16 +267,24 @@ def resolve_job_tip_url(job_dir, tip_name):
     except (OSError, ValueError, TypeError) as exc:
         raise MycoMapSequenceLinkError("The job's sequence metadata could not be read.", 500) from exc
 
-    metadata = _metadata_for_tip(job_info, original_name)
+    displayed_name = str((state.get("renames") or {}).get(original_name) or original_name)
+    try:
+        metadata = _metadata_for_tip(job_info, original_name)
+    except MycoMapSequenceLinkError:
+        # No usable metadata row; the label itself may still name the record.
+        url = _labelled_record_url(job_dir, job_info, [original_name, displayed_name])
+        if url:
+            return url
+        raise
     saved_id = str(metadata.get("mycomap_sequence_id") or "").strip()
     if saved_id.isdigit():
         return f"https://mycomap.org/sequences/{saved_id}"
 
-    displayed_name = str((state.get("renames") or {}).get(original_name) or original_name)
     reference = (
         extract_mycomap_observation_reference(_normalize_tip_label(original_name))
         or extract_mycomap_observation_reference(_normalize_tip_label(displayed_name))
         or extract_mycomap_observation_reference(_normalize_tip_label(metadata.get("display_label")))
+        or _short_mo_reference(metadata)
     )
     if not reference:
         raise MycoMapSequenceLinkError(

@@ -11118,7 +11118,8 @@
       const hitSource = String(item?.hit_source || "").toLowerCase();
       return item &&
         String(item.source || "").toLowerCase() === "mycomap" &&
-        ["local", "sequence_record"].includes(hitSource) &&
+        // Alan 12/23/26 - "types_local" is a MycoMap sequence added by the Types BLAST; the resolver takes it too.
+        ["local", "sequence_record", "types_local"].includes(hitSource) &&
         [item.fasta_header, item.name].some(name => normalize(name) === normalized);
     }) || null;
   }

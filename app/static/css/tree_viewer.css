@@ -2080,6 +2080,11 @@ body.tree-expanded #tree-split.map-open > .tree-map-pane {
 .tip-card-badge-inat { background: #2f7d32; }
 .tip-card-badge-mo { background: #7c3aed; }
 .tip-card-badge-gb { background: #1f6feb; }
+/* Alan 12/23/26 - MycoMap dataset records (tree_tip_records.js localSection). */
+.tip-card-badge-dataset, .tip-card-badge-mycomap, .tip-card-badge-mm { background: #8a6d2f; }
+.tip-card-badge-bold { background: #b45309; }
+.tip-card-badge-unite { background: #0f766e; }
+.tip-card-footnote { margin-top: 0.3rem; font-size: 0.65rem; font-style: italic; }
 
 .tip-card-photo {
     margin: 0 0 0.45rem;

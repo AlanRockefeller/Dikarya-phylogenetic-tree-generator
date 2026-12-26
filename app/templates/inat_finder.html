@@ -2,6 +2,8 @@
 
 {% block title %}iNat Finder - Dikarya{% endblock %}
 {% block description %}Find an iNaturalist observation when its observation number contains a typo.{% endblock %}
+{# /finder, /inat.finder and /inat.finder.py are one page; name the address the sitemap lists. #}
+{% block canonical %}<link rel="canonical" href="{{ canonical_url(url_for('main.inat_finder')) }}">{% endblock %}
 
 {% block head %}
 <style>

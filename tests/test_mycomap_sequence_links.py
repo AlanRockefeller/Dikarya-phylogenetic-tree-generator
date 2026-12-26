@@ -143,3 +143,21 @@ def test_ric_field_picks_the_lab_record_when_its_title_has_no_ric(tmp_path):
         {"id": "296872", "title": "F07--iNat393666515-1", "ric": 480, "sequence": SEQUENCE},
     ]):
         assert resolve_job_tip_url(tmp_path, tip) == "https://mycomap.org/sequences/296872"
+
+
+def test_short_mushroom_observer_number_is_looked_up_and_matched_by_dna(tmp_path):
+    """Job 9xvg: MycoMap's "MO25" header, repeated, so the tip is "MO25_2"."""
+    tip = "MO25_2 Gymnopus bakerensis California US"
+    header = "MO25 Gymnopus bakerensis California US"
+    _write_job(tmp_path, tip=tip,
+               metadata={"raw_fasta_header": header, "display_label": header})
+    rows = [{"id": "885861", "sequence": SEQUENCE + "A"},
+            {"id": "885806", "sequence": SEQUENCE}]
+    with patch("app.services.mycomap_org_service.observation_sequences",
+               return_value=rows) as lookup:
+        assert resolve_job_tip_url(tmp_path, tip) == "https://mycomap.org/sequences/885806"
+    lookup.assert_called_once_with("mo:25")
+    with patch("app.services.mycomap_org_service.observation_sequences",
+               return_value=rows[:1]):
+        with pytest.raises(MycoMapSequenceLinkError, match="no longer has"):
+            resolve_job_tip_url(tmp_path, tip)

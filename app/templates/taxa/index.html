@@ -2,24 +2,31 @@
 {#- The /taxa index. Entries come from the pages themselves (app/taxa/__init__.py:
     list_taxon_pages), newest first; dropping a folder into taxa/ lists it. -#}
 
-{% block title %}Taxon Pages - Dikarya{% endblock %}
-{% block meta_description %}DNA-based evidence reviews and distribution maps for individual fungal taxa, built from ITS and other sequences in GenBank, iNaturalist, Mushroom Observer and MycoMap.{% endblock %}
+{% block title %}Taxonomy Blog - Dikarya{% endblock %}
+{% block meta_description %}Investigations into fungal taxonomy, identification and distribution using DNA sequences, morphology and the mycological literature.{% endblock %}
+
+{#- This page writes its own canonical link in the head block. -#}
+{% block canonical %}{% endblock %}
 
 {% block head %}
 {%- set index_url = url_for('taxa.index', _external=True) %}
 <link rel="canonical" href="{{ index_url }}">
-<link rel="alternate" type="application/atom+xml" title="Dikarya taxon pages" href="{{ url_for('taxa.feed') }}">
+<link rel="alternate" type="application/atom+xml" title="Dikarya Taxonomy Blog" href="{{ url_for('taxa.feed') }}">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Dikarya">
-<meta property="og:title" content="Taxon Pages - Dikarya">
-<meta property="og:description" content="DNA-based evidence reviews and distribution maps for individual fungal taxa.">
+<meta property="og:title" content="Taxonomy Blog - Dikarya">
+<meta property="og:description" content="Investigations into fungal taxonomy, identification and distribution using DNA sequences, morphology and the mycological literature.">
 <meta property="og:url" content="{{ index_url }}">
+<meta property="og:image" content="{{ url_for('static', filename='img/social-preview-default.png', _external=True) }}">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta name="twitter:card" content="summary_large_image">
 {%- set ld = {
     '@context': 'https://schema.org',
     '@type': 'CollectionPage',
-    'name': 'Dikarya taxon pages',
+    'name': 'Dikarya Taxonomy Blog',
     'url': index_url,
-    'description': 'DNA-based evidence reviews and distribution maps for individual fungal taxa.',
+    'description': 'Investigations into fungal taxonomy, identification and distribution using DNA sequences, morphology and the mycological literature.',
     'mainEntity': {
         '@type': 'ItemList',
         'itemListElement': [],
@@ -61,13 +68,13 @@
 
 {% block content %}
 <div class="journal-page-header">
-    <h1>Taxon Pages</h1>
+    <h1>Taxonomy Blog</h1>
 </div>
 
 <section class="journal-section">
-    <p class="taxa-intro">Evidence reviews and distribution maps for individual fungal taxa. Each one works from DNA
-        sequences (GenBank, iNaturalist, Mushroom Observer and MycoMap), and most link to the Dikarya tree they are
-        based on.</p>
+    <p class="taxa-intro">Investigations into fungal taxonomy, identification and distribution using DNA sequences,
+        morphology and the mycological literature. Each post includes a phylogenetic tree using sequence data from
+        sources including GenBank, iNaturalist, Mushroom Observer, MycoMap, BOLD and UNITE.</p>
 
     {% if pages %}
     <ol class="taxa-list">
@@ -89,10 +96,10 @@
     </ol>
     {% else %}
     <div class="journal-announcement">
-        <p>No taxon pages have been published yet.</p>
+        <p>No posts have been published yet.</p>
     </div>
     {% endif %}
 
-    <p class="taxa-feed"><a href="{{ url_for('taxa.feed') }}">Atom feed</a> of new taxon pages</p>
+    <p class="taxa-feed"><a href="{{ url_for('taxa.feed') }}">Atom feed</a> of new Taxonomy Blog posts</p>
 </section>
 {% endblock %}

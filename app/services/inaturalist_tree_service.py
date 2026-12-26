@@ -2470,6 +2470,44 @@ def _find_observation_source_tip_name(sequences: List[Dict[str, Any]],
     return None
 
 
+# Fields naming the observation's own GenBank record or voucher. Exact names only:
+# "genbank name", for one, holds the closest match, which is another collection.
+INAT_GENBANK_FIELD_NAMES = (
+    "Genbank Accession Number", "Genbank Accession Number:",
+    "GenBank number (URL)", "GenBank URL (ITS)", "GenBank #", "GenBank",
+)
+INAT_VOUCHER_FIELD_NAMES = (
+    "Voucher Number(s)", "Voucher Number", "Voucher #",
+    "Herbarium Catalog Number", "Accession Number",
+)
+
+
+def _observation_field_values(observation: Dict[str, Any],
+                              field_names: Tuple[str, ...]) -> List[str]:
+    values = (extract_observation_field_value(observation, name) for name in field_names)
+    return [value.strip() for value in values if value and value.strip()]
+
+
+def _observation_genbank_accessions(observation: Dict[str, Any]) -> List[str]:
+    """Accessions in the observation's GenBank fields (plain, listed or in a URL)."""
+    from app.services.fasta_utils import is_genbank_accession
+    return [
+        token.upper()
+        for value in _observation_field_values(observation, INAT_GENBANK_FIELD_NAMES)
+        for token in re.split(r"[^A-Za-z0-9_.]+", value)
+        if is_genbank_accession(token)
+    ]
+
+
+def _observation_vouchers(observation: Dict[str, Any]) -> List[str]:
+    """Voucher and herbarium numbers from the observation's fields."""
+    return [
+        part.strip()
+        for value in _observation_field_values(observation, INAT_VOUCHER_FIELD_NAMES)
+        for part in re.split(r"[,;\n]+", value) if part.strip()
+    ]
+
+
 def _maybe_add_inat_its_sequence(observation: Dict[str, Any], observation_id: int,
                                   sequences: List[Dict[str, Any]],
                                   barcode_is_query: bool = False,
@@ -2480,7 +2518,9 @@ def _maybe_add_inat_its_sequence(observation: Dict[str, Any], observation_id: in
       - ``added_name``: header of a new record appended to ``sequences``,
         or None if nothing was added.
       - ``matched_name``: name of an existing MycoMap result whose
-        sequence matches the ITS field, allowing terminal overhangs, or None.
+        sequence matches the ITS field and which is linked to the observation
+        by number (terminal overhangs allowed), accession or voucher, or None.
+        Matching DNA alone never relabels a record.
     When ``matched_name`` is set the existing record is left in place
     (no duplicate); the highlighter colors it blue using this metadata.
 
@@ -2533,6 +2573,9 @@ def _maybe_add_inat_its_sequence(observation: Dict[str, Any], observation_id: in
     if source_tip_name:
         return None, source_tip_name
 
+    from app.services.sequence_dedup_service import record_is_linked_to_observation
+    own_accessions = _observation_genbank_accessions(observation)
+    own_vouchers = _observation_vouchers(observation)
     for s in sequences:
         if _CONTAMINANT_LABEL_RE.search(str(s.get("name") or "")):
             continue
@@ -2541,6 +2584,10 @@ def _maybe_add_inat_its_sequence(observation: Dict[str, Any], observation_id: in
             # different observation is another collection, so it keeps its
             # label and the source is added as its own record below.
             if _other_observation_references(s.get("name") or "", observation_id, s):
+                continue
+            # Nor is it when the record names no observation at all.
+            if not record_is_linked_to_observation(
+                    str(s.get("name") or ""), s, own_accessions, own_vouchers):
                 continue
             # Rename the matching tip so the iNaturalist observation # is
             # visible directly in the tree label. The first token (usually
@@ -2573,6 +2620,87 @@ def _maybe_add_inat_its_sequence(observation: Dict[str, Any], observation_id: in
         "blast_metrics_available": False,
     })
     return name, None
+
+
+def _apply_inat_genus_check(observation: Dict[str, Any], observation_id: int,
+                            sequences: List[Dict[str, Any]], genus: str,
+                            ) -> Dict[str, str]:
+    """Use iNaturalist's name where MycoMap files the source under another genus.
+
+    MycoMap can hold a wrong Species Name for the observation a tree is for
+    (job 7l55: a Panaeolus filed as Hypomyces). That name reaches the source
+    tip, the automatic title, and -- through prefer_local_mycomap_taxa() --
+    GenBank records with the same DNA. Edits ``sequences`` in place and returns
+    ``{old name: new name}``.
+
+    A community ID alone does not override MycoMap, whose name usually comes
+    from the DNA: the observation's own species-name field, or the GenBank name
+    MycoMap's replaced, has to give iNaturalist's genus too.
+    """
+    if not genus:
+        return {}
+
+    def same_genus(taxon: Any) -> bool:
+        return _extract_genus_from_scientific_label(taxon).casefold() == genus.casefold()
+
+    sources = [
+        s for s in sequences
+        if _extract_genus_from_scientific_label(s.get("taxon"))
+        and not same_genus(s.get("taxon"))
+        and _name_has_observation_id(str(s.get("name") or ""), observation_id)
+        and not _CONTAMINANT_LABEL_RE.search(str(s.get("name") or ""))
+    ]
+    if not sources:
+        return {}
+    wrong_taxa = {str(s["taxon"]).casefold() for s in sources}
+
+    def has_source_dna(record: Dict[str, Any]) -> bool:
+        # Another collection can carry the same MycoMap name; the GenBank record
+        # with that collection's DNA says nothing about this observation.
+        from app.services.mycomap_service import _IUPAC_COMPLEMENT
+        dna = _normalize_dna_for_match(record.get("sequence") or "")
+        return any(
+            _dna_matches_with_terminal_overhangs(strand, s.get("sequence") or "")
+            for s in sources for strand in (dna, dna.translate(_IUPAC_COMPLEMENT)[::-1])
+        )
+
+    copied = [
+        s for s in sequences
+        if same_genus(s.get("taxon_before_local_match"))
+        and str(s.get("taxon") or "").casefold() in wrong_taxa
+        and has_source_dna(s)
+    ]
+    if not copied and not same_genus(_extract_inat_species_field_label(observation)):
+        logger.info(
+            "event=inat_tree.genus_conflict_kept observation_id=%s inat_genus=%s "
+            "mycomap_taxa=%s reason=community_id_only",
+            observation_id, genus, sorted({str(s["taxon"]) for s in sources}),
+        )
+        return {}
+
+    inat_taxon = _extract_inat_species_label(observation)
+    if not same_genus(inat_taxon):
+        inat_taxon = f"{genus} sp."
+    # A GenBank record gets its own earlier name back, never iNaturalist's.
+    changes = [(s, s["taxon_before_local_match"]) for s in copied]
+    changes += [(s, inat_taxon) for s in sources
+                if not any(s is other for other in copied)]
+    renamed = {}
+    for record, new_taxon in changes:
+        old_name, old_taxon = str(record.get("name") or ""), str(record["taxon"])
+        if old_taxon not in old_name:
+            continue
+        new_name = old_name.replace(old_taxon, new_taxon, 1)
+        record["name"], record["taxon"] = new_name, new_taxon
+        if record.get("display_label") == old_name:
+            record["display_label"] = new_name
+        renamed[old_name] = new_name
+        logger.warning(
+            "event=inat_tree.genus_conflict_corrected observation_id=%s "
+            "inat_genus=%s mycomap_taxon=%r new_taxon=%r old_name=%r",
+            observation_id, genus, old_taxon, new_taxon, old_name,
+        )
+    return renamed
 
 
 def _ensure_chosen_mycomap_org_sequence(observation_id: int, sequence_id: str,
@@ -2853,6 +2981,8 @@ def _build_sequence_metadata(sequences: List[Dict[str, Any]]) -> List[Dict[str, 
             # shown in the viewer's tip menu.
             'mycomap_record_id': _clean_display_text(sequence.get('mycomap_record_id'))[:100],
             'mycomap_dataset': _clean_display_text(sequence.get('mycomap_dataset'))[:300],
+            'mycomap_type_status': _clean_display_text(sequence.get('mycomap_type_status'))[:40],
+            'mycomap_type_material': _clean_display_text(sequence.get('mycomap_type_material'))[:200],
             'occurrence': sequence.get('occurrence'),
             'identity': sequence.get('identity'),
             'query_cover': sequence.get('query_cover'),
@@ -3214,7 +3344,7 @@ def _create_mycomap_blast_from_observation(observation: Dict[str, Any],
             "inat_mycomap_field_status": "pending",
             "inat_mycomap_field_value_id": None,
             "ncbi_poll_attempt": 0,
-        }, pending_creation)
+        }, created.get("pending_creation") or pending_creation)
 
     mycomap_url = str(created.get("url") or "").strip()
     blast_id = str(created.get("blast_id") or "").strip()
@@ -3777,7 +3907,7 @@ def reconcile_delayed_ncbi_results(job_id: str) -> Dict[str, Any]:
         if reference["provider"] == "org":
             from app.api.routes import gather_mycomap_sequences_for_queue
             payload, org_error = gather_mycomap_sequences_for_queue(
-                mycomap_url, include_ncbi=True, include_local=False
+                mycomap_url, include_ncbi=True, include_local=False, include_types=False
             )
             if org_error:
                 fetch_result = {"failed_sources": ["ncbi"],
@@ -3937,6 +4067,7 @@ def reconcile_delayed_ncbi_results(job_id: str) -> Dict[str, Any]:
 
 def prepare_inat_tree_job(observation_id: int, *, include_ncbi: bool = True,
                           include_local: bool = True,
+                          include_types: bool = True,
                           rebuild_ncbi_blast: bool = False,
                           recreate_existing_tree: bool = False,
                           keep_existing_tree_url: bool = False,
@@ -3984,7 +4115,8 @@ def prepare_inat_tree_job(observation_id: int, *, include_ncbi: bool = True,
         # A prior submission may finish while this job waits. Continue building;
         # the completion hook rechecks the field and preserves it unless the
         # submission explicitly requested replacement.
-        _report_progress(progress, "An existing tree URL will be preserved while this new tree is built.")
+        _report_progress(
+            progress, "The observation already links to a tree on iNaturalist; that link will be kept.")
     raw_mycomap_url = extract_observation_field_value(
         observation, MYCOMAP_BLAST_FIELD_NAME
     )
@@ -4007,8 +4139,7 @@ def prepare_inat_tree_job(observation_id: int, *, include_ncbi: bool = True,
         if selected_index > 1:
             _report_progress(
                 progress,
-                "Multiple MycoMap BLAST links were found; using the later "
-                "ITS result instead of the first non-ITS result.",
+                "The observation has several MycoMap BLAST links; using the ITS one.",
             )
     # Jobs queued before org support may already have created a replacement com
     # search while leaving the observation's org field alone. Finish those jobs
@@ -4284,6 +4415,7 @@ def prepare_inat_tree_job(observation_id: int, *, include_ncbi: bool = True,
 
     payload, err = gather_mycomap_sequences_for_queue(
         mycomap_url, include_ncbi=include_ncbi, include_local=include_local,
+        include_types=include_types,
     )
     if (err is not None and err[1] == 502 and not org_reference
             and not mycomap_rerun_details.get("mycomap_org_fallback")):
@@ -4300,6 +4432,7 @@ def prepare_inat_tree_job(observation_id: int, *, include_ncbi: bool = True,
         )
         payload, err = gather_mycomap_sequences_for_queue(
             mycomap_url, include_ncbi=include_ncbi, include_local=include_local,
+            include_types=include_types,
         )
         if err is not None and err[1] == 502:
             raise _mycomap_sites_down_error(
@@ -4396,6 +4529,19 @@ def prepare_inat_tree_job(observation_id: int, *, include_ncbi: bool = True,
             observation_id,
             source_tip_name=matched_inat_its_tip,
         )
+    corrected_names = _apply_inat_genus_check(
+        observation, observation_id, sequences, genus,
+    )
+    if corrected_names:
+        matched_inat_its_tip = corrected_names.get(
+            matched_inat_its_tip, matched_inat_its_tip)
+        _report_progress(
+            progress,
+            f"MycoMap files this observation under another genus; using {genus}, "
+            f"as on iNaturalist, for {len(corrected_names)} tip"
+            f"{'s' if len(corrected_names) != 1 else ''}.",
+            icon="done",
+        )
     job_params = _build_inat_tree_job_params(
         observation_id, mycomap_url, payload or {}, sequences, genus=genus,
         thorough_tree=thorough_tree,
@@ -4428,7 +4574,9 @@ def prepare_inat_tree_job(observation_id: int, *, include_ncbi: bool = True,
             mycomap_rerun_details.get("auto_created")
         ),
     }
-    refresh_warnings = list(mycomap_rerun_details.get("warnings") or [])
+    refresh_warnings = list(dict.fromkeys(
+        list(mycomap_rerun_details.get("warnings") or [])
+        + list((payload or {}).get("warnings") or [])))
     if refresh_warnings:
         metrics["mycomap_refresh_warnings"] = refresh_warnings
     if added_inat_its:
@@ -4446,6 +4594,7 @@ def prepare_inat_tree_job(observation_id: int, *, include_ncbi: bool = True,
 def create_job_from_inat_observation(raw_input: str, user=None,
                                       include_ncbi: bool = True,
                                       include_local: bool = True,
+                                      include_types: bool = True,
                                       rebuild_ncbi_blast: bool = False,
                                       recreate_existing_tree: bool = False,
                                       keep_existing_tree_url: bool = False,
@@ -4525,6 +4674,7 @@ def create_job_from_inat_observation(raw_input: str, user=None,
             "observation_id": observation_id,
             "include_ncbi": bool(include_ncbi),
             "include_local": bool(include_local),
+            "include_types": bool(include_types),
             "rebuild_ncbi_blast": bool(rebuild_ncbi_blast),
             "recreate_existing_tree": bool(recreate_existing_tree),
             "keep_existing_tree_url": keep_existing_tree_url,
@@ -4627,6 +4777,7 @@ def create_job_from_inat_observation(raw_input: str, user=None,
 
 def create_jobs_from_inat_scope(raw_input: str, resolved_type: str, user=None,
                                 public_base_url: Optional[str] = None,
+                                include_types: bool = True,
                                 mycomap_local_limit=None,
                                 mycomap_ncbi_limit=None) -> Dict[str, Any]:
     """Queue one one-click tree job for each eligible observation in a scope."""
@@ -4680,6 +4831,7 @@ def create_jobs_from_inat_scope(raw_input: str, resolved_type: str, user=None,
             result = create_job_from_inat_observation(
                 str(obs_id),
                 user=user,
+                include_types=include_types,
                 public_base_url=public_base_url,
                 queue_name=queue_name,
                 queue_class=queue_class,

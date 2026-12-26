@@ -170,6 +170,9 @@ def compress_artifact(
         # Carry mode across so the web process keeps the access it had; the
         # owner is inherited from the creating process either way.
         shutil.copymode(path, tmp)
+        # Keep the dates too: job_dates_service reads a tree file's as its build date.
+        stat = path.stat()
+        os.utime(tmp, ns=(stat.st_atime_ns, stat.st_mtime_ns))
         os.replace(tmp, target)
         # Only now is the original redundant.
         path.unlink()

@@ -15,6 +15,24 @@ TREE_METHOD_LABELS = {"iqtree": "IQ-TREE", "iqtree_fast": "Quick Tree (IQ-TREE)"
                       "fasttree": "FastTree", "nj": "Neighbor Joining"}
 
 
+def recompute_tree_model(stored_method, overrides):
+    """The model a recompute must switch to, or None to keep the stored one.
+
+    Alan 12/23/26 - A recompute that changed only tree_method inherited the old
+    method's model, which the new tool may not know: MrBayes's "Mixed+I+G" made
+    IQ-TREE fail with "File not found Mixed", and IQ-TREE's "MFP" is no RAxML-NG
+    model. Without a model of its own the new method runs its default.
+    """
+    if "tree_method" not in overrides or overrides.get("tree_model"):
+        return None
+    method = str(overrides["tree_method"] or "").lower()
+    if method == str(stored_method or "").lower():
+        return None
+    from app.config import Config
+
+    return Config.default_tree_model(method)
+
+
 def tree_sequence_count_error(method, count, submitted_count=None):
     method = str(method or "").lower()
     minimum = TREE_MIN_SEQUENCES.get(method)
@@ -33,6 +51,73 @@ def tree_sequence_count_error(method, count, submitted_count=None):
             "or an outgroup works well), or choose a method that supports this count."
         )
     return None
+
+
+def unequal_alignment_lengths(lengths):
+    """Describe records that are not all one length, or return None.
+
+    ``lengths`` is ``[(name, length), ...]`` in submitted order. Returns
+    ``(message, odd_count, total, expected)``. Shared by the submit routes and
+    the worker's `_verify_already_aligned`, so "skip alignment" on unaligned
+    input reads the same wherever it is caught.
+    """
+    lengths = list(lengths)
+    if len(lengths) < 2:
+        return None
+    counts = {}
+    for _, length in lengths:
+        counts[length] = counts.get(length, 0) + 1
+    if len(counts) == 1:
+        return None
+
+    # The modal length is the intended column count; everything else is odd.
+    expected = max(counts, key=lambda length: (counts[length], length))
+    odd = [(n, l) for n, l in lengths if l != expected]
+    # Full GenBank descriptions run to hundreds of characters and would bury
+    # the message; the leading accession is what identifies the record.
+    shown = ", ".join(
+        f"{n[:57] + '...' if len(n) > 60 else n} ({l})" for n, l in odd[:3]
+    )
+    if len(odd) > 3:
+        shown += f", and {len(odd) - 3} more"
+    message = (
+        f"You chose to skip alignment, which requires sequences that are "
+        f"already aligned, but {len(odd)} of {len(lengths)} are not the same "
+        f"length as the rest. Aligned sequences must all have the same number "
+        f"of columns (including gaps). Most are {expected} columns; these "
+        f"differ: {shown}. Either choose an alignment method such as MAFFT or "
+        f"MUSCLE, or submit a file that is already aligned."
+    )
+    return message, len(odd), len(lengths), expected
+
+
+def prealigned_input_error(params):
+    """Refuse "skip alignment" on input that is not an alignment, at submit.
+
+    Until 2026-12-20 only the worker checked this, so the job was accepted,
+    queued and then failed (jobs txvd and 2mfu: 15 of 148 records a different
+    length). Checked only when the record set is already final: two or more
+    pasted records, which nothing later adds to (BLAST augments a single query
+    only) -- a lone record is left to the worker, as is an observation flow
+    whose sequences are fetched there.
+    """
+    text = params.get("sequence")
+    if not isinstance(text, str) or not text.strip():
+        return None
+    if params.get("_inat_tree_preparation") or params.get("_mo_tree_preparation"):
+        return None
+    # As the worker's _resolved_alignment_method(): "default" is the
+    # configured beginner aligner.
+    method = str(params.get("alignment_method") or "default").strip().lower()
+    if method == "default":
+        from app.config import Config
+        method = str(Config.BEGINNER_DEFAULT_ALIGNER).lower()
+    if method != "none":
+        return None
+    from app.services.fasta_utils import parse_fasta_records
+    found = unequal_alignment_lengths(
+        (header, len(sequence)) for header, sequence in parse_fasta_records(text))
+    return found[0] if found else None
 
 
 def submitted_tree_count_error(params, submitted_count=None):

@@ -1,4 +1,6 @@
 {% extends "base_modern.html" %}
+{#- A shared tree writes its own canonical link (social.url) further down. -#}
+{% block canonical %}{% if social is not defined %}{{ super() }}{% endif %}{% endblock %}
 
 {# Title, description and the link-preview tags are server-rendered from
    social_preview_service: Facebook, X, Discord etc. never run this page's JS.
@@ -151,7 +153,7 @@
 <meta name="twitter:image" content="{{ social.image_url }}">
 <meta name="twitter:image:alt" content="{{ social.image_alt }}">
 {% endif %}
-<link rel="stylesheet" href="{{ url_for('static', filename='css/tree_viewer.css') }}?v=33">
+<link rel="stylesheet" href="{{ url_for('static', filename='css/tree_viewer.css') }}?v=36">
 <link rel="stylesheet" href="{{ url_for('static', filename='css/phylotree.css') }}?v=4">
 <link rel="stylesheet" href="{{ url_for('static', filename='css/phylotree-menus.css') }}?v=3">
 <link rel="stylesheet" href="{{ url_for('static', filename='css/alignment_viewer.css') }}?v=25">
@@ -1657,6 +1659,56 @@
         </div>
     </div>
     {% endif %}
+    {# Alan 12/21/26 - Every GenBank tip labelled with MycoMap's curated name where
+       GenBank's differs, written by the worker (mycomap_name_service). Listed so a
+       reader comparing the tree with GenBank can see which names were replaced. #}
+    {% set mycomap_names = job_details.get('mycomap_name_details') %}
+    {% set mycomap_name_records = (mycomap_names.get('records') or []) if mycomap_names else [] %}
+    {% if mycomap_name_records %}
+    {% set relabelled_here = mycomap_name_records|selectattr('renamed_here')|list|length %}
+    <div id="mycomap-names" class="mt-6 pt-4 border-t border-gray-200 dark:border-gray-700 scroll-mt-6">
+        <h4 class="font-semibold text-journal-gold-ink dark:text-journal-gold mb-2 uppercase text-xs tracking-wider">
+            GenBank Names Replaced by MycoMap's ({{ mycomap_name_records|length }})
+        </h4>
+        <p class="text-sm text-gray-700 dark:text-gray-300">
+            MycoMap curates the names of GenBank records. Where its name for a record differs from GenBank's,
+            Dikarya labels the tip with MycoMap's name. These are the records affected in this tree; GenBank
+            still lists each one under the name in the second column.
+            {% if relabelled_here %}
+            {{ relabelled_here }} of them arrived labelled with GenBank's name and
+            {{ 'was' if relabelled_here == 1 else 'were' }} relabelled when this tree was built.
+            {% endif %}
+        </p>
+        <div class="mt-3 overflow-x-auto">
+            <table class="min-w-full text-xs text-left text-gray-600 dark:text-gray-300">
+                <thead class="text-gray-500 dark:text-gray-400 uppercase border-b border-gray-200 dark:border-gray-700">
+                    <tr>
+                        <th class="py-2 pr-4 font-semibold">Accession</th>
+                        <th class="py-2 pr-4 font-semibold">GenBank's Name</th>
+                        <th class="py-2 pr-4 font-semibold">Name in This Tree (MycoMap)</th>
+                        {% if relabelled_here %}<th class="py-2 pr-4 font-semibold">Submitted Label</th>{% endif %}
+                    </tr>
+                </thead>
+                <tbody class="divide-y divide-gray-100 dark:divide-gray-800">
+                    {% for record in mycomap_name_records %}
+                    <tr>
+                        <td class="py-2 pr-4 font-mono whitespace-nowrap">
+                            <a href="https://www.ncbi.nlm.nih.gov/nuccore/{{ record.get('accession', '')|urlencode }}"
+                                target="_blank" rel="noopener noreferrer"
+                                class="underline decoration-dotted hover:text-journal-gold">{{ record.get('accession', '') }}</a>
+                        </td>
+                        <td class="py-2 pr-4">{{ record.get('genbank_name', '') }}</td>
+                        <td class="py-2 pr-4 font-medium text-gray-800 dark:text-gray-100">{{ record.get('mycomap_name', '') }}</td>
+                        {% if relabelled_here %}
+                        <td class="py-2 pr-4 font-mono break-all max-w-md">{% if record.get('previous_label') %}{{ record.get('previous_label') }}{% else %}&mdash;{% endif %}</td>
+                        {% endif %}
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </div>
+    {% endif %}
     {% set its_details = job_details.get('its_extraction_details') %}
     {% if its_details %}
     <div class="mt-6 pt-4 border-t border-gray-200 dark:border-gray-700">
@@ -1823,6 +1875,13 @@
                 <i class="fas fa-external-link-alt ml-1 text-xs"></i>
             </a>
             {% endif %}
+            {% if job_details.get('mo_source_url') %}
+            <a href="{{ job_details.get('mo_source_url') }}" target="_blank" rel="noopener noreferrer"
+                class="font-mono block mt-2 text-journal-gold-ink dark:text-journal-gold hover:underline dark:hover:text-journal-gold-light underline underline-offset-2 break-all">
+                Mushroom Observer source: {{ job_details.get('mo_source_url') }}
+                <i class="fas fa-external-link-alt ml-1 text-xs"></i>
+            </a>
+            {% endif %}
             {% if job_details.get('mycomap_blast_url') %}
             <a href="{{ job_details.get('mycomap_blast_url') }}" target="_blank" rel="noopener noreferrer"
                 class="font-mono block mt-2 text-journal-gold-ink dark:text-journal-gold hover:underline dark:hover:text-journal-gold-light underline underline-offset-2 break-all">
@@ -1968,17 +2027,17 @@
 
 <script data-viewer-critical="true" src="{{ url_for('static', filename='vendor/underscore-1.13.6-min.js') }}"></script>
 
-<script data-viewer-critical="true" src="{{ url_for('static', filename='js/phylotree.js') }}?v=28"></script>
+<script data-viewer-critical="true" src="{{ url_for('static', filename='js/phylotree.js') }}?v=29"></script>
 
-<script data-viewer-critical="true" src="{{ url_for('static', filename='js/tree_viewer_phylotree_v2.js') }}?v=140"></script>
+<script data-viewer-critical="true" src="{{ url_for('static', filename='js/tree_viewer_phylotree_v2.js') }}?v=144"></script>
 
 <script data-viewer-critical="true" src="{{ url_for('static', filename='js/tree_viewer_api.js') }}?v=10"></script>
 
-<script src="{{ url_for('static', filename='js/tree_tip_records.js') }}?v=8"></script>
+<script src="{{ url_for('static', filename='js/tree_tip_records.js') }}?v=14"></script>
 
 <script src="{{ url_for('static', filename='js/tree_map_view.js') }}?v=12"></script>
 
-<script data-viewer-critical="true" src="{{ url_for('static', filename='js/tree_viewer_controller.js') }}?v=133"></script>
+<script data-viewer-critical="true" src="{{ url_for('static', filename='js/tree_viewer_controller.js') }}?v=134"></script>
 
 {% include 'partials/alignment_viewer_modal.html' %}
 {% include 'partials/tree_naming_modal.html' %}

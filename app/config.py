@@ -496,6 +496,10 @@ class Config:
     # Group dikarya, 2775, like the caches above.
     TIP_RECORD_CACHE_DIR = Path(os.environ.get('TIP_RECORD_CACHE_DIR')
                                 or BASE_DIR / 'cache' / 'tip_records')
+    # What MycoMap's df-<file>-<version>-<row> ids mean (mycomap_df_service.py).
+    # Not disposable like the caches beside it: its source is a one-off export.
+    MYCOMAP_DF_TABLE = Path(os.environ.get('MYCOMAP_DF_TABLE')
+                            or BASE_DIR / 'cache' / 'mycomap_df' / 'df_labels.sqlite')
     # ITSx HMM profiles, used by pyitsx for optional ITS1/5.8S/ITS2 extraction.
     ITSX_HMM_DIR = Path(os.environ.get('ITSX_HMM_DIR') or BASE_DIR / 'cache' / 'itsx' / 'HMMs')
     BLAST_EMAIL = os.environ.get('BLAST_EMAIL', '')
@@ -513,6 +517,11 @@ class Config:
     # larger than this are rejected by Flask with 413 before the route runs.
     MAX_CONTENT_LENGTH = int(os.environ.get('MAX_CONTENT_LENGTH', str(16 * 1024 * 1024)))
     BLAST_POLL_INTERVAL_SECONDS = int(os.environ.get('BLAST_POLL_INTERVAL_SECONDS', '60'))
+    # Alan 12/20/26 - Resubmit an NCBI search whose RID is still WAITING long
+    # past its estimate (see BLAST_RESUBMIT_AFTER_SECONDS in blast_service.py).
+    # Set BLAST_AUTO_RESUBMIT=0 to go back to waiting on the one RID.
+    BLAST_AUTO_RESUBMIT = os.environ.get('BLAST_AUTO_RESUBMIT', '1').strip().lower() not in (
+        '0', 'false', 'no', 'off')
     REDIS_URL = os.environ.get('REDIS_URL', 'redis://localhost:6379/0')
     # Progress publication is best-effort and must never stall a phylogeny job
     # behind a blackholed Redis connection. RQ/SSE clients have different
@@ -630,7 +639,27 @@ class Config:
     # Costs seconds on typical ITS datasets. Set to a concrete model name (e.g.
     # "GTR+G") to go back to a fixed model for every IQ-TREE job.
     DEFAULT_IQTREE_MODEL = os.environ.get("DEFAULT_IQTREE_MODEL", "MFP")
+    # MrBayes too, since 2026-12-20: "MFP" runs ModelFinder restricted to the
+    # models MrBayes can run (--mset mrbayes, rates E/I/G/I+G) and MrBayes then
+    # uses its BIC choice (_run_mrbayes_modelfinder). Set "GTR+G" for the old
+    # fixed default.
+    DEFAULT_MRBAYES_MODEL = os.environ.get("DEFAULT_MRBAYES_MODEL", "MFP")
     DEFAULT_BOOTSTRAPS = int(os.environ.get("DEFAULT_BOOTSTRAPS", "100"))
+
+    @classmethod
+    def default_tree_model(cls, tree_method):
+        """The substitution model a job runs when it names none.
+
+        IQ-TREE and MrBayes default to ModelFinder; every other method to the
+        fixed DEFAULT_ML_MODEL. The worker, the v1 API and recompute all ask
+        here, so the three cannot disagree.
+        """
+        method = str(tree_method or "").lower()
+        if method == "iqtree":
+            return cls.DEFAULT_IQTREE_MODEL
+        if method == "mrbayes":
+            return cls.DEFAULT_MRBAYES_MODEL
+        return cls.DEFAULT_ML_MODEL
     # IQ-TREE runs SH-aLRT alongside Ultrafast Bootstrap by default, giving dual
     # "SH-aLRT/UFBoot" node labels. Set to 0 to report UFBoot only.
     DEFAULT_IQTREE_ALRT = int(os.environ.get("DEFAULT_IQTREE_ALRT", "1000"))

@@ -1,12 +1,14 @@
 """Submit MycoMap.org BLAST searches and read results through fixed API paths."""
 
 import hashlib
+import http.client
 import json
 import logging
 import math
 import os
 import re
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -42,6 +44,22 @@ SEARCH_NCBI_WAIT_SECONDS = 120
 SEARCH_FETCH_RESERVE_SECONDS = 60
 _SEARCH_RUNNING_STATES = {"queued", "pending", "running", "processing"}
 SEARCH_AUTH_KEY_PREFIX = "dikarya:mycomap-org:submit-auth:"
+
+# Alan 12/21/26 - MycoMap.org's Types BLAST endpoint
+# (GET /api/mycoblast/<jobId>/types). Shared 60/10min start limit across
+# types, unite and trash; reading an already-saved search is free and works
+# without a key.
+_AUX_BLAST_DATABASES = frozenset({"types", "unite", "trash"})
+TYPES_MIN_IDENTITY = 85.0
+TYPES_MAX_HITS = 15
+TYPES_WAIT_SECONDS = 30
+# Part of that wait kept back for fetching the chosen types' own records: a
+# search still running at the deadline would otherwise use all of it, and a
+# type without its sequence cannot be added.
+TYPES_RECORD_RESERVE_SECONDS = 8
+TYPES_PAUSE_KEY = "dikarya:mycomap-org:aux-blast-paused"
+TYPES_KEY_REFUSED_KEY = "dikarya:mycomap-org:aux-blast-key-refused"
+_TYPE_DEF_TAG_RE = re.compile(r"\s*\|(sp|type)=([^|]*)", re.I)
 
 
 def _search_auth_key():
@@ -510,7 +528,9 @@ def _read(path, *, limit=MAX_JSON_BYTES, method="GET", body=None,
             else "MycoMap.org could not complete the BLAST request.",
             404 if exc.code == 404 else 502,
         ) from exc
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+    except (OSError, http.client.HTTPException) as exc:
+        # URLError and TimeoutError are OSErrors. HTTPException is not: a chunked
+        # body cut off midway raises IncompleteRead.
         raise OrgResultError("MycoMap.org is temporarily unavailable.") from exc
     if len(data) > limit:
         raise OrgResultError("MycoMap.org returned an oversized result.")
@@ -985,8 +1005,66 @@ def _location(metadata):
         except ValueError:
             return ""
     if isinstance(value, dict):
-        return " ".join(str(value.get(key) or "").strip() for key in ("city", "region", "country")).strip()
+        from app.services.genbank_location_service import country_keeps_region
+        city = str(value.get("city") or "").strip()
+        country = str(value.get("country") or "").strip()
+        region = str(value.get("region") or "").strip()
+        # Alan 12/19/26 - MycoMap.org's GenBank curation rows name the level
+        # below the country "state" ({"country": "USA", "state": "Wisconsin"}).
+        # A tip label names that level only in large countries (USA, Canada
+        # ...); in Poland the country is enough. A curated US or Canadian
+        # "state" must be a real state or province, because it is often a
+        # municipality or a park ("The Adirondack Park").
+        state = str(value.get("state") or "").strip()
+        if not region and state and _curated_state_usable(country, state):
+            region = state
+        if not country_keeps_region(country):
+            region = ""
+        return " ".join(part for part in (city, region, country) if part)
     return str(value).strip()
+
+
+_US_COUNTRY_NAMES = frozenset({"us", "usa", "united states", "united states of america"})
+_CANADA_COUNTRY_NAMES = frozenset({"ca", "can", "canada"})
+
+
+def _missing_us_canada_state(row):
+    """True for a US/Canadian curated location that names no state or province."""
+    value = row.get("location") or ""
+    if isinstance(value, str) and value.startswith("{"):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return False
+    if not isinstance(value, dict):
+        return False
+    country = str(value.get("country") or "").casefold().strip(". ")
+    if country not in _US_COUNTRY_NAMES | _CANADA_COUNTRY_NAMES:
+        return False
+    state = str(value.get("state") or value.get("region") or "").strip()
+    return not (state and _curated_state_usable(value.get("country") or "", state))
+
+
+def _curated_state_usable(country, state):
+    """Whether a curated "state" may stand in a label as the region.
+
+    US states and Canadian provinces are checked against the list; another
+    large country's value is accepted when it is a short name.
+    """
+    from app.services.genbank_location_service import (
+        _ADMIN_REGION_NAMES,
+        _MAX_REGION_WORDS,
+        _US_STATE_NAMES,
+    )
+    country = country.casefold().strip(". ")
+    # "Québec" is written with and without the accent.
+    state = "".join(char for char in unicodedata.normalize("NFKD", state)
+                    if not unicodedata.combining(char)).casefold()
+    if country in _US_COUNTRY_NAMES:
+        return state in _US_STATE_NAMES
+    if country in _CANADA_COUNTRY_NAMES:
+        return state in _ADMIN_REGION_NAMES - _US_STATE_NAMES
+    return len(state.split()) <= _MAX_REGION_WORDS
 
 
 def _parse_xml(data, source):
@@ -1012,6 +1090,16 @@ def _parse_xml(data, source):
         sequence = re.sub(r"[^ACGTNRYSWKMBDHV]", "", (hsp.findtext("Hsp_hseq") or "").upper())
         if not sequence:
             continue
+        # Bases both records have beyond the aligned stretch: what could have
+        # matched and did not (type_hit_selection.is_informative).
+        query_from, query_to = sorted((_number(hsp.findtext("Hsp_query-from")),
+                                       _number(hsp.findtext("Hsp_query-to"))))
+        query_span = query_to - query_from + 1
+        before, after = min(hit_from, hit_to) - 1, subject_length - max(hit_from, hit_to)
+        if hit_from > hit_to:
+            before, after = after, before
+        overhang = (max(0, min(query_from - 1, before))
+                    + max(0, min(query_length - query_to, after)))
         hits.append({
             "id": (hit.findtext("Hit_id") or "").strip(),
             "accession": (hit.findtext("Hit_accession") or "").strip(),
@@ -1022,6 +1110,11 @@ def _parse_xml(data, source):
             "query_cover": _percent(abs(_number(hsp.findtext("Hsp_query-to")) - _number(hsp.findtext("Hsp_query-from"))) + 1, query_length),
             "subject_cover": _percent(abs(hit_to - hit_from) + 1, subject_length),
             "source": source,
+            "query_from": int(query_from),
+            "query_to": int(query_to),
+            "query_sequence": re.sub(
+                r"[^ACGTNRYSWKMBDHV]", "", (hsp.findtext("Hsp_qseq") or "").upper()),
+            "overlap_cover": _percent(query_span, query_span + overhang),
         })
     return hits
 
@@ -1262,11 +1355,29 @@ def curated_genbank_rows(accessions, *, deadline=None, strict=False):
     return rows
 
 
+def curated_row_name(row):
+    """The name a curation row overrides GenBank's with, or ''.
+
+    Alan 12/21/26 - Every row has a ``scientificName``, but only a row marked
+    ``curated`` (``nameSource`` "curator" or "mycomap") holds a name someone
+    chose. The rest (``curated: false``, ``nameSource: "genbank"``) are
+    MycoMap.org's own copy of GenBank's organism, and that copy goes stale:
+    MW263760 is "Cortinarius alienatus" at GenBank and still "Cortinarius sp.
+    PDD 107398" there, OP141487 "Tylopilus sp. 'Keith George'" against
+    "Boletaceae sp." -- 12 of 200 sampled records whose names differed. Using
+    those replaced GenBank's current name with its older one. A row without
+    the flag (an older MycoMap.org) is trusted as before.
+    """
+    if not isinstance(row, dict) or row.get("curated") is False:
+        return ""
+    return " ".join(str(row.get("scientificName") or "").split())
+
+
 def _curated_genbank_names(accessions, *, deadline=None):
     """MycoMap's curated name for each GenBank accession, keyed by bare accession."""
     names = {}
     for accession, row in curated_genbank_rows(accessions, deadline=deadline).items():
-        name = " ".join(str(row.get("scientificName") or "").split())
+        name = curated_row_name(row)
         if name:
             names[accession] = name
     return names
@@ -1835,6 +1946,7 @@ def fetch_results(result_id, *, include_ncbi=True, include_local=True,
             metadata = _local_metadata([h["id"] for h in hits if h["id"].isdigit()],
                                        deadline=deadline)
             curated_names = {}
+            curated_rows = {}
         else:
             metadata = {}
             ncbi_sequences, _unchecked = _ncbi_sequences(
@@ -1855,9 +1967,17 @@ def fetch_results(result_id, *, include_ncbi=True, include_local=True,
                 # The delayed reconciler retains available hits after its
                 # bounded retries rather than declaring NCBI complete.
                 result["failed_sources"].append(source)
-            curated_names = _curated_genbank_names(
+            # Alan 12/19/26 - One curation request gives both the curated name
+            # and the curated collection site (a curator can correct GenBank's
+            # geo_loc_name on MycoMap.org), so the hit label carries both.
+            curated_rows = curated_genbank_rows(
                 [hit["accession"] for hit in hits if "full_sequence" in hit],
                 deadline=deadline)
+            curated_names = {
+                accession: curated_row_name(row)
+                for accession, row in curated_rows.items()
+                if curated_row_name(row)
+            }
         for hit in hits:
             item = metadata.get(hit["id"], {})
             accession = hit["accession"] if source == "ncbi" else ""
@@ -1883,6 +2003,18 @@ def fetch_results(result_id, *, include_ncbi=True, include_local=True,
                 curated_label = apply_curated_genbank_name(name, accession, curated)
                 if curated_label:
                     name, taxon = curated_label, curated
+                curated_row = curated_rows.get(accession.upper().split(".")[0]) or {}
+                curated_location = _location(curated_row)
+                # Alan 12/23/26 - A US or Canadian row whose "state" is no
+                # state or province ("The Adirondack Park") is left blank, so
+                # the import's GenBank fill can find the state elsewhere in
+                # GenBank's own value ("..., Saranac Lake, NY, US").
+                if curated_location and _missing_us_canada_state(curated_row):
+                    curated_location = ""
+                if curated_location and not _location(item):
+                    item = {**item, "location": curated_location}
+                    if curated_location.casefold() not in name.casefold():
+                        name = f"{name} {curated_location}"
             else:
                 # MycoMap.org identifies local hits with its own sequence ID.
                 # A bare numeric ID such as ``833182`` looks exactly like a
@@ -1946,3 +2078,565 @@ def fetch_results(result_id, *, include_ncbi=True, include_local=True,
         )
     result["sequences"].sort(key=lambda sequence: sequence["hit_source"] != "ncbi")
     return result
+
+
+def aux_blast_paused_for():
+    """Seconds left before starting a new types/unite/trash search after a 429, or 0."""
+    try:
+        from app.services.ncbi_pacing import connection
+        remaining = connection().ttl(TYPES_PAUSE_KEY)
+        return remaining if remaining and remaining > 0 else 0
+    except Exception:
+        return 0
+
+
+def _pause_aux_blast(seconds):
+    try:
+        from app.services.ncbi_pacing import connection
+        connection().set(TYPES_PAUSE_KEY, "rate_limited",
+                         ex=max(1, min(int(seconds), 3600)))
+    except Exception:
+        logger.warning("event=mycomap_org.aux_blast_pause_store_failed")
+
+
+def _aux_blast_key_refused():
+    try:
+        from app.services.ncbi_pacing import connection
+        return bool(connection().exists(TYPES_KEY_REFUSED_KEY))
+    except Exception:
+        return False
+
+
+def _remember_aux_blast_key_refusal():
+    try:
+        from app.services.ncbi_pacing import connection
+        connection().set(TYPES_KEY_REFUSED_KEY, "refused", ex=600)
+    except Exception:
+        logger.warning("event=mycomap_org.aux_blast_key_store_failed")
+
+
+def _retry_after_seconds(headers, body=b"", *, default=5, minimum=1, maximum=15):
+    header_val = ((headers.get("Retry-After") if headers else None) or "").strip()
+    if header_val.isdigit():
+        return max(minimum, min(maximum, int(header_val)))
+    if body:
+        try:
+            payload = json.loads(body)
+        except (ValueError, UnicodeDecodeError):
+            payload = None
+        if isinstance(payload, dict):
+            raw = payload.get("retryAfterSeconds")
+            try:
+                seconds = int(raw)
+                return max(minimum, min(maximum, seconds))
+            except (TypeError, ValueError):
+                pass
+    return default
+
+
+def _read_aux_blast(result_id, database="types", *, deadline=None, timeout=15):
+    """Fetch raw BLAST XML from ``GET /api/mycoblast/<result_id>/<database>``.
+
+    Already-saved results answer 200 right away (even without a key). Unsaved
+    results start a search when ``X-API-Key`` is sent and answer 202 with
+    ``Retry-After`` until 200 arrives. Best-effort: returns ``(xml_bytes, meta)``
+    on 200, or ``(None, meta)`` with a ``reason`` key on any error/timeout.
+    """
+    result_id = str(result_id or "").strip()
+    if not re.fullmatch(r"[1-9]\d{0,11}", result_id) or database not in _AUX_BLAST_DATABASES:
+        return None, {"reason": "invalid_request"}
+    if deadline is None:
+        deadline = time.monotonic() + TYPES_WAIT_SECONDS
+
+    key = (os.environ.get("MYCOMAP_ORG_API_KEY") or "").strip()
+    send_key = bool(key) and not aux_blast_paused_for() and not _aux_blast_key_refused()
+    url = f"{ORG_API}/{result_id}/{database}"
+    retries_503 = 0
+
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            logger.info("event=mycomap_org.aux_blast_timeout result_id=%s database=%s",
+                        result_id, database)
+            return None, {"reason": "timeout"}
+
+        headers = {
+            "Accept": "application/xml, application/json",
+            "User-Agent": "Dikarya-TreeBuilder/1.0",
+        }
+        if send_key:
+            headers["X-API-Key"] = key
+        request = urllib.request.Request(url, headers=headers, method="GET")
+        opener = credentialed_open if send_key else None
+        req_timeout = min(timeout, remaining)
+
+        try:
+            with diagnostic_urlopen(request, timeout=req_timeout, opener=opener) as response:
+                status_code = getattr(response, "status", None) or response.getcode()
+                resp_headers = response.headers or {}
+                if status_code == 202:
+                    body = response.read(8192)
+                    delay = _retry_after_seconds(resp_headers, body, default=5,
+                                                 minimum=1, maximum=15)
+                    left = deadline - time.monotonic()
+                    if left <= 0.5:
+                        logger.info(
+                            "event=mycomap_org.aux_blast_pending_timeout result_id=%s database=%s",
+                            result_id, database,
+                        )
+                        return None, {"reason": "pending_timeout"}
+                    time.sleep(min(delay, left))
+                    continue
+
+                data = response.read(MAX_XML_BYTES + 1)
+                if len(data) > MAX_XML_BYTES:
+                    logger.warning("event=mycomap_org.aux_blast_oversized result_id=%s database=%s",
+                                   result_id, database)
+                    return None, {"reason": "oversized"}
+                meta = {
+                    "database": _clean_text(resp_headers.get("X-MycoMap-Database"), 120),
+                    "database_built_at": _clean_text(
+                        resp_headers.get("X-MycoMap-Database-Built-At"), 64),
+                    "searched_at": _clean_text(resp_headers.get("X-MycoMap-Searched-At"), 64),
+                    "query_source": _clean_text(resp_headers.get("X-MycoMap-Query-Source"), 32),
+                }
+                return data, meta
+        except urllib.error.HTTPError as exc:
+            if exc.code == 429:
+                retry_after = _retry_after_seconds(
+                    exc.headers, default=60, minimum=1, maximum=3600)
+                _pause_aux_blast(retry_after)
+                logger.warning(
+                    "event=mycomap_org.aux_blast_rate_limited result_id=%s database=%s retry_after=%s",
+                    result_id, database, retry_after,
+                )
+                return None, {"reason": "rate_limited", "retry_after": retry_after}
+            if exc.code in (401, 403):
+                if send_key:
+                    _remember_aux_blast_key_refusal()
+                    logger.error(
+                        "event=mycomap_org.auth_refused status=%s path=%s "
+                        "key_env=MYCOMAP_ORG_API_KEY key_len=%s key_sha256=%s",
+                        exc.code, f"{result_id}/{database}", len(key),
+                        hashlib.sha256(key.encode()).hexdigest()[:12],
+                    )
+                    # Saved results are public without a key; try once anonymously.
+                    send_key = False
+                    continue
+                return None, {"reason": "auth_refused"}
+            if exc.code in (400, 404, 422):
+                logger.info(
+                    "event=mycomap_org.aux_blast_unavailable result_id=%s database=%s status=%s",
+                    result_id, database, exc.code,
+                )
+                return None, {"reason": f"http_{exc.code}"}
+            if exc.code == 503:
+                if _is_maintenance_page(exc):
+                    return None, {"reason": "maintenance"}
+                retries_503 += 1
+                delay = _retry_after_seconds(exc.headers, default=5, minimum=1, maximum=15)
+                left = deadline - time.monotonic()
+                if retries_503 <= 2 and left > delay:
+                    time.sleep(delay)
+                    continue
+                logger.warning(
+                    "event=mycomap_org.aux_blast_unavailable result_id=%s database=%s status=503",
+                    result_id, database,
+                )
+                return None, {"reason": "http_503"}
+            logger.warning(
+                "event=mycomap_org.aux_blast_http_error result_id=%s database=%s status=%s",
+                result_id, database, exc.code,
+            )
+            return None, {"reason": f"http_{exc.code}"}
+        except (OSError, http.client.HTTPException) as exc:
+            logger.warning(
+                "event=mycomap_org.aux_blast_network_error result_id=%s database=%s error=%s",
+                result_id, database, type(exc).__name__,
+            )
+            return None, {"reason": "unavailable"}
+
+
+def _parse_type_hit_id(hit_id, hit_accession=""):
+    """Identify an NCBI (``N_<acc>``) or MycoMap (``M_<seqId>``) Types BLAST hit."""
+    for raw in (hit_id, hit_accession):
+        token = str(raw or "").strip()
+        if not token:
+            continue
+        if token.lower().startswith("lcl|"):
+            token = token[4:]
+        match_ncbi = re.fullmatch(r"N_([A-Za-z0-9_.]+)", token)
+        if match_ncbi:
+            acc = match_ncbi.group(1).upper()
+            if is_genbank_accession(acc):
+                return "ncbi", acc
+        match_local = re.fullmatch(r"M_(\d{1,12})", token)
+        if match_local:
+            return "local", match_local.group(1)
+    return None, ""
+
+
+def _parse_type_hit_def(description):
+    """Parse ``<title> |sp=<name> |type=<status>`` from a Types BLAST ``Hit_def``.
+
+    ``type_status`` is "" when the type tag says something that is not type
+    material ("reference material of X", "non-type specimen"). Only a missing or
+    empty tag falls back to "type", on the strength of the database it is in.
+    """
+    from app.services.type_specimen_service import classify_type_material
+
+    first_def = str(description or "").split(" >", 1)[0].strip()
+    sp = ""
+    type_raw = ""
+    title_end = len(first_def)
+    for match in _TYPE_DEF_TAG_RE.finditer(first_def):
+        if match.start() < title_end:
+            title_end = match.start()
+        tag = match.group(1).lower()
+        value = " ".join(match.group(2).split())
+        if tag == "sp" and not sp:
+            sp = value
+        elif tag == "type" and not type_raw:
+            type_raw = value
+    title = first_def[:title_end].strip()
+    type_status = (classify_type_material(type_raw) or "") if type_raw else "type"
+    return {
+        "title": title,
+        "sp": sp,
+        "type_raw": type_raw,
+        "type_status": type_status,
+    }
+
+
+def _annotate_existing_type_seq(seq, type_status, type_raw):
+    """Attach MycoMap Types BLAST status onto a hit already present in the import."""
+    current = str(seq.get("mycomap_type_status") or "").strip().lower()
+    if not current or (current == "type" and type_status and type_status != "type"):
+        seq["mycomap_type_status"] = type_status
+    if type_raw and not str(seq.get("mycomap_type_material") or "").strip():
+        seq["mycomap_type_material"] = type_raw
+
+
+def fetch_type_hits(result_id, *, existing_sequences=None,
+                    min_identity=TYPES_MIN_IDENTITY, max_hits=TYPES_MAX_HITS,
+                    time_budget=TYPES_WAIT_SECONDS, deadline=None,
+                    search_min_identity=None):
+    """Fetch matching type-specimen hits from ``GET /api/mycoblast/<id>/types``.
+
+    Best-effort: returns an empty ``sequences`` list rather than raising when
+    MycoMap.org does not have the job, is rate-limited, or times out.
+    ``unfetched_count`` is how many chosen types were left out because GenBank
+    did not answer for their sequences; the others are still returned.
+    Hits already present in ``existing_sequences`` are skipped (not counted
+    toward ``max_hits``) and annotated with their type status; so is a record of
+    the same specimen under another accession. Which of the rest are added is
+    decided in ``type_hit_selection``: types about as close as the tree's own
+    hits, one record per specimen, none that match over 5.8S alone.
+    ``search_min_identity`` is the user's own Min Identity, when the search had
+    one; it matters only when there are too few ordinary hits to go by.
+    """
+    from app.services import type_hit_selection as selection
+    from app.services import type_specimen_service as type_specimens
+    from app.services.mycomap_service import describe_ncbi_hit
+    from app.services.sequence_dedup_service import record_accession
+
+    empty = {
+        "sequences": [], "types_count": 0, "annotated_existing": 0,
+        "database": "", "searched_at": "", "reason": "", "unfetched_count": 0,
+    }
+    result_id = str(result_id or "").strip()
+    if not re.fullmatch(r"[1-9]\d{0,11}", result_id):
+        return empty
+    try:
+        min_id = float(min_identity)
+        if not math.isfinite(min_id):
+            min_id = TYPES_MIN_IDENTITY
+    except (TypeError, ValueError):
+        min_id = TYPES_MIN_IDENTITY
+    try:
+        limit = max(1, min(100, int(max_hits)))
+    except (TypeError, ValueError):
+        limit = TYPES_MAX_HITS
+
+    now = time.monotonic()
+    if time_budget is not None:
+        budget_deadline = now + max(0.0, float(time_budget))
+        effective_deadline = (min(deadline, budget_deadline)
+                              if deadline is not None else budget_deadline)
+    else:
+        effective_deadline = deadline if deadline is not None else now + TYPES_WAIT_SECONDS
+
+    reserve = min(TYPES_RECORD_RESERVE_SECONDS, max(0.0, effective_deadline - now) / 3)
+    xml_bytes, meta = _read_aux_blast(result_id, "types", deadline=effective_deadline - reserve)
+    if not xml_bytes:
+        return {**empty, "reason": meta.get("reason") or "unavailable"}
+    try:
+        hits = _parse_xml(xml_bytes, "types")
+    except OrgResultError as exc:
+        logger.warning("event=mycomap_org.types_xml_invalid result_id=%s error=%s",
+                       result_id, exc)
+        return {**empty, "reason": "invalid_xml"}
+
+    existing_ncbi = {}
+    existing_local = {}
+    for seq in existing_sequences or []:
+        if not isinstance(seq, dict):
+            continue
+        acc = (str(seq.get("accession") or "").strip().upper()
+               or record_accession(seq.get("name") or "", seq))
+        if acc:
+            existing_ncbi.setdefault(acc.split(".", 1)[0], []).append(seq)
+        # Never the number in a "MycoMap#<n>" label: on a MycoMap.com hit that is
+        # MycoMap.com's own record id, a different series.
+        mm_id = str(seq.get("mycomap_sequence_id") or "").strip()
+        if mm_id.isdigit():
+            existing_local.setdefault(mm_id, []).append(seq)
+
+    indexes = (type_specimens.genbank_index(), type_specimens.mycomap_index(),
+               type_specimens.curation_index())
+
+    def known_type(accession):
+        return type_specimens.lookup(accession, *indexes) or {}
+
+    # What each ordinary record says about its specimen, for the repeats below.
+    existing_info = []
+    for acc, records in existing_ncbi.items():
+        info = known_type(acc)
+        for seq in records:
+            existing_info.append((seq, acc, info, seq.get("voucher") or info.get("voucher")))
+    for seq in existing_sequences or []:
+        if isinstance(seq, dict) and seq.get("voucher") and not any(
+                seq is item[0] for item in existing_info):
+            existing_info.append((seq, "", {}, seq["voucher"]))
+    tree_has_type = any(info for _seq, _acc, info, _voucher in existing_info)
+
+    candidates = []
+    seen_keys = set()
+    annotated_existing = 0
+    uninformative = 0
+    span_58s = selection.query_58s_span(hits)
+
+    for hit in hits:
+        kind, item_id = _parse_type_hit_id(hit.get("id"), hit.get("accession"))
+        if not kind:
+            continue
+        def_info = _parse_type_hit_def(hit.get("description"))
+        canonical = item_id.split(".", 1)[0] if kind == "ncbi" else item_id
+        dedup_key = (kind, canonical)
+        if dedup_key in seen_keys:
+            continue
+        seen_keys.add(dedup_key)
+        if not def_info["type_status"]:
+            # Neither added nor marked: see _parse_type_hit_def().
+            logger.info("event=mycomap_org.types_hit_not_type result_id=%s record=%s text=%r",
+                        result_id, item_id, def_info["type_raw"][:200])
+            continue
+
+        already_here = (existing_ncbi if kind == "ncbi" else existing_local).get(canonical)
+        if already_here:
+            for existing in already_here:
+                _annotate_existing_type_seq(
+                    existing, def_info["type_status"], def_info["type_raw"])
+            annotated_existing += 1
+            continue
+
+        voucher = known_type(canonical).get("voucher") if kind == "ncbi" else ""
+        # The same specimen under another accession: keep the record the tree
+        # has and mark it. An identical sequence is not enough -- other
+        # collections of a species often match its type exactly -- so the
+        # voucher has to agree as well.
+        twins = [
+            (seq, acc, info) for seq, acc, info, other in existing_info
+            if voucher and selection.same_voucher(voucher, other)
+            and selection.sequences_agree(hit["sequence"], str(seq.get("sequence") or ""))
+        ]
+        if twins:
+            for seq, acc, info in twins:
+                if not info:
+                    _annotate_existing_type_seq(
+                        seq, def_info["type_status"],
+                        f"{def_info['type_raw'] or 'type'} (same specimen as {item_id}, "
+                        f"voucher {voucher})")
+                    logger.info(
+                        "event=mycomap_org.type_marked_by_voucher result_id=%s "
+                        "record=%s type=%s voucher=%r", result_id,
+                        acc or seq.get("name"), item_id, voucher)
+            annotated_existing += 1
+            continue
+
+        identity = hit.get("identity")
+        if identity is None or identity < min_id:
+            continue
+        if not selection.is_informative(hit, span_58s):
+            uninformative += 1
+            continue
+        candidates.append({
+            "kind": kind,
+            "item_id": item_id,
+            "hit": hit,
+            "def_info": def_info,
+            "voucher": voucher or "",
+        })
+
+    eligible = len(candidates)
+    candidates = selection.drop_repeated_types(candidates)
+    repeated = eligible - len(candidates)
+    reference = selection.reference_identity(existing_sequences)
+    distinct = len(candidates)
+    if reference is None and search_min_identity is not None:
+        min_id = max(min_id, float(search_min_identity) - selection.WIDENED_MARGIN)
+    candidates, limit, rule = selection.choose_by_identity(
+        candidates, reference, min_identity=min_id, limit=limit,
+        tree_has_type=tree_has_type or annotated_existing > 0)
+    logger.info(
+        "event=mycomap_org.types_selected result_id=%s rule=%s reference_identity=%s "
+        "its_58s=%s uninformative=%s repeated=%s distinct=%s wanted=%s",
+        result_id, rule, reference, span_58s, uninformative, repeated, distinct,
+        min(limit, len(candidates)))
+
+    if not candidates:
+        logger.info(
+            "event=mycomap_org.types_blast_fetched result_id=%s raw_hits=%s "
+            "added=0 annotated_existing=%s database=%r",
+            result_id, len(hits), annotated_existing, meta.get("database") or "-",
+        )
+        return {
+            "sequences": [],
+            "types_count": 0,
+            "annotated_existing": annotated_existing,
+            "database": meta.get("database") or "",
+            "searched_at": meta.get("searched_at") or "",
+            "reason": "",
+            "unfetched_count": 0,
+        }
+
+    local_ids = [c["item_id"] for c in candidates if c["kind"] == "local"]
+    ncbi_accs = [c["item_id"] for c in candidates if c["kind"] == "ncbi"]
+    local_meta = _local_metadata(local_ids, deadline=effective_deadline) if local_ids else {}
+    ncbi_seqs = {}
+    unchecked = set()
+    curated_rows = {}
+    curated_names = {}
+    if ncbi_accs:
+        ncbi_seqs, unchecked = _ncbi_sequences(ncbi_accs, deadline=effective_deadline)
+        fetched_accs = [acc for acc in ncbi_accs if acc in ncbi_seqs]
+        if fetched_accs:
+            curated_rows = curated_genbank_rows(fetched_accs, deadline=effective_deadline)
+            curated_names = {
+                acc: curated_row_name(row)
+                for acc, row in curated_rows.items()
+                if curated_row_name(row)
+            }
+
+    built = []
+    unfetched = 0
+    for candidate in candidates:
+        if len(built) >= limit:
+            break
+        kind = candidate["kind"]
+        item_id = candidate["item_id"]
+        hit = candidate["hit"]
+        def_info = candidate["def_info"]
+
+        if kind == "ncbi":
+            full_seq = ncbi_seqs.get(item_id)
+            if not full_seq:
+                unfetched += item_id in unchecked
+                continue
+            subject_len = hit.get("subject_length") or 0
+            # Guard against importing a whole-genome contig when the Types DB
+            # entry is an extracted barcode region from a long GenBank record.
+            max_expected = max(subject_len * 2, 5000) if subject_len else 20_000
+            sequence = hit["sequence"] if len(full_seq) > max_expected else full_seq
+            raw_title = def_info["title"]
+            described = describe_ncbi_hit(item_id, raw_title)
+            taxon = described["taxon"] or def_info["sp"]
+            name = described["display_name"]
+            if name == item_id and taxon:
+                name = f"{item_id} {taxon}"
+            bare = item_id.split(".", 1)[0]
+            curated = curated_names.get(bare)
+            curated_label = apply_curated_genbank_name(name, item_id, curated)
+            if curated_label:
+                name, taxon = curated_label, curated
+            curated_location = _location(curated_rows.get(bare) or {})
+            if curated_location and curated_location.casefold() not in name.casefold():
+                name = f"{name} {curated_location}"
+            built.append({
+                "name": name.strip(),
+                "sequence": sequence,
+                "source": "mycomap",
+                "hit_source": "types_ncbi",
+                "accession": item_id,
+                "taxon": taxon,
+                "organism": taxon,
+                "mycomap_sequence_id": "",
+                "raw_ncbi_description": raw_title,
+                "location": curated_location,
+                "identity": hit["identity"],
+                "query_cover": hit["query_cover"],
+                "subject_cover": hit["subject_cover"],
+                "is_contaminant": False,
+                "blast_metrics_available": True,
+                "mycomap_type_status": def_info["type_status"],
+                "mycomap_type_material": def_info["type_raw"],
+            })
+        else:
+            item = local_meta.get(item_id, {})
+            if any("contaminant" in str(flag).lower() for flag in (item.get("flags") or [])):
+                continue
+            taxon = str(item.get("scientificName") or def_info["sp"] or "").strip()
+            observation_token = (
+                f"iNat{item['inatObservationId']}" if item.get("inatObservationId")
+                else f"MO #{item['moObservationId']}" if item.get("moObservationId")
+                else ""
+            )
+            clean_title = re.sub(
+                rf"\s+-\s+{re.escape(item_id)}\s*$", "",
+                def_info["title"] or str(item.get("title") or ""),
+            )
+            name = re.sub(
+                r"\s+", " ",
+                f"MycoMap#{item_id} {observation_token} {taxon or clean_title}",
+            ).strip()
+            stored = _normalize_record_bases(item.get("sequence"))
+            sequence = stored or hit["sequence"]
+            if not sequence:
+                continue
+            built.append({
+                "name": name,
+                "sequence": sequence,
+                "source": "mycomap",
+                "hit_source": "types_local",
+                "accession": "",
+                "taxon": taxon,
+                "organism": taxon,
+                "mycomap_sequence_id": item_id,
+                "raw_ncbi_description": "",
+                "location": _location(item),
+                "identity": hit["identity"],
+                "query_cover": hit["query_cover"],
+                "subject_cover": hit["subject_cover"],
+                "is_contaminant": False,
+                "blast_metrics_available": True,
+                "mycomap_type_status": def_info["type_status"],
+                "mycomap_type_material": def_info["type_raw"],
+            })
+
+    # The spare candidates cover for some of these; only a place left empty is missing.
+    unfetched = min(unfetched, max(0, limit - len(built)))
+    logger.info(
+        "event=mycomap_org.types_blast_fetched result_id=%s raw_hits=%s "
+        "added=%s annotated_existing=%s unfetched=%s database=%r",
+        result_id, len(hits), len(built), annotated_existing, unfetched,
+        meta.get("database") or "-",
+    )
+    return {
+        "sequences": built,
+        "types_count": len(built),
+        "annotated_existing": annotated_existing,
+        "database": meta.get("database") or "",
+        "searched_at": meta.get("searched_at") or "",
+        "reason": "",
+        "unfetched_count": unfetched,
+    }

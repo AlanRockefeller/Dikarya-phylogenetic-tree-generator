@@ -20,8 +20,9 @@ def test_build_time_prefers_completion_then_plain_then_gzip_then_submission(tmp_
     original.parent.mkdir()
     assert dates.tree_build_dates(tmp_path, job)["built_at"] == "2024-01-01T00:00:00Z"
     original.write_text("(A,B);")
+    os.utime(original, (1735689600, 1735689600))
     archive = compress_artifact(original, min_bytes=0)
-    os.utime(archive, (1735689600, 1735689600))
+    assert archive.suffix == ".gz"
     assert dates.tree_build_dates(tmp_path, job)["built_at"] == "2025-01-01T00:00:00Z"
     original.write_text("(C,D);")
     os.utime(original, (1735689601, 1735689601))

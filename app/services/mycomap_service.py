@@ -2013,7 +2013,15 @@ def create_mycomap_blast(sequence: str, *, title: str = "",
             parsed_body, raw_body, response_url=response_url, location=location
         )
     except MycoMapCreateError:
-        created = find_mycomap_blast_by_title(job_title)
+        # Alan 12/24/26 - Keep the ID of the still-queued search: it is what lets
+        # the job page show a queue position now. Most searches finish before
+        # the next check a minute later, so waiting until then never shows one.
+        # ``fresh`` because the shared history page was usually cached moments
+        # before this search was created.
+        pending_creation: dict = {}
+        created = find_mycomap_blast_by_title(
+            job_title, pending_out=pending_creation, fresh=True
+        )
         if not created:
             response_summary = _summarize_api_response(parsed_body, raw_body)
             logger.info(
@@ -2024,6 +2032,7 @@ def create_mycomap_blast(sequence: str, *, title: str = "",
             created = {
                 "record_pending": True,
                 "title": job_title,
+                "pending_creation": pending_creation,
             }
     created.update({
         "status_code": status_code,
@@ -4429,6 +4438,9 @@ def prefer_local_mycomap_taxa(sequences: list) -> list:
                 if part
             )
         )
+        # Kept so a wrong local name can be undone once the source observation
+        # is known (inaturalist_tree_service._apply_inat_genus_check).
+        sequence['taxon_before_local_match'] = str(sequence.get('taxon') or '')
         sequence['taxon'] = local_taxon
 
     return sequences

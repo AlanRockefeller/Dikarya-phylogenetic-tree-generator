@@ -73,12 +73,16 @@ MO_MIN_BUDGET_SECONDS = 4.0
 
 GENBANK_MIN_BUDGET_SECONDS = 2.0
 
+MYCOMAP_BATCH_SIZE = 50
+MYCOMAP_MIN_BUDGET_SECONDS = 2.0
+
 # Cache lifetimes. Observations change (identifications, photos); a published
 # GenBank record effectively does not. A not-found answer is retried daily.
 TTL_SECONDS = {
     "inat": 7 * 86400,
     "mo": 7 * 86400,
     "gb": 90 * 86400,
+    "mm": 7 * 86400,
 }
 NOT_FOUND_TTL_SECONDS = 86400
 
@@ -95,7 +99,7 @@ PHOTO_HOSTS = frozenset({
 
 # \Z, not $: $ also matches before a trailing newline, which would let
 # "gb:AB123456\n" through as a ref, a cache key and a file name.
-REF_RE = re.compile(r"^(inat|mo):(\d{1,12})\Z|^gb:([A-Z0-9_]{4,20})\Z")
+REF_RE = re.compile(r"^(inat|mo|mm):(\d{1,12})\Z|^gb:([A-Z0-9_]{4,20})\Z")
 _GB_ID_RE = re.compile(r"[^A-Z0-9_]")
 
 LOCK_KEY = "tip_records:job:{}"
@@ -141,16 +145,61 @@ def _refs_for_header(header: str, metadata: Dict[str, Any]) -> List[str]:
             refs.append(fallback)
 
     accession = accession_root(record_accession(header, metadata))
+    if not accession:
+        # Alan 12/23/26 - A repeated MycoMap hit carries Dikarya's own occurrence
+        # suffix ("JN135190_2", uniquify_mycomap_sequence_names()), which no
+        # accession pattern admits, so 5,000+ GenBank copies had no card. Read
+        # the record without it -- here only, never in record_accession(),
+        # which destructive dedup relies on. The compact-MO rule still applies.
+        stripped_header, stripped_metadata = _without_occurrence_suffix(header, metadata)
+        if stripped_header != header:
+            accession = accession_root(record_accession(stripped_header, stripped_metadata))
     if accession:
         gb_ref = f"gb:{_GB_ID_RE.sub('', accession)}"
         if REF_RE.match(gb_ref) and gb_ref not in refs:
             refs.append(gb_ref)
+    if not refs:
+        # Alan 12/24/26 - "unlabelled_7 MycoMap#368555" names only a MycoMap.org
+        # sequence record. "MycoMap#df-..." is a dataset row (_local_card()).
+        refs.extend(f"mm:{number}" for number in _MYCOMAP_RECORD_RE.findall(str(header or "")))
     canonical: List[str] = []
     for ref in refs:
         ref = canonical_ref(ref)
         if ref and ref not in canonical:
             canonical.append(ref)
     return canonical[:MAX_REFS_PER_TIP]
+
+
+_MYCOMAP_RECORD_RE = re.compile(r"(?<![\w#])MycoMap#(\d{1,12})(?![\w-])")
+_OCCURRENCE_SUFFIX_RE = re.compile(r"^(\S+?)_(\d{1,3})(?=\s|$)")
+# Without metadata, strip a suffix only from a token that is otherwise exactly
+# accession-shaped (2 letters + 6 digits, RefSeq NR_ etc.), so a label such as
+# "ONT80-037-_E05_6973-1_2" is left alone.
+_BARE_ACCESSION_SUFFIX_RE = re.compile(r"^(?:[A-Z]{1,2}\d{5,8}|[A-Z]{2}_\d{6,9})_\d{1,3}(?=\s|$)")
+
+
+def _without_occurrence_suffix(header: str, metadata: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
+    """``header``/``metadata`` with the occurrence suffix on the first token removed."""
+    text = re.sub(r"^_R_", "", str(header or "").lstrip(">").strip())
+    match = _OCCURRENCE_SUFFIX_RE.match(text)
+    if not match:
+        return header, metadata
+    try:
+        occurrence = int(metadata.get("occurrence") or 0)
+    except (TypeError, ValueError):
+        occurrence = 0
+    if occurrence > 1:
+        if int(match.group(2)) != occurrence:
+            return header, metadata
+    elif occurrence == 1 or not _BARE_ACCESSION_SUFFIX_RE.match(text):
+        return header, metadata
+    base = match.group(1)
+    stripped = base + text[match.end():]
+    copy = dict(metadata)
+    internal = str(copy.get("internal_id") or "")
+    if internal.endswith(f"_{match.group(2)}"):
+        copy["internal_id"] = internal[: -len(match.group(2)) - 1]
+    return stripped, copy
 
 
 def canonical_ref(ref: str) -> str:
@@ -208,6 +257,395 @@ def tip_refs_for_job(job_dir: Path, sequence_metadata: Any = None) -> Dict[str, 
         if kept:
             names[header] = kept
     return {"names": names}
+
+
+# --------------------------------------------------------------------------
+# MycoMap local records that name no external record (dataset cards)
+# --------------------------------------------------------------------------
+# Alan 12/23/26 - A MycoMap local hit from one of its datasets (UNITE, BOLD, a
+# curator's annotation file such as "Danny Miller WC Annotations", soil OTUs)
+# or an unlinked MycoMap sequence named no iNat/MO/GenBank record, so its tip
+# had no card at all. These cards are built from what the job already holds --
+# no network -- and published beside ``names`` as ``local``. BOLD and UNITE's
+# pipe-delimited headers and "ric=" are parsed outright; a curator's free-text
+# label goes through parse_curated_label(), and only when the tip names no
+# external record.
+
+MAX_LOCAL_CARDS_PER_JOB = 1000
+
+# NOBAS4720-17, ADA073-17, ITSIM920-15, MQTRI065-19
+_BOLD_HEADER_RE = re.compile(r"^([A-Z]{2,8}\d{2,7}-\d{2})\|")
+_UNITE_PIPE_RE = re.compile(r"^(UDB\d{5,10})\|([^|]*)\|(SH\d{5,10}\.\d{2}FU)\s*$")
+_UNITE_SPACE_RE = re.compile(r"^(UDB\d{5,10})(?:\s+(.*))?$")
+_RIC_RE = re.compile(r"\bric\s*[=:]\s*(\d{1,7})\b", re.I)
+_MYCOMAP_DF_PREFIX_RE = re.compile(r"^MycoMap#(df-[\d-]+)\s*")
+_BLAST_URL_RE = re.compile(r"^https://(?:www\.)?mycomap\.(?:com|org)/[^\s<>\"']{1,400}$")
+# UNITE serves a record page only for the newer 7+ digit ids; an older
+# "UDB036034" answers an empty page, so it is shown without a link.
+_UNITE_LINKABLE_RE = re.compile(r"^UDB\d{7,}$")
+
+
+def _dataset_display_name(name: str) -> str:
+    text = _clip(name, 120)
+    text = re.sub(r"\.fasta$", "", text, flags=re.I)
+    return text.rstrip(" .")
+
+
+def _dataset_kind(dataset: str, header: str) -> str:
+    folded = dataset.casefold()
+    if folded.startswith("bold") or (not dataset and _BOLD_HEADER_RE.match(header)):
+        return "bold"
+    if folded.startswith("unite") or (not dataset and header.startswith("UDB")):
+        return "unite"
+    return "dataset" if dataset else "mycomap"
+
+
+def _percent(value: Any) -> Optional[float]:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return round(number, 2) if 0 <= number <= 100 else None
+
+
+# What MycoMap says about a dataset (its Downloads description), by name.
+DATASET_ABOUT = {
+    "Danny Miller WC Annotations": (
+        "West Coast sequences compiled by Danny Miller: most taken from GenBank "
+        "or UNITE, many with added annotations, some found only here."),
+}
+
+# ---- reading a curator's free-text label ---------------------------------
+# Alan 12/23/26 - Only patterns with one meaning become fields; any other
+# parenthesised remark becomes a note, and the rest stays as the name, so
+# provisional codes ("CA04", "PNW05") and unknowns ("Russula 30") are kept
+# exactly as written.
+
+US_STATES = {
+    "AK": "Alaska", "AL": "Alabama", "AR": "Arkansas", "AZ": "Arizona", "CA": "California",
+    "CO": "Colorado", "CT": "Connecticut", "FL": "Florida", "GA": "Georgia", "IA": "Iowa",
+    "ID": "Idaho", "IL": "Illinois", "KS": "Kansas", "KY": "Kentucky", "LA": "Louisiana",
+    "MA": "Massachusetts", "MD": "Maryland", "MI": "Michigan", "MN": "Minnesota",
+    "MO": "Missouri", "MS": "Mississippi", "MT": "Montana", "NC": "North Carolina",
+    "ND": "North Dakota", "NE": "Nebraska", "NH": "New Hampshire", "NJ": "New Jersey",
+    "NM": "New Mexico", "NV": "Nevada", "NY": "New York", "OH": "Ohio", "OR": "Oregon",
+    "PA": "Pennsylvania", "RI": "Rhode Island", "SC": "South Carolina", "SD": "South Dakota",
+    "TN": "Tennessee", "TX": "Texas", "UT": "Utah", "VA": "Virginia", "VT": "Vermont",
+    "WA": "Washington", "WI": "Wisconsin", "WV": "West Virginia", "WY": "Wyoming",
+}
+# Left out on purpose: IN, ME, OK, HI, DE (words, or a country code in
+# GenBank-style "Lower Saxony DE" labels).
+
+_PAREN_RE = re.compile(r"\(([^()]{1,200})\)")
+_AS_RE = re.compile(r"^as\s+(.+)$", re.I)
+_VIA_RE = re.compile(r"^(.+?)\s+via\s+(.+)$", re.I)
+_SPORE_RE = re.compile(
+    r"(?<![\d.])(\d{1,3}(?:\.\d+)?)(?:\s*[-–]\s*(\d{1,3}(?:\.\d+)?))?\s*[x×]\s*"
+    r"(\d{1,3}(?:\.\d+)?)(?:\s*[-–]\s*(\d{1,3}(?:\.\d+)?))?(?![\d.])", re.I)
+# A leading collection number: letters and digits, no spaces ("TJB7874",
+# "DLL9526", "02bwml22023"), but not a provisional code ("CA04") or a word.
+_LEADING_VOUCHER_RE = re.compile(r"^(?=[A-Za-z0-9._-]*\d)(?=[A-Za-z0-9._-]*[A-Za-z])[A-Za-z0-9._-]{4,30}$")
+_PROVISIONAL_CODE_RE = re.compile(r"^[A-Z]{2,4}\d{1,3}$")
+_REFSEQ_RE = re.compile(r"^[A-Z]{2}_\d{5,9}(?:\.\d+)?$")  # NR_175636: not a collection
+_OTU_RE = re.compile(r"^OTU\d{1,9}$")
+
+
+def _range_text(low: str, high: Optional[str]) -> str:
+    return f"{low}–{high}" if high else low
+
+
+def parse_curated_label(text: str) -> Tuple[str, List[Dict[str, str]], List[Dict[str, str]]]:
+    """``(name, rows, links)`` read from a curator's free-text label."""
+    rows: List[Dict[str, str]] = []
+    links: List[Dict[str, str]] = []
+    notes: List[str] = []
+    remaining = " ".join(str(text or "").split())
+
+    tokens = remaining.split(" ", 1)
+    first, rest = tokens[0], (tokens[1] if len(tokens) > 1 else "")
+    if _UNITE_LINKABLE_RE.match(first) or re.match(r"^UDB\d{5,10}$", first):
+        rows.append({"kind": "id", "text": f"UNITE sequence {first}"})
+        if _UNITE_LINKABLE_RE.match(first):
+            links.append({"text": "Open sequence on UNITE ↗",
+                          "url": f"https://unite.ut.ee/bl_forw.php?nimi={first}"})
+        remaining = rest
+    elif _OTU_RE.match(first):
+        rows.append({"kind": "id", "text": f"Environmental sequence cluster {first}"})
+        remaining = rest
+    elif rest and _LEADING_VOUCHER_RE.match(first) and not _PROVISIONAL_CODE_RE.match(first) \
+            and not _REFSEQ_RE.match(first):
+        voucher_row = {"kind": "voucher", "text": f"Collection {first}"}
+        rows.append(voucher_row)
+        remaining = rest
+        # "(as 9256)" straight after the number: it was filed under another number.
+        filed = re.match(r"^\(as\s+(\d[\w-]*)\)\s*", remaining, re.I)
+        if filed:
+            voucher_row["detail"] = f"filed as {filed.group(1)}"
+            remaining = remaining[filed.end():]
+
+    def take_paren(match: "re.Match") -> str:
+        inner = match.group(1).strip()
+        as_match = _AS_RE.match(inner)
+        if as_match:
+            value = as_match.group(1).strip()
+            if re.match(r"^\d[\w-]*$", value):
+                notes.append(f"as {value}")
+            else:
+                rows.append({"kind": "original", "text": f"Originally identified as {value}"})
+            return " "
+        via = _VIA_RE.match(inner)
+        if via:
+            rows.append({"kind": "person", "text": f"Collected by {via.group(1).strip()}",
+                         "detail": f"passed on by {via.group(2).strip()}"})
+            return " "
+        spore = _SPORE_RE.search(inner)
+        if spore:
+            size = (f"{_range_text(spore.group(1), spore.group(2))} × "
+                    f"{_range_text(spore.group(3), spore.group(4))} µm")
+            extra = " ".join((inner[:spore.start()] + " " + inner[spore.end():]).split())
+            rows.append({"kind": "spores", "text": f"Spores {size}", "detail": extra})
+            return " "
+        if inner.casefold() in ("outgroup", "out-group"):
+            rows.append({"kind": "note", "text": "Used as an outgroup"})
+            return " "
+        notes.append(inner)
+        return " "
+
+    remaining = _PAREN_RE.sub(take_paren, remaining)
+    # Bare spore measurements outside parentheses.
+    spore = _SPORE_RE.search(remaining)
+    if spore and not any(row["kind"] == "spores" for row in rows):
+        size = (f"{_range_text(spore.group(1), spore.group(2))} × "
+                f"{_range_text(spore.group(3), spore.group(4))} µm")
+        rows.append({"kind": "spores", "text": f"Spores {size}"})
+        remaining = remaining[:spore.start()] + " " + remaining[spore.end():]
+
+    words = remaining.split()
+    states = [word for word in words if word in US_STATES]
+    if len(set(states)) == 1:
+        rows.append({"kind": "place", "text": f"{US_STATES[states[0]]}, US"})
+        words = [word for word in words if word != states[0]]
+    name = " ".join(words).strip(" ,;")
+    for note in notes:
+        rows.append({"kind": "note", "text": note})
+    return name, rows, links
+
+
+def _decoded_df_record(label: str, metadata: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """What the tip's MycoMap df- id stands for (mycomap_df_service), or None.
+
+    A label merged from several records names several ids; the one its title
+    confirms wins.
+    """
+    from app.services.mycomap_df_service import DF_ID_RE, decode, find_df_ids
+
+    ids = find_df_ids(f"{metadata.get('mycomap_record_id') or ''} {label}")
+    if not ids:
+        return None
+    # The title is what follows the last id, without the "MycoMap#" / "|"
+    # around it or the BLAST figures a pasted hit list carries.
+    title = DF_ID_RE.split(label)[-1]
+    title = re.split(r"\|\s*Identity:", title)[0].strip(" |")
+    titles = [str(metadata.get("raw_fasta_header") or ""), title]
+    records = [record for record in (decode(df_id, titles) for df_id in ids[:5]) if record]
+    return next((record for record in records if record["match"] in ("title", "partial")),
+                records[0] if records else None)
+
+
+def _local_card(header: str, metadata: Dict[str, Any], blast_url: str = "",
+                parse_free_text: bool = False) -> Optional[Dict[str, Any]]:
+    """The dataset card for one MycoMap local hit, or None when it is not one."""
+    from app.services.mycomap_df_service import find_df_ids, header_words
+
+    dataset = _dataset_display_name(metadata.get("mycomap_dataset") or "")
+    # "types_local": a MycoMap sequence the Types BLAST added.
+    is_local = str(metadata.get("hit_source") or "") in ("local", "types_local")
+    clean_header, _ = _without_occurrence_suffix(header, metadata)
+    label = re.sub(r"^_R_", "", str(clean_header or "").lstrip(">").strip())
+    # Alan 12/24/26 - The record behind a "df-47-72-18129" id, so a tip that
+    # shows only the id, or a shortened name, still says what it is.
+    decoded = _decoded_df_record(label, metadata)
+    if not dataset and not is_local and not decoded:
+        return None
+    full_label = label
+    if decoded:
+        dataset = dataset or _dataset_display_name(decoded["dataset"])
+        if decoded["match"] in ("title", "partial", "row"):
+            first = decoded["header"].split()[0] if decoded["header"].split() else ""
+            # The header replaces the label when it is the fuller form of it: a
+            # BOLD/UNITE record, a curator's label, or a tip with only the id.
+            # One led by an accession may since have been renamed (see below).
+            if find_df_ids(label) and (
+                    decoded["match"] == "row" or _BOLD_HEADER_RE.match(first)
+                    or first.startswith("UDB") or not re.search(r"\d", first)
+                    or not metadata):  # pasted in, so never renamed by an import
+                label = decoded["header"]
+    kind = _dataset_kind(dataset, label)
+    card: Dict[str, Any] = {
+        "kind": kind,
+        "dataset": dataset,
+        "name": "",
+        "italic": False,
+        "rows": [],
+        "links": [],
+    }
+    rows: List[Dict[str, str]] = card["rows"]
+
+    def add_row(row_kind: str, text: Any, detail: Any = "") -> None:
+        text = _clip(text, 240)
+        if text:
+            rows.append({"kind": row_kind, "text": text, "detail": _clip(detail, 120)})
+
+    if kind == "bold" and _BOLD_HEADER_RE.match(label):
+        parts = [part.strip() for part in label.split("|")]
+        parts += [""] * (7 - len(parts))
+        process_id, name, collectors, date, country, region, marker = parts[:7]
+        card["name"] = _clip(name.replace("_", " "), 160)
+        card["italic"] = True
+        if collectors:
+            add_row("person", f"Collected by {collectors}", date)
+        elif date:
+            add_row("date", date)
+        add_row("place", ", ".join(part for part in (region, country) if part))
+        add_row("marker", f"Marker: {marker}" if marker else "")
+        add_row("id", f"BOLD process ID {process_id}")
+        card["links"].append({"text": "Open on BOLD ↗",
+                              "url": f"https://portal.boldsystems.org/record/{process_id}"})
+    elif kind == "unite" and (_UNITE_PIPE_RE.match(label) or _UNITE_SPACE_RE.match(label)):
+        pipe = _UNITE_PIPE_RE.match(label)
+        if pipe:
+            udb, name, sh = pipe.group(1), pipe.group(2), pipe.group(3)
+        else:
+            space = _UNITE_SPACE_RE.match(label)
+            udb, name, sh = space.group(1), space.group(2) or "", ""
+        card["name"] = _clip(name.replace("_", " "), 160)
+        card["italic"] = bool(card["name"])
+        add_row("id", f"UNITE sequence {udb}")
+        if sh:
+            add_row("cluster", f"Species hypothesis {sh}")
+            card["links"].append({"text": f"Open {sh} on UNITE ↗",
+                                  "url": f"https://unite.ut.ee/bl_forw_sh.php?sh_name={sh}"})
+        if _UNITE_LINKABLE_RE.match(udb):
+            card["links"].append({"text": "Open sequence on UNITE ↗",
+                                  "url": f"https://unite.ut.ee/bl_forw.php?nimi={udb}"})
+    else:
+        # A curator's label or a MycoMap sequence title, minus a leading
+        # "MycoMap#df-..." id, which is shown as the record id.
+        text = _MYCOMAP_DF_PREFIX_RE.sub("", label)
+        # The import relabels a curator header from MycoMap's table ("MycoMap#df-
+        # ... Stereum hirsutum"), dropping its notes; since 2026-12-23 it keeps
+        # the header as sent, which is what the curator wrote. Only a header
+        # that leads with a word (the import's own test for a curator header):
+        # one that leads with an accession may since have been renamed to
+        # MycoMap's name, and its raw form would bring GenBank's back.
+        raw_header = re.sub(r"^_R_", "", str(metadata.get("raw_fasta_header") or "").strip())
+        raw_first = raw_header.split()[0] if raw_header.split() else ""
+        if is_local and raw_first and not re.search(r"\d", raw_first):
+            text = raw_header
+        if parse_free_text and kind == "dataset":
+            name, parsed_rows, links = parse_curated_label(text)
+            card["name"] = _clip(name, 200)
+            for parsed in parsed_rows:
+                add_row(parsed["kind"], parsed["text"], parsed.get("detail", ""))
+            card["links"].extend(links)
+            card["parsed"] = bool(parsed_rows)
+        else:
+            card["name"] = _clip(text, 200)
+        ric = _RIC_RE.search(label)
+        if ric:
+            add_row("reads", f"{int(ric.group(1)):,} reads in the consensus (RiC)")
+        location = _clip(metadata.get("location"), 160)
+        add_row("place", location)
+
+    type_text = _clip(metadata.get("mycomap_type_material")
+                      or metadata.get("mycomap_type_status"), 200)
+    if type_text:
+        add_row("type", f"Type specimen: {type_text}")
+    about = DATASET_ABOUT.get(dataset)
+    if about:
+        card["about"] = about
+    if decoded:
+        if decoded["match"] == "uncertain":
+            # Old BLASTs counted rows from 1, and there is no title to tell.
+            card["name"] = ""
+            card["italic"] = False
+            rows.clear()
+            card["links"].clear()
+            card.pop("parsed", None)
+            add_row("note", f"Probably: {decoded['header']}", "by row number only")
+            if decoded["previous"]:
+                add_row("note", f"Or: {decoded['previous']}", "if the BLAST ran Aug 2023 – Nov 2024")
+        elif not header_words(decoded["header"]) <= header_words(full_label):
+            add_row("note", f"Label in the dataset: {decoded['header']}",
+                    "differs from this tip's label" if decoded["match"] == "mismatch" else "")
+    record_id = _clip(metadata.get("mycomap_record_id") or (decoded or {}).get("df_id"), 100)
+    if record_id:
+        # Not a permanent id: it names one row of one uploaded version of the
+        # dataset (df-<file>-<version>-<row>, per MycoMap 2026-12-23).
+        uploaded = (decoded or {}).get("uploaded")
+        add_row("id", f"MycoMap row {record_id}",
+                f"dataset version of {uploaded}" if uploaded else "this dataset version")
+    sequence_id = str(metadata.get("mycomap_sequence_id") or "").strip()
+    if sequence_id.isdigit():
+        card["links"].append({"text": "Open on MycoMap ↗",
+                              "url": f"https://mycomap.org/sequences/{sequence_id}"})
+
+    identity = _percent(metadata.get("identity"))
+    if identity is not None:
+        cover = _percent(metadata.get("query_cover"))
+        detail = f"{cover:g}% query cover" if cover is not None else ""
+        add_row("blast", f"{identity:g}% identity to the BLAST query", detail)
+    if blast_url:
+        card["links"].append({"text": "MycoMap BLAST results ↗", "url": blast_url})
+    return card
+
+
+def local_cards_for_job(job_dir: Path, sequence_metadata: Any = None,
+                        names: Optional[Dict[str, List[str]]] = None,
+                        blast_url: Any = "") -> Dict[str, Dict[str, Any]]:
+    """``{header: card}`` for MycoMap local hits, keyed like ``names``.
+
+    A tip that already names an iNat/MO/GenBank record gets a dataset card
+    only when a dataset is named (its curated label is information the
+    external record lacks); a plain MycoMap sequence copy does not.
+    """
+    from app.services.mycomap_df_service import find_df_ids
+    from app.services.type_specimen_service import job_headers
+
+    url = str(blast_url or "").strip()
+    url = url if _BLAST_URL_RE.match(url) else ""
+    metadata_by_name: Dict[str, Dict[str, Any]] = {}
+    items = [item for item in sequence_metadata or [] if isinstance(item, dict)]
+    for key in ("fasta_header", "name", "display_label"):
+        for item in items:
+            name = str(item.get(key) or "").strip()
+            if name:
+                metadata_by_name.setdefault(name, item)
+    try:
+        headers = list(job_headers(job_dir))
+    except OSError:
+        return {}
+    # A MycoMap.org record ("mm:") is not an external one: such a tip keeps the
+    # card built from the job, which has its BLAST figures.
+    names = {header: external for header, refs in (names or {}).items()
+             if (external := [ref for ref in refs if not str(ref).startswith("mm:")])}
+    cards: Dict[str, Dict[str, Any]] = {}
+    for header in headers:
+        if len(cards) >= MAX_LOCAL_CARDS_PER_JOB:
+            break
+        metadata = metadata_by_name.get(header)
+        if not metadata:
+            # A pasted or uploaded sequence whose label still carries a df- id.
+            if not find_df_ids(header):
+                continue
+            metadata = {}
+        if names.get(header) and not metadata.get("mycomap_dataset"):
+            continue
+        # Free text is interpreted only when nothing better describes the tip.
+        card = _local_card(header, metadata, url, parse_free_text=not names.get(header))
+        if card:
+            cards[header] = card
+    return cards
 
 
 def job_refs(names: Dict[str, List[str]]) -> List[str]:
@@ -282,7 +720,7 @@ def _empty_card(ref: str, source: str) -> Dict[str, Any]:
 def _not_found_card(ref: str) -> Dict[str, Any]:
     source = ref.split(":", 1)[0]
     card = _empty_card(ref, {"inat": "inaturalist", "mo": "mushroomobserver",
-                             "gb": "genbank"}.get(source, source))
+                             "gb": "genbank", "mm": "mycomap"}.get(source, source))
     card["status"] = "not_found"
     return card
 
@@ -406,6 +844,99 @@ def mo_card(observation: Dict[str, Any]) -> Optional[Dict[str, Any]]:
             "license": _clip(image.get("license"), 80),
         }
     return card
+
+
+def mycomap_card(item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Normalise one MycoMap.org sequence record (``mycomap/sequences/batch``).
+
+    Carries the record's DNA as ``sequence``, which check_mycomap_cards()
+    compares with the tip's and removes before a card leaves the server.
+    """
+    from app.services.mycomap_org_service import ORG_SITE
+
+    ident = str(item.get("id") or "")
+    if not ident.isdigit():
+        return None
+    card = _empty_card(f"mm:{int(ident)}", "mycomap")
+    card["url"] = f"{ORG_SITE}/sequences/{ident}"
+    card["name"] = _clip(item.get("scientificName"), 160)
+    title = re.sub(rf"\s+-\s+{ident}\s*$", "", str(item.get("title") or ""))
+    card["title"] = _clip(title, 200)
+    card["person"] = _clip(item.get("owner"), 120)
+    card["person_role"] = "uploader"
+    card["date"] = _clip(item.get("date"), 40)[:10]
+    location = item.get("location") or ""
+    if isinstance(location, str) and location.startswith("{"):
+        try:
+            location = json.loads(location)
+        except ValueError:
+            location = ""
+    card["place"] = _clip(location.get("name") if isinstance(location, dict) else location, 200)
+    card["projects"] = [_clip(project.get("name"), 80) for project in item.get("projects") or []
+                        if isinstance(project, dict) and project.get("name")][:6]
+    try:
+        card["reads"] = max(0, int(item.get("ric") or 0))
+    except (TypeError, ValueError):
+        card["reads"] = 0
+    card["type_material"] = _clip(item.get("typeStatus"), 200)
+    card["links"] = []
+    for field, text, url in (
+            ("inatObservationId", "iNaturalist #{}", "https://www.inaturalist.org/observations/{}"),
+            ("moObservationId", "Mushroom Observer #{}", "https://mushroomobserver.org/{}")):
+        number = str(item.get(field) or "")
+        if number.isdigit():
+            card["links"].append({"text": text.format(number), "url": url.format(number)})
+    card["sequence"] = str(item.get("sequence") or "")[:20000]
+    return card
+
+
+def check_mycomap_cards(job_dir: Path, names: Dict[str, List[str]],
+                        records: Dict[str, Dict[str, Any]]) -> Dict[str, List[str]]:
+    """Keep a MycoMap.org card only when its DNA is the tip's; edits ``records``.
+
+    The number alone proves nothing: a label can be typed by anyone, and
+    MycoMap.com's own record ids are a different series (see
+    _labelled_record_url() in mycomap_sequence_link_service.py). Records whose
+    ids were merged into one label stand or fall together.
+
+    Two tips can name one record while only one of them has its DNA. The card
+    stays for that one, and the answer, ``{header: [refs]}``, lists the tips it
+    must not be shown for.
+    """
+    from app.services.artifact_storage import artifact_exists, open_artifact
+    from app.services.fasta_utils import parse_fasta_records
+    from app.services.mycomap_sequence_link_service import _normalize_dna, _sequence_orientations
+
+    wanted = {header: refs for header, refs in names.items()
+              if any(ref.startswith("mm:") and records.get(ref, {}).get("status") == "ok"
+                     for ref in refs)}
+    if not wanted:
+        return {}
+    tips: Dict[str, str] = {}
+    path = Path(job_dir) / "input" / "input_raw.fasta"
+    if artifact_exists(path):
+        with open_artifact(path, "rt", encoding="utf-8", errors="replace") as handle:
+            tips = {header.strip(): sequence for header, sequence in parse_fasta_records(handle.read())}
+    matched = set()
+    different: Dict[str, List[str]] = {}
+    for header, refs in wanted.items():
+        orientations = [dna for dna in _sequence_orientations(tips.get(header)) if len(dna) >= 100]
+        for ref in refs:
+            record_dna = _normalize_dna(records.get(ref, {}).get("sequence"))
+            # Either may be a trimmed copy of the other.
+            if len(record_dna) >= 100 and any(
+                    dna in record_dna or record_dna in dna for dna in orientations):
+                matched.update(refs)
+                break
+        else:
+            different[header] = [ref for ref in refs if ref.startswith("mm:")]
+    for ref in {ref for refs in wanted.values() for ref in refs if ref in records}:
+        card = records[ref]
+        if card.get("status") == "ok" and ref not in matched:
+            records[ref] = {**_empty_card(ref, "mycomap"), "status": "different_dna"}
+        else:
+            records[ref] = {key: value for key, value in card.items() if key != "sequence"}
+    return different
 
 
 def _format_authors(authors: List[str]) -> str:
@@ -594,6 +1125,23 @@ def fetch_inat(ids: List[int], deadline: float):
     return cards, attempted, failed
 
 
+# Mushroom Observer's wording when an id in the request does not exist:
+# "Observation #169622892 does not exist, or someone has deleted it."
+_MO_MISSING_OBSERVATION_RE = re.compile(r"Observation #(\d+) does not exist")
+
+
+def _mo_missing_id(exc: Exception, batch: List[int]) -> Optional[int]:
+    """The id in ``batch`` that Mushroom Observer said does not exist, if any."""
+    match = _MO_MISSING_OBSERVATION_RE.search(str(exc))
+    if not match:
+        return None
+    try:
+        missing = int(match.group(1))
+    except ValueError:
+        return None
+    return missing if missing in batch else None
+
+
 def fetch_mo(ids: List[int], deadline: float):
     from app.services.mushroom_observer_service import MushroomObserverError, _api_request
 
@@ -607,28 +1155,64 @@ def fetch_mo(ids: List[int], deadline: float):
             time.sleep(MO_BATCH_DELAY)
         if _remaining(deadline) < MO_MIN_BUDGET_SECONDS:
             break
-        batch = ids[start:start + MO_BATCH_SIZE]
-        attempted.extend(batch)
-        try:
-            # The socket timeout is the poll's remaining budget, not
-            # _api_request's 30 s default, so a slow answer cannot hold the
-            # Gunicorn slot past REQUEST_BUDGET_SECONDS.
-            payload = _api_request("observations", params={
-                "id": ",".join(str(i) for i in batch), "detail": "high", "format": "json",
-            }, timeout=max(1.0, _remaining(deadline)))
-        except Exception as exc:  # MushroomObserverError, or anything it let through
-            logger.warning("event=tip_records.mo_failed ids=%d error=%s", len(batch),
-                           _clip(str(exc) if isinstance(exc, MushroomObserverError)
-                                 else type(exc).__name__, 200))
-            failed.extend(batch)
+        batch = list(ids[start:start + MO_BATCH_SIZE])
+        # Alan 12/20/26 - Mushroom Observer answers a fatal error for the WHOLE
+        # request when one id in it does not exist, so one bad reference (a
+        # label reading "Mushroom Observer #169622892", really an iNaturalist
+        # number) kept every other observation in its batch from ever getting
+        # a card, and the same failing batch was re-asked on every view (39
+        # times across 12 jobs in five days; job dwu0's 551937 was never
+        # fetched). The missing id is now set aside -- it stays in `attempted`,
+        # so the caller caches it as not found for a day -- and the rest of the
+        # batch is asked again. Ids left unasked when the budget runs out are
+        # not reported as attempted: they stay pending for the next poll, not
+        # cached as absent.
+        payload = None
+        source_failed = False
+        while batch:
+            try:
+                # The socket timeout is the poll's remaining budget, not
+                # _api_request's 30 s default, so a slow answer cannot hold the
+                # Gunicorn slot past REQUEST_BUDGET_SECONDS.
+                payload = _api_request("observations", params={
+                    "id": ",".join(str(i) for i in batch), "detail": "high", "format": "json",
+                }, timeout=max(1.0, _remaining(deadline)))
+                break
+            except Exception as exc:  # MushroomObserverError, or anything it let through
+                missing = _mo_missing_id(exc, batch)
+                if missing is None:
+                    logger.warning("event=tip_records.mo_failed ids=%d error=%s", len(batch),
+                                   _clip(str(exc) if isinstance(exc, MushroomObserverError)
+                                         else type(exc).__name__, 200))
+                    attempted.extend(batch)
+                    failed.extend(batch)
+                    source_failed = True
+                    break
+                logger.info("event=tip_records.mo_not_found id=%d batch=%d", missing, len(batch))
+                attempted.append(missing)
+                batch.remove(missing)
+                if not batch:
+                    break
+                if _remaining(deadline) < MO_BATCH_DELAY + MO_MIN_BUDGET_SECONDS:
+                    # No budget to ask for the rest now; they stay pending.
+                    batch = []
+                    source_failed = True
+                    break
+                time.sleep(MO_BATCH_DELAY)
+        if source_failed:
             # As for iNaturalist: the rest stay pending rather than each being
             # asked of a source that just failed.
             break
+        if payload is None:
+            # Every id in this batch was reported missing; nothing to parse.
+            continue
         results = payload.get("results") if isinstance(payload, dict) else None
         if not isinstance(results, list):
             logger.warning("event=tip_records.mo_failed ids=%d error=no_results_array", len(batch))
+            attempted.extend(batch)
             failed.extend(batch)
             break
+        attempted.extend(batch)
         for observation in results:
             card = mo_card(observation) if isinstance(observation, dict) else None
             if card:
@@ -650,6 +1234,34 @@ def fetch_genbank(accessions: List[str], deadline: float):
         return _fetch_genbank_within_budget(accessions, deadline)
     finally:
         _request_deadline.reset(token)
+
+
+def fetch_mycomap(ids: List[int], deadline: float):
+    from app.services import mycomap_org_service
+
+    cards: Dict[str, Dict[str, Any]] = {}
+    attempted: List[int] = []
+    failed: List[int] = []
+    for start in range(0, len(ids), MYCOMAP_BATCH_SIZE):
+        if _remaining(deadline) < MYCOMAP_MIN_BUDGET_SECONDS:
+            break
+        batch = ids[start:start + MYCOMAP_BATCH_SIZE]
+        attempted.extend(batch)
+        try:
+            payload = mycomap_org_service._json(
+                f"mycomap/sequences/batch?ids={','.join(map(str, batch))}", deadline=deadline)
+            rows = payload.get("sequences")
+            if not isinstance(rows, list):
+                raise mycomap_org_service.OrgResultError("no sequences array")
+        except mycomap_org_service.OrgResultError as exc:
+            logger.warning("event=tip_records.mycomap_failed ids=%d error=%s", len(batch), exc)
+            failed.extend(batch)
+            break
+        for item in rows:
+            card = mycomap_card(item) if isinstance(item, dict) else None
+            if card:
+                cards[card["ref"]] = card
+    return cards, attempted, failed
 
 
 def _fetch_genbank_within_budget(accessions: List[str], deadline: float):
@@ -830,7 +1442,7 @@ def resolve_tip_records(job_id: str, refs: Iterable[str],
 
     pending: List[str] = []
     unavailable: List[str] = []
-    fetched = {"inat": 0, "mo": 0, "gb": 0}
+    fetched = {"inat": 0, "mo": 0, "gb": 0, "mm": 0}
     if stale:
         lock = _acquire_job_lock(job_id)
         if lock is False:
@@ -844,7 +1456,7 @@ def resolve_tip_records(job_id: str, refs: Iterable[str],
                 for ref in stale:
                     if ref in backoff and _drop_stale_negative(records, ref):
                         unavailable.append(ref)
-                by_source: Dict[str, List[str]] = {"inat": [], "mo": [], "gb": []}
+                by_source: Dict[str, List[str]] = {"inat": [], "mo": [], "gb": [], "mm": []}
                 for ref in stale:
                     if ref in backoff:
                         continue
@@ -852,6 +1464,7 @@ def resolve_tip_records(job_id: str, refs: Iterable[str],
                     by_source[source].append(ident)
                 plan = (
                     ("inat", fetch_inat, [int(i) for i in by_source["inat"]]),
+                    ("mm", fetch_mycomap, [int(i) for i in by_source["mm"]]),
                     ("gb", fetch_genbank, by_source["gb"]),
                     ("mo", fetch_mo, [int(i) for i in by_source["mo"]]),
                 )
@@ -890,9 +1503,9 @@ def resolve_tip_records(job_id: str, refs: Iterable[str],
     elapsed_ms = int((time.monotonic() - started) * 1000)
     if stale:
         logger.info(
-            "event=tip_records.fetched job=%s refs=%d cached=%d inat=%d mo=%d genbank=%d "
+            "event=tip_records.fetched job=%s refs=%d cached=%d inat=%d mo=%d genbank=%d mycomap=%d "
             "pending=%d unavailable=%d elapsed_ms=%d",
-            job_id, len(wanted), cached, fetched["inat"], fetched["mo"], fetched["gb"],
+            job_id, len(wanted), cached, fetched["inat"], fetched["mo"], fetched["gb"], fetched["mm"],
             len(pending), len(unavailable), elapsed_ms,
         )
     return {

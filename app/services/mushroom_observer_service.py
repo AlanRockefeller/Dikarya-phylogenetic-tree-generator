@@ -619,6 +619,7 @@ def _mycomap_title(observation_id: int, sequence_id: int, sequence: str) -> str:
 
 
 def create_tree_job(raw_input: str, sequence_id: Any, *, user=None,
+                    include_types: bool = True,
                     rebuild_ncbi_blast: bool = False,
                     mycomap_local_limit=None, mycomap_ncbi_limit=None,
                     public_base_url: Optional[str] = None,
@@ -647,11 +648,14 @@ def create_tree_job(raw_input: str, sequence_id: Any, *, user=None,
         "observation_id": observation_id,
         "sequence_id": candidate["id"],
         "sequence": candidate["sequence"],
+        # Lets the build recognise the sequence's own GenBank record.
+        "accession": candidate.get("accession") or "",
         "locus": candidate["locus"],
         "consensus_name": observation.get("consensus_name") or "",
         "location": observation.get("location") or "",
         "include_ncbi": True,
         "include_local": True,
+        "include_types": bool(include_types),
         "rebuild_ncbi_blast": bool(rebuild_ncbi_blast),
         "mycomap_blast_url": candidate.get("mycomap_blast_url") or "",
         "mycomap_local_limit": local_limit,
@@ -785,7 +789,9 @@ def _ensure_source_sequence(sequences: List[Dict[str, Any]], preparation: Dict[s
         extract_mycomap_observation_references,
         mycomap_sequence_difference_count,
     )
-    from app.services.sequence_dedup_service import record_provenance
+    from app.services.sequence_dedup_service import (
+        record_is_linked_to_observation, record_provenance,
+    )
 
     wanted = re.sub(r"[^ACGTNRYSWKMBDHV]", "", str(preparation.get("sequence") or "").upper())
     observation_id = int(preparation["observation_id"])
@@ -822,7 +828,11 @@ def _ensure_source_sequence(sequences: List[Dict[str, Any]], preparation: Dict[s
         )
         if selected is None:
             selected = next(
-                (item for item in exact if not names_other_observation(item)),
+                (item for item in exact if not names_other_observation(item)
+                 and (str(item.get("observation_id") or "").strip() == str(observation_id)
+                      or record_is_linked_to_observation(
+                          str(item.get("name") or ""), item,
+                          [preparation.get("accession") or ""]))),
                 None,
             )
     if selected is not None:
@@ -879,11 +889,85 @@ def _ensure_source_sequence(sequences: List[Dict[str, Any]], preparation: Dict[s
     return name, None
 
 
+# Alan 12/24/26 - Job uxli: the notes of a Panaeolus sequence held the link of a
+# Hygrocybe BLAST, and the tree was built from 136 Hygrocybe records. The best
+# record must share this fraction of the sequence's 8-mers outside 5.8S. Of 250
+# one-click jobs one scored lower against its own hits (0.14); uxli scored 0.13.
+# A false alarm only costs a new BLAST of the same sequence.
+NOTES_BLAST_MIN_SHARED_KMERS = 0.20
+
+
+def _notes_blast_mismatch_score(sequence: str,
+                                records: List[Dict[str, Any]]) -> Optional[float]:
+    """Best similarity score when no record resembles ``sequence``, else None."""
+    from app.services.type_hit_selection import shared_spacer_kmer_fraction
+
+    best = None
+    for record in records:
+        score = shared_spacer_kmer_fraction(sequence, record.get("sequence") or "")
+        if score is None:
+            continue
+        if score >= NOTES_BLAST_MIN_SHARED_KMERS:
+            return None
+        best = score if best is None else max(best, score)
+    return best
+
+
 def prepare_tree_job(preparation: Dict[str, Any], *, defer_after_ncbi_rerun: bool = False,
                      skip_mycomap_refresh: bool = False,
                      mycomap_rerun_details: Optional[Dict[str, Any]] = None,
                      progress=None
                      ) -> Dict[str, Any]:
+    """Prepare the tree, replacing a notes BLAST link that is not this sequence's.
+
+    The rejected link travels in the rerun details, which the worker hands back
+    on every resumed pass, so a wait for the new BLAST never returns to it.
+    """
+    rejected_url = str((mycomap_rerun_details or {}).get("rejected_notes_url") or "")
+    if rejected_url:
+        preparation = {**preparation, "mycomap_blast_url": ""}
+    prepared = _prepare_tree_job(
+        preparation,
+        defer_after_ncbi_rerun=defer_after_ncbi_rerun,
+        skip_mycomap_refresh=skip_mycomap_refresh,
+        mycomap_rerun_details=mycomap_rerun_details,
+        progress=progress,
+    )
+    if prepared.get("status") == "notes_blast_rejected":
+        rejected_url = prepared["mycomap_blast_url"]
+        if progress:
+            progress(
+                "The MycoMap BLAST linked in this sequence's Mushroom Observer notes "
+                "is for a different sequence. Using a BLAST of this sequence instead..."
+            )
+        # A fresh start: this pass may itself be a resumed one, but the
+        # replacement BLAST has not been looked up, created or waited for yet.
+        prepared = _prepare_tree_job(
+            {**preparation, "mycomap_blast_url": ""},
+            defer_after_ncbi_rerun=True,
+            progress=progress,
+        )
+    if rejected_url:
+        if prepared.get("status") == "waiting_for_ncbi":
+            # Not added to these details' warnings: the worker publishes those
+            # again on every poll.
+            prepared["mycomap_rerun_details"]["rejected_notes_url"] = rejected_url
+        else:
+            metrics = prepared["metrics"]
+            metrics["mycomap_rejected_notes_url"] = rejected_url
+            metrics["mycomap_refresh_warnings"] = [
+                f"The MycoMap BLAST linked in this sequence's Mushroom Observer notes "
+                f"({rejected_url}) is for a different sequence, so it was not used. "
+                "Please correct the link on Mushroom Observer."
+            ] + list(metrics.get("mycomap_refresh_warnings") or [])
+    return prepared
+
+
+def _prepare_tree_job(preparation: Dict[str, Any], *, defer_after_ncbi_rerun: bool = False,
+                      skip_mycomap_refresh: bool = False,
+                      mycomap_rerun_details: Optional[Dict[str, Any]] = None,
+                      progress=None
+                      ) -> Dict[str, Any]:
     from app.api.routes import gather_mycomap_sequences_for_queue
     from app.services.inaturalist_tree_service import (
         DEFAULT_TREE_PARAMS,
@@ -1010,7 +1094,9 @@ def prepare_tree_job(preparation: Dict[str, Any], *, defer_after_ncbi_rerun: boo
                 "status": "waiting_for_ncbi",
                 "notes": _job_title(observation_id, preparation.get("consensus_name")),
                 "mycomap_blast_url": str(details.get("created_mycomap_url") or ""),
-                "mycomap_rerun_details": details,
+                "mycomap_rerun_details": _record_creation_queue_position(
+                    details, created.get("pending_creation")
+                ),
             }
         if not found:
             details, expired = advance_mycomap_creation_discovery(details)
@@ -1107,7 +1193,7 @@ def prepare_tree_job(preparation: Dict[str, Any], *, defer_after_ncbi_rerun: boo
                 "notes": _job_title(observation_id, preparation.get("consensus_name")),
                 "mycomap_blast_url": mycomap_url,
                 "mycomap_rerun_details": _record_creation_queue_position(
-                    details, pending_creation
+                    details, created.get("pending_creation") or pending_creation
                 ),
             }
 
@@ -1156,6 +1242,7 @@ def prepare_tree_job(preparation: Dict[str, Any], *, defer_after_ncbi_rerun: boo
         mycomap_url,
         include_ncbi=include_ncbi,
         include_local=bool(preparation.get("include_local", True)),
+        include_types=bool(preparation.get("include_types", True)),
     )
     if error is not None:
         body, status = error
@@ -1172,6 +1259,17 @@ def prepare_tree_job(preparation: Dict[str, Any], *, defer_after_ncbi_rerun: boo
             status=status if status in {400, 404, 422, 502} else 502,
         )
     sequences = (payload or {}).get("sequences") or []
+    if notes_mycomap_url and mycomap_url == notes_mycomap_url:
+        mismatch_score = _notes_blast_mismatch_score(sequence, sequences)
+        if mismatch_score is not None:
+            logger.warning(
+                "event=mycomap.notes_blast_rejected observation=mo:%s sequence=%s "
+                "url=%s records=%s best_shared_kmers=%.3f",
+                observation_id, sequence_id, notes_mycomap_url,
+                len(sequences), mismatch_score,
+            )
+            return {"status": "notes_blast_rejected",
+                    "mycomap_blast_url": notes_mycomap_url}
     if len(sequences) < 2:
         raise MushroomObserverError(
             "MycoMap returned fewer than 2 usable sequences; cannot build a tree.", status=422
@@ -1235,7 +1333,8 @@ def prepare_tree_job(preparation: Dict[str, Any], *, defer_after_ncbi_rerun: boo
         metrics["mo_added_its_name"] = added
     if matched:
         metrics["mo_matched_its_tip"] = matched
-    warnings = list(details.get("warnings") or [])
+    warnings = list(dict.fromkeys(
+        list(details.get("warnings") or []) + list((payload or {}).get("warnings") or [])))
     if warnings:
         metrics["mycomap_refresh_warnings"] = warnings
     return {"job_params": job_params, "metrics": metrics, "mycomap_blast_url": mycomap_url}

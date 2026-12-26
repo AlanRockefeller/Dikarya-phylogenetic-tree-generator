@@ -87,6 +87,29 @@ def test_hourly_limit_counts_reused_names_but_allows_noops(client):
     assert names.current_name("abcd") == current
 
 
+@pytest.mark.parametrize("method,body,before", [
+    ("delete", None, None), ("put", {"name": "first"}, "first")])
+def test_request_exempt_as_a_noop_never_changes_a_name_claimed_meanwhile(
+        client, monkeypatch, method, body, before):
+    if before:
+        names.claim("abcd", before, 1)
+    real, calls = names.current_name, []
+
+    def current_name(job_id):
+        # The first read is the limiter's; another request claims right after it.
+        found = real(job_id)
+        calls.append(found)
+        if len(calls) == 1:
+            names.claim("abcd", "claimed-meanwhile", 1)
+        return found
+
+    monkeypatch.setattr(names, "current_name", current_name)
+    response = getattr(client, method)("/api/job/abcd/custom-url", json=body)
+    assert (response.status_code, calls[0]) == (200, before)
+    assert response.json["name"] == "claimed-meanwhile"
+    assert real("abcd") == "claimed-meanwhile"
+
+
 def test_title_requires_an_explicit_value_to_clear(client):
     url = "/api/job/abcd/title"
     for body in ("", "{", "[]", "{}", "null", "false", '{"title":42}'):

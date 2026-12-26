@@ -2034,6 +2034,8 @@ _RUN_OUTCOME_KEYS = frozenset({
     "mcmc_generations_completed",
     "mcmc_stopped_at_stopval",
     "mrbayes_early_stop_continuation",
+    "mrbayes_model_selection",
+    "mrbayes_rate_fallback",
     "identical_sequences",
     "psrf_infinite",
     # Recorded only when that run computed or applied them: an IQ-TREE
@@ -2169,6 +2171,31 @@ def _alignment_shape(path: Path) -> Dict[str, Optional[int]]:
     return {"sequences": records, "columns": first_columns}
 
 
+def mrbayes_rate_fallback_note(metadata: Dict[str, Any]) -> Optional[str]:
+    """How a MrBayes run came to use +I+G after +G failed, or None.
+
+    The builder reruns once with +I+G when +G aborts on a NaN likelihood. Its
+    metadata still names ModelFinder as the selector, which chose the model that
+    failed and not the one that ran, so the selector must not be credited.
+    """
+    fallback = metadata.get("mrbayes_rate_fallback")
+    if not isinstance(fallback, dict) or not fallback.get("ran_model"):
+        return None
+    ran = fallback["ran_model"]
+    started = fallback.get("requested_model") or "the +G model"
+    selection = metadata.get("mrbayes_model_selection") or {}
+    if selection.get("fallback_model"):
+        origin = (f"ModelFinder could not choose a model "
+                  f"({selection.get('fallback_reason') or 'unknown reason'}), "
+                  f"so MrBayes started with {started}.")
+    elif metadata.get("model_selector"):
+        origin = f"{metadata['model_selector']} chose {started}."
+    else:
+        origin = f"Requested {started}."
+    return (f"{origin} MrBayes stopped on an invalid (NaN) likelihood under {started}, "
+            f"so it was rerun once with {ran}, the model this tree was built under.")
+
+
 def resolve_tree_generation_context(
     job_dir: Path, job_details: Optional[Dict[str, Any]] = None
 ) -> Dict[str, Any]:
@@ -2199,6 +2226,16 @@ def resolve_tree_generation_context(
         model_label = "Likelihood model"
         model_value = "GTR+CAT search; Gamma20 branch-length rescaling"
         requested_model = None
+    elif method == "mrbayes" and mrbayes_rate_fallback_note(metadata):
+        model_note = mrbayes_rate_fallback_note(metadata)
+    elif (metadata.get("mrbayes_model_selection") or {}).get("fallback_model"):
+        # A MrBayes job whose ModelFinder step failed still ran, under the
+        # fallback model; say so rather than implying ModelFinder chose it.
+        selection = metadata["mrbayes_model_selection"]
+        model_note = (
+            f"ModelFinder could not choose a model ({selection.get('fallback_reason') or 'unknown reason'}), "
+            f"so MrBayes ran {selection['fallback_model']}."
+        )
     elif fitted_model and requested_model and str(fitted_model) != str(requested_model):
         selector = metadata.get("model_selector")
         suffix = f" via {selector}" if selector else ""
@@ -2931,7 +2968,9 @@ def build_context(
         "substitution_model_requested": _requested_model_if_different(
             tree_metadata, job_details
         ),
-        "substitution_model_selector": tree_metadata.get("model_selector"),
+        "substitution_model_selector": (
+            mrbayes_rate_fallback_note(tree_metadata) or tree_metadata.get("model_selector")
+        ),
         # "fast" marks a deliberately limited search; the note says what that
         # does and does not mean for reading the tree.
         "tree_search": tree_metadata.get("search"),
@@ -3991,6 +4030,17 @@ def _call_claude_cli(
         raise
 
 
+# What Claude Code prints in `result` when the account it runs under cannot
+# sign in: an expired or revoked login, a missing one, a bad key. None of
+# these carries an api_error_status, so the text is the only evidence.
+_CLI_LOGIN_FAILURE_RE = re.compile(
+    r"failed to authenticate|claude auth login|claude setup-token|"
+    r"not logged in|please run /login|oauth token (?:has )?(?:expired|been revoked)|"
+    r"invalid api key|authentication_error",
+    re.IGNORECASE,
+)
+
+
 def _parse_cli_reply(
     completed, displayed_names: Optional[Set[str]] = None
 ) -> Dict[str, Any]:
@@ -4007,6 +4057,11 @@ def _parse_cli_reply(
     if isinstance(envelope, dict) and envelope.get("is_error"):
         status = envelope.get("api_error_status")
         result = envelope.get("result")
+        result_text = result if isinstance(result, str) else ""
+        # A login the CLI can no longer use arrives with no HTTP status at all
+        # (api_error_status null), so it is recognised by its text as well.
+        login_failure = status in (401, 403) or bool(
+            _CLI_LOGIN_FAILURE_RE.search(result_text))
         # Alan 8/24/26 - A 429 is expected operation, not a defect: the branch
         # below turns it into a user-facing Retry-After and the viewer retries.
         # Logging it at ERROR put it in errors.log and in the log digest's
@@ -4023,9 +4078,19 @@ def _parse_cli_reply(
                 json.dumps(result, ensure_ascii=False),
             )
         else:
+            # Alan 12/20/26 - Log what the CLI said. On 2026-12-19 the `tree`
+            # account's Claude login expired and every review failed with
+            # status=None terminal_reason=api_error for hours; the reason
+            # ("Failed to authenticate: this login reached its time limit...")
+            # was only in the archived reply. login_failure=true marks the
+            # case nobody but the site owner can fix.
+            from app.services.log_context import sanitize_log_text
             logger.error(
-                "event=claude_review.cli_error subtype=%s status=%s terminal_reason=%s",
+                "event=claude_review.cli_error subtype=%s status=%s terminal_reason=%s "
+                "login_failure=%s provider_message=%s",
                 envelope.get("subtype"), status, envelope.get("terminal_reason"),
+                str(login_failure).lower(),
+                json.dumps(sanitize_log_text(result_text, 600), ensure_ascii=False),
             )
         if status == 429:
             reset_match = re.search(
@@ -4060,9 +4125,16 @@ def _parse_cli_reply(
                 "Claude is rate limiting reviews right now. Try again shortly.",
                 60,
             )
-        if status in (401, 403):
+        if login_failure:
+            # 503, not 502: nothing was reviewed or billed, a retry cannot
+            # succeed until the server's login is renewed, and the viewer does
+            # not re-ask on a 503 that carries no Retry-After. "Claude could
+            # not complete the review" invited eleven retries on one tree.
             raise TreeAnalysisUnavailable(
-                "Claude review is not configured correctly on this server."
+                "Claude review is unavailable right now: this server's Claude "
+                "sign-in has expired or is not set up correctly, and the site "
+                "administrator has to renew it. Trying again will not help "
+                "until then."
             )
         raise TreeAnalysisUpstreamError("Claude could not complete the review.")
 

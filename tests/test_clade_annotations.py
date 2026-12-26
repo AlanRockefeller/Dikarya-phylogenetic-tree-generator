@@ -1690,6 +1690,218 @@ class AnnotationRenderDecisionTests(_RenderHarnessMixin, unittest.TestCase):
         for side_tip in ("X", "Y", "Z"):
             self.assertNotIn(order.index(side_tip), unresolved_indices)
 
+    def test_polytomy_orders_children_by_ascending_nearest_tip_distance_5v11_shape(self):
+        # Job 5v11 regression: in Stropharia ambigua (97.1/96), a short-branch
+        # singleton (iNat196951166, 0.001478) sat after a divergent 2-tip
+        # subclade (93.1/95, stem 0.007158 + nearest tip 0.002898 = 0.010057).
+        # Ordering contracted polytomy children by ascending nearestTipDistance
+        # keeps all zero-length tips first in original source order, then both
+        # 1-SNP singletons, then the divergent subclade.
+        tree = {
+            "children": [
+                {"children": [
+                    {"children": [
+                        {"children": [
+                            {"children": [
+                                {"id": "Z1", "length": 0.0},
+                                {"id": "Z2", "length": 0.0},
+                            ], "length": 1e-6},
+                            {"children": [
+                                {"children": [
+                                    {"id": "Z3", "length": 1e-6},
+                                    {"id": "iNat250701522", "length": 0.001477},
+                                ], "length": 2.7e-6},
+                                {"children": [
+                                    {"id": "iNat182059099", "length": 0.002898},
+                                    {"id": "iNat14903862", "length": 0.007335},
+                                ], "length": 0.007158},
+                            ], "length": 1e-6},
+                        ], "length": 1e-6},
+                        {"id": "iNat196951166", "length": 0.001478},
+                    ], "length": 1e-6},
+                    {"id": "Z4", "length": 0.0},
+                ], "length": 0.0167},
+                {"id": "outgroup", "length": 0.1},
+            ]
+        }
+        out = self._resolve(
+            [_annotation("divergent", members=["iNat182059099", "iNat14903862"])],
+            tree=tree,
+            tip_order=[
+                "Z1", "Z2", "Z3", "iNat250701522",
+                "iNat182059099", "iNat14903862", "iNat196951166", "Z4", "outgroup",
+            ],
+            auto_group=True,
+        )
+        self.assertEqual(
+            out["groupedTipOrder"],
+            [
+                "Z1", "Z2", "Z3", "Z4",
+                "iNat250701522", "iNat196951166",
+                "iNat182059099", "iNat14903862",
+                "outgroup",
+            ],
+        )
+        # Topology and clade membership are untouched (display order only).
+        self.assertTrue(out["validity"]["divergent"]["valid"])
+
+    def test_polytomy_places_zero_tips_before_nearest_clade_cewq_shape(self):
+        # Job cewq shape: two zero-length P. inyoensis tips sit directly beside
+        # the closer P. inyoensis clade (nearestTipDistance 0.001336), with the
+        # more divergent P. pistillaris clade (0.005355) after them even though
+        # the larger clade appeared earlier in raw Newick order.
+        tree = {
+            "children": [
+                {"children": [
+                    {"children": [
+                        {"children": [
+                            {"id": "pist1", "length": 0.002687},
+                            {"id": "pist2", "length": 0.004000},
+                        ], "length": 0.002668},
+                        {"id": "inyo_z1", "length": 1e-6},
+                    ], "length": 1e-6},
+                    {"children": [
+                        {"id": "inyo_z2", "length": 1e-6},
+                        {"children": [
+                            {"id": "inyo_c1", "length": 1e-6},
+                            {"id": "inyo_c2", "length": 0.002683},
+                        ], "length": 0.001336},
+                    ], "length": 1e-6},
+                ], "length": 0.002661},
+                {"id": "outgroup", "length": 0.05},
+            ]
+        }
+        out = self._resolve(
+            [],
+            tree=tree,
+            tip_order=[
+                "pist1", "pist2", "inyo_z1", "inyo_z2", "inyo_c1", "inyo_c2", "outgroup",
+            ],
+            auto_group=True,
+        )
+        self.assertEqual(
+            out["groupedTipOrder"],
+            ["inyo_z1", "inyo_z2", "inyo_c1", "inyo_c2", "pist1", "pist2", "outgroup"],
+        )
+
+    def test_polytomy_tiebreaks_equal_and_missing_lengths_by_original_position(self):
+        # Ties in nearestTipDistance (both equal finite lengths and missing/null
+        # lengths) preserve firstOriginalPosition; missing lengths sort last.
+        tree = {
+            "children": [
+                {"children": [
+                    {"children": [
+                        {"id": "missing_first", "length": None},
+                        {"id": "tie_first", "length": 0.002},
+                    ], "length": 1e-6},
+                    {"children": [
+                        {"id": "z1", "length": 0.0},
+                        {"id": "tie_second", "length": 0.002},
+                    ], "length": 1e-6},
+                    {"children": [
+                        {"id": "z2", "length": 1e-6},
+                        {"id": "closer", "length": 0.001},
+                        {"id": "missing_second", "length": None},
+                    ], "length": 1e-6},
+                ], "length": 0.02},
+                {"id": "outgroup", "length": 0.05},
+            ]
+        }
+        out = self._resolve(
+            [],
+            tree=tree,
+            tip_order=[
+                "missing_first", "tie_first", "z1", "tie_second",
+                "z2", "closer", "missing_second", "outgroup",
+            ],
+            auto_group=True,
+        )
+        self.assertEqual(
+            out["groupedTipOrder"],
+            [
+                "z1", "z2", "closer", "tie_first", "tie_second",
+                "missing_first", "missing_second", "outgroup",
+            ],
+        )
+
+    def test_zero_length_internal_branch_contractions_order_by_nearest_tip_distance(self):
+        # _contractZeroLengthInternalBranches handles polytomies with 0 or 1
+        # zero-length tip. Verify both shapes (cewq 92.90 with 0 zero-tips and
+        # 5v11 99.9/100 with 1 zero-tip), while leaving root splits untouched.
+        tree_zero_tips = {
+            "children": [
+                {"children": [
+                    {"children": [
+                        {"children": [
+                            {"id": "near_a", "length": 0.0005},
+                            {"id": "near_b", "length": 0.0005},
+                        ], "length": 0.001},
+                        {"children": [
+                            {"id": "far_a", "length": 0.010},
+                            {"id": "far_b", "length": 0.012},
+                        ], "length": 0.007},
+                    ], "length": 1e-6},
+                    {"id": "mid_singleton", "length": 0.0027},
+                ], "length": 0.01},
+                {"id": "outgroup", "length": 0.05},
+            ]
+        }
+        out_zero = self._resolve(
+            [],
+            tree=tree_zero_tips,
+            tip_order=["near_a", "near_b", "far_a", "far_b", "mid_singleton", "outgroup"],
+            auto_group=True,
+        )
+        self.assertEqual(
+            out_zero["groupedTipOrder"],
+            ["near_a", "near_b", "mid_singleton", "far_a", "far_b", "outgroup"],
+        )
+
+        tree_one_tip = {
+            "children": [
+                {"children": [
+                    {"children": [
+                        {"id": "clade_a", "length": 0.0},
+                        {"id": "clade_b", "length": 0.0},
+                    ], "length": 0.001495},
+                    {"children": [
+                        {"id": "single_zero", "length": 1e-6},
+                        {"id": "short_tip", "length": 0.001451},
+                    ], "length": 1e-6},
+                ], "length": 0.0289},
+                {"id": "outgroup", "length": 0.05},
+            ]
+        }
+        out_one = self._resolve(
+            [],
+            tree=tree_one_tip,
+            tip_order=["clade_a", "clade_b", "single_zero", "short_tip", "outgroup"],
+            auto_group=True,
+        )
+        self.assertEqual(
+            out_one["groupedTipOrder"],
+            ["single_zero", "short_tip", "clade_a", "clade_b", "outgroup"],
+        )
+
+        # A zero-length internal child of the root is never contracted into the
+        # root, so the two-way root split and outgroup placement stay intact.
+        tree_root_split = {
+            "children": [
+                {"children": [
+                    {"id": "ing_far", "length": 0.05},
+                    {"id": "ing_near", "length": 0.01},
+                ], "length": 1e-6},
+                {"id": "outgroup", "length": 0.02},
+            ]
+        }
+        out_root = self._resolve(
+            [],
+            tree=tree_root_split,
+            tip_order=["ing_far", "ing_near", "outgroup"],
+            auto_group=True,
+        )
+        self.assertEqual(out_root["groupedTipOrder"], ["ing_far", "ing_near", "outgroup"])
+
 
     def test_whole_tree_branch_check_skips_all_descendant_walks(self):
         out = self._resolve([], incoming_branch_members=["A", "B", "C", "D"])

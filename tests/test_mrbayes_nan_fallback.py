@@ -123,3 +123,41 @@ def test_no_retry_once_half_the_budget_is_spent(tmp_path):
     with pytest.raises(RuntimeError) as excinfo:
         _run(tmp_path, [(1, NAN_STDOUT), (0, "")], clock=lambda: next(ticks))
     assert "nearly identical" in str(excinfo.value)
+
+
+def _modelfinder(tmp_path, stats, exit_code=-128, hours=None):
+    (tmp_path / "tree").mkdir()
+    fasta = tmp_path / "tree" / "in.fasta"
+    fasta.write_text(FASTA)
+    seen = {}
+
+    def run(_cmd, **kwargs):
+        seen.update(kwargs)
+        return exit_code, stats
+
+    def allowance(_config, tool):
+        return int((hours or 15) * 3600) if tool == "MrBayes" else 14400
+
+    with (patch.object(tbs, "run_command_streaming", side_effect=run),
+          patch.object(tbs, "_make_log_callback", return_value=None),
+          patch.object(tbs, "_tool_timeout_seconds", side_effect=allowance),
+          patch("app.workers.events.publish_command")):
+        return tbs._run_mrbayes_modelfinder(
+            fasta, str(tmp_path / "mf"), Config, MagicMock(), "abcd", 1), seen
+
+
+def test_modelfinder_at_the_jobs_deadline_ends_the_job(tmp_path):
+    with pytest.raises(tbs.ToolExecutionError) as raised:
+        _modelfinder(tmp_path, {"job_time_limit_reached": True})
+    assert "time limit" in str(raised.value)
+
+
+def test_modelfinder_over_its_own_limit_still_falls_back(tmp_path):
+    record, seen = _modelfinder(tmp_path, {})
+    assert record["fallback_model"] == tbs.MRBAYES_MODELFINDER_FALLBACK
+    assert seen["timeout"] == tbs.MRBAYES_MODELFINDER_MAX_SECONDS
+
+
+def test_modelfinder_leaves_half_of_a_short_mrbayes_allowance(tmp_path):
+    _record, seen = _modelfinder(tmp_path, {}, hours=0.1)
+    assert seen["timeout"] == 180

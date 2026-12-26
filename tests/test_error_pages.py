@@ -165,3 +165,24 @@ def test_statement_timeout_is_still_a_logged_500(client, caplog):
     response = client.get("/db-timeout", headers=HTML)
     assert response.status_code == 500
     assert any(r.levelname == "ERROR" and r.exc_info for r in caplog.records)
+
+
+def test_a_client_cannot_choose_the_host_of_generated_links(monkeypatch):
+    from flask import request, url_for
+
+    from app import create_app
+    from app.config import Config
+
+    monkeypatch.setenv("ALLOW_SQLITE_FALLBACK", "1")
+    monkeypatch.setattr(Config, "TRUST_PROXY_HEADERS", True)
+    app = create_app("development")
+    app.config.update(TESTING=True)
+
+    @app.route("/link-host-test")
+    def link_host():
+        return f"{request.url_root} {url_for('link_host', _external=True)}"
+
+    body = app.test_client().get("/link-host-test", headers={
+        "Host": "dikarya.us", "X-Forwarded-Proto": "https",
+        "X-Forwarded-Host": "spoof.example"}).text
+    assert body == "https://dikarya.us/ https://dikarya.us/link-host-test"

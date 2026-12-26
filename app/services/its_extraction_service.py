@@ -313,7 +313,9 @@ def format_its_detail(stats: Optional[Dict[str, Any]]) -> str:
     kept = stats.get("kept_count", 0)
     dropped = stats.get("dropped_count", 0)
     label = stats.get("region_label", "ITS")
-    detail = f"{kept} sequence(s) kept for {label}"
+    detail = f"kept {label} from {kept} sequence{'' if kept == 1 else 's'}"
     if dropped:
-        detail += f", {dropped} dropped"
+        min_length = stats.get("min_length")
+        detail += (f"; dropped {dropped} with no {label} of at least {min_length} bp"
+                   if min_length else f"; dropped {dropped} with no usable {label}")
     return detail

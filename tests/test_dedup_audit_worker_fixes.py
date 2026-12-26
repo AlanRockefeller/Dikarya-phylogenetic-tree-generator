@@ -6,6 +6,7 @@ from app.services.tree_parameter_validation import submitted_tree_count_error
 from app.workers.tasks import (
     _tip_name_mismatch,
     dedup_left_single_query_error,
+    dedupe_and_uniquify_fasta,
     remap_outgroup_to_final_header,
     uniquify_fasta_identifiers,
 )
@@ -25,6 +26,24 @@ def test_outgroup_untouched_when_its_record_was_not_renamed():
     params = {"outgroup": "X"}
     assert remap_outgroup_to_final_header(params, stats["header_map"]) is None
     assert params["outgroup"] == "X"
+
+
+def test_outgroup_keeps_its_record_when_a_name_override_makes_two_headers_equal():
+    first, second = "OM276748 Psilocybe caerulescens", "OM276748 Psilocybe zapotecorum"
+    # MycoMap's name has turned the first header into the second one's.
+    text = f">{second}\nACGTAA\n>{second}\nTTTTCC\n>{second}\nTTTTCC\n>Z\nACGC\n"
+    _text, stats = dedupe_and_uniquify_fasta(text)
+    assert stats["final_headers"] == [
+        second, "OM276748_2 Psilocybe zapotecorum", "OM276748_2 Psilocybe zapotecorum", "Z"]
+    submitted = list(zip([first, second, second, "Z"], stats["final_headers"]))
+
+    params = {"outgroup": second}
+    remap_outgroup_to_final_header(params, submitted, selected=second)
+    assert params["outgroup"] == "OM276748_2 Psilocybe zapotecorum"
+    # The first record was selected, and the override already moved its name on.
+    params = {"outgroup": second}
+    assert remap_outgroup_to_final_header(params, submitted, selected=first) is None
+    assert params["outgroup"] == second
 
 
 def test_dedup_collapse_to_one_does_not_trigger_auto_blast():
