@@ -88,6 +88,19 @@ def _is_dna(text):
     return bool(bare) and all(c.upper() in VALID_DNA_SYMBOLS for c in bare)
 
 
+def _could_be_dna(text):
+    """Like _is_dna(), and also reads X, a base hidden by a masking program."""
+    return _is_dna(text.replace("X", "N").replace("x", "n"))
+
+
+def _may_be_sequence(text):
+    """A word that leaves open which part of a row is the name.
+
+    With an X only from five letters up: "MX" and "TX" are places in many names.
+    """
+    return _is_dna(text) or (len(text) >= 5 and _could_be_dna(text))
+
+
 def _looks_like_header_text(text):
     """Name-like text: several symbols that are not DNA, not a stray typo."""
     bare = "".join(text.split())
@@ -112,8 +125,7 @@ def _reads_as_short_name(text):
     bare = "".join(text.split())
     if not bare or len(bare) > SHORT_NAME_MAX_CHARS:
         return False
-    # X is how masking programs write a hidden base, so it is no sign of a name.
-    if not any(c.isalpha() and c.upper() not in VALID_DNA_SYMBOLS | {"X"} for c in bare):
+    if not any(c.isalpha() and not _could_be_dna(c) for c in bare):
         return False
     if re.search(r"N{3}|-{3}", bare, re.IGNORECASE):
         return False  # a run of unread bases or gaps ("NNNNXNNNN"), not a name
@@ -472,6 +484,8 @@ def _reads_as_damaged_dna(token):
     return (len(token) >= 10 and plain >= 0.8 * len(token)) or (
         # Shorter only when it is all letters but one: "ACGTXACGT", not "CAT-1".
         len(token) >= 8 and token.isalpha() and plain >= len(token) - 1) or (
+        # Ambiguity codes and a masked base: "RYSWRYSWXRY".
+        len(token) >= 8 and _could_be_dna(token)) or (
         len(token) >= TABLE_SEQUENCE_MIN_BASES and not _looks_like_header_text(token))
 
 
@@ -493,7 +507,7 @@ def _table_row(line):
             return None  # sequence with a typo in it, and no name at all
         # A cell that could itself be DNA (a barcode or index column, a second
         # sequence) leaves it open which column is the name.
-        sure = not any(damaged) and not any(_is_dna(cell) for cell in cells[:-1])
+        sure = not any(damaged) and not any(_may_be_sequence(cell) for cell in cells[:-1])
         return name, bases, sure
     tokens = line.split()
     count = 0
@@ -513,7 +527,7 @@ def _table_row(line):
         return None  # sequence with a typo in it, and no name at all
     bases = "".join(dna_tokens)
     sure = (count == 1 and "-" not in bases and not any(damaged)
-            and not any(_is_dna(token) for token in name_tokens))
+            and not any(_may_be_sequence(token) for token in name_tokens))
     return name, bases, sure
 
 
@@ -527,9 +541,13 @@ def _reads_as_column_titles(line):
     if any((_is_dna(token) and len(token) >= 10) or _reads_as_damaged_dna(token)
            for token in tokens):
         return False
+    letters = "".join(c for c in tokens[-1] if c.isalpha())
     # "DNA", "mtDNA" and "strand" are spelled with nucleotide codes only.
-    return not _is_dna(tokens[-1]) or bool(
-        re.fullmatch(r"[a-z]{0,2}DNA|strand", tokens[-1], re.IGNORECASE))
+    if re.fullmatch(r"[a-z]{0,2}DNA|strand", letters, re.IGNORECASE):
+        return True
+    # A sequence too short to be sure of ("ACGTX", "ACG?T", "ACGTE") is not a title.
+    return not (_could_be_dna(letters) or (
+        letters and sum(1 for c in letters if c.upper() in "ACGTUN") >= 0.8 * len(letters)))
 
 
 def _split_name_sequence_table(text, *, automatic=False):

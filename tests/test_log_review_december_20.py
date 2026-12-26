@@ -336,6 +336,9 @@ def test_a_single_named_sequence_without_a_marker_is_read(text, kind):
     f"NNNNXNNNN\n{DNA}\n",                    # unread bases with a typo, not a name
     f"NNXNNANNTNN\n{DNA}\n",
     f"RYSWRYSWXRY\n{DNA}\n",                  # ambiguity codes with a masked base
+    f"RYSWRYSWXRY {DNA}\n",
+    f"RYSWRYSWXRY\t{DNA}\n",
+    f"NNXNN\t{DNA}\n",
 ])
 def test_a_table_reading_that_is_a_judgement_is_never_applied_unasked(text):
     repair = fasta_input.apply_unambiguous_fasta_repairs(text)
@@ -353,6 +356,11 @@ def test_the_preview_offers_the_uncertain_table_and_says_what_to_check():
     assert "column titles" in notes and "Check where the names end" in notes
 
 
+def test_a_place_code_with_an_x_does_not_make_a_name_uncertain():
+    repair = fasta_input.apply_unambiguous_fasta_repairs(f"Inocybe MX {DNA}\n")
+    assert repair["kinds"] == ["name_sequence_table"] and _records(repair) == [("Inocybe MX", DNA)]
+
+
 @pytest.mark.parametrize("titles", [
     "Name\tDNA", "ID\tmtDNA", "Tag\tStrand", "Sample\tDNA sequence", "Name\tSequence (5'-3')"])
 def test_column_titles_spelled_with_nucleotide_codes_are_still_titles(titles):
@@ -361,7 +369,8 @@ def test_column_titles_spelled_with_nucleotide_codes_are_still_titles(titles):
 
 
 @pytest.mark.parametrize("row", [
-    f"SampleA\t{DNA[:29]}", f"SampleA {DNA[:29]}", "SampleA\tACGTA", "SampleA\tACGTXACGT"])
+    f"SampleA\t{DNA[:29]}", f"SampleA {DNA[:29]}", "SampleA\tACGTA", "SampleA\tACGTXACGT",
+    "SampleA\tACGTX", "SampleA\tACG?T", "SampleA\tACGTE"])
 def test_a_first_row_with_a_short_sequence_is_not_dropped_as_titles(row):
     text = f"{row}\nTsavo\t{DNA}\n"
     assert fasta_input._split_name_sequence_table(text) is None
@@ -522,6 +531,43 @@ def test_a_continue_keeps_the_surviving_searchs_timing(tmp_path, monkeypatch):
     saved = json.loads(path.read_text())
     assert (saved["rid"], saved["next_poll_at"]) == ("RID1", 1_000_150.0)
     assert saved["rtoe"] == 25   # RID1's own estimate, not the 30 s given for RID2
+    assert saved["created_at"] == 1_000_000.0   # not moved by the wait before the first poll
+
+
+def _saved_after(tmp_path, answers, monkeypatch, *, request_seconds=0.0):
+    """The pending-search file after one poll of ``answers`` on a fake wall clock."""
+    clock, _polls, resubmit, _calls = _blast_harness(monkeypatch, answers)
+    monkeypatch.setattr(blast.time, "time", lambda: 1_000_000.0 + clock.now)
+    answer = blast._ncbi_request
+
+    def slow_request(*args, **kwargs):
+        clock.now += request_seconds
+        return answer(*args, **kwargs)
+
+    monkeypatch.setattr(blast, "_ncbi_request", slow_request)
+    path = tmp_path / "search.pending.json"
+    state = {"rid": "RID1", "created_at": 1_000_000.0, "rtoe": 25}
+    path.write_text(json.dumps(state))
+    token = blast._pending_search.set((path, state))
+    try:
+        won = _poll(resubmit)
+    finally:
+        blast._pending_search.reset(token)
+    return won, json.loads(path.read_text()), clock.now
+
+
+def test_the_original_search_winning_is_saved_with_its_own_times(tmp_path, monkeypatch):
+    won, saved, now = _saved_after(
+        tmp_path, {"RID1": ["WAITING", "WAITING", "READY"], "RID2": ["WAITING"]}, monkeypatch)
+    assert won == saved["rid"] == "RID1" and saved["ready"] is True
+    assert (saved["created_at"], saved["rtoe"]) == (1_000_000.0, 25)
+    assert saved["next_poll_at"] == 1_000_000.0 + now + 60
+
+
+def test_the_saved_poll_time_counts_from_ncbis_answer(tmp_path, monkeypatch):
+    _won, saved, now = _saved_after(
+        tmp_path, {"RID1": ["READY"]}, monkeypatch, request_seconds=20.0)
+    assert saved["next_poll_at"] == 1_000_000.0 + now + 60
 
 
 def test_a_resumed_search_already_past_the_threshold_is_resubmitted_at_once(

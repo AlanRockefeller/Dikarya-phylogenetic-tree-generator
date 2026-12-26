@@ -829,6 +829,7 @@ def _poll_blast(rid: str, rtoe: int, config: Config, logger,
     own_state = state if state.get("rid") == rid else {}
     age_at_start = _seconds(time.time() - _seconds(own_state.get("created_at"), time.time()))
     estimate = _seconds(own_state.get("rtoe"), rtoe_seconds)
+    submitted_at = time.time() - age_at_start   # before the wait below, not after it
     initial_wait = min(rtoe_seconds, max(0.0, deadline - time.monotonic()))
     if initial_wait > 0:
         logger.info(
@@ -852,10 +853,21 @@ def _poll_blast(rid: str, rtoe: int, config: Config, logger,
     # One entry per search being waited on: the RID passed in and, at most,
     # the one resubmitted beside it. Each is polled on its own clock.
     searches = [{"rid": rid, "next_poll": time.monotonic(), "first": True,
-                 "submitted": time.time() - age_at_start, "rtoe": estimate}]
+                 "submitted": submitted_at, "rtoe": estimate}]
     resubmit_allowed = (resubmit is not None
                         and getattr(config, "BLAST_AUTO_RESUBMIT", True) is not False)
     second_rid = None
+
+    def _save_search(search, **extra) -> None:
+        """Make this the search a later call resumes, with its own times.
+
+        Alan 12/26/26 - The two searches run on separate clocks; saving one's RID
+        with the other's times made Continue poll or resubmit at the wrong moment.
+        """
+        state.update(rid=search["rid"], created_at=search["submitted"], rtoe=search["rtoe"],
+                     next_poll_at=time.time() + max(0.0, search["next_poll"] - time.monotonic()),
+                     **extra)
+        _write_pending(context)
 
     def _resubmit_beside(stuck_rid: str, age: float) -> None:
         """Start the search again; on any failure keep waiting on the first."""
@@ -875,10 +887,7 @@ def _poll_blast(rid: str, rtoe: int, config: Config, logger,
             # The new search is the one a later call should resume: the stuck
             # one has had its chance by then.
             state.pop("ready", None)
-            state.update(rid=new_rid, created_at=time.time(),
-                         next_poll_at=time.time() + wait, rtoe=wait,
-                         previous_rid=stuck_rid)
-            _write_pending(context)
+            _save_search(searches[-1], previous_rid=stuck_rid)
         from flask import g, has_request_context
         if has_request_context():
             g.blast_rid = new_rid
@@ -917,6 +926,9 @@ def _poll_blast(rid: str, rtoe: int, config: Config, logger,
                 # Counted from the answer, not the request: never the same RID
                 # twice within a minute.
                 search["next_poll"] = time.monotonic() + poll_interval
+                if context and state.get("rid") == current:
+                    state["next_poll_at"] = time.time() + poll_interval
+                    _write_pending(context)
             # Don't strictly raise on 404/etc inside poll loop? Actually SearchInfo should exist.
             # If 404, maybe RID expired.
             if response.status_code != 200:
@@ -950,12 +962,7 @@ def _poll_blast(rid: str, rtoe: int, config: Config, logger,
                                 current, "FAILED" if failed else "UNKNOWN", survivor["rid"])
                     if context and state.get("rid") == current:
                         state.pop("ready", None)
-                        state.update(rid=survivor["rid"], created_at=survivor["submitted"],
-                                     rtoe=survivor["rtoe"],
-                                     # A Continue must not poll it early either.
-                                     next_poll_at=time.time() + max(
-                                         0.0, survivor["next_poll"] - time.monotonic()))
-                        _write_pending(context)
+                        _save_search(survivor)
                     continue
                 _forget_pending()
                 if failed:
@@ -966,8 +973,7 @@ def _poll_blast(rid: str, rtoe: int, config: Config, logger,
                 if context and (state.get("rid") != current or not state.get("ready")):
                     # The saved RID is the one whose results are ready, so a
                     # resume after a failed fetch reads the right search.
-                    state.update(rid=current, created_at=search["submitted"], ready=True)
-                    _write_pending(context)
+                    _save_search(search, ready=True)
                 if "ThereAreHits=yes" in content:
                     logger.info("BLAST Status: READY with hits.")
                 else:
