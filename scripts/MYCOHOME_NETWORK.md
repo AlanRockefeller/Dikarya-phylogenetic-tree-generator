@@ -18,7 +18,12 @@ In `/etc/dikarya/dikarya.environment.live`; web and workers read them when they 
 | `MYCOHOME_LANE` | `true` sends full IQ-TREE, RAxML-NG and MrBayes jobs to the `phylo_network` queue. Needs `everyone` and running network workers |
 | `EXPECTED_PHYLO_NETWORK_WORKERS` | how many of them the health check expects (default 0) |
 | `MYCOHOME_URL` | default `http://127.0.0.1:18470`, the local end of the SSH connection |
-| `MYCOHOME_TOKEN_FILE` | default `/etc/dikarya/mycohome.token`, readable by group `dikarya` |
+| `MYCOHOME_TOKEN_FILE` | default `/etc/mycohome/dikarya.token`. Not in `/etc/dikarya`, which only root can open |
+
+The connection is the user service `mycohome-tunnel` of `tree`. To put the token in place, as root:
+
+    install -d -m 0755 /etc/mycohome
+    install -o root -g dikarya -m 0640 /home/tree/.config/mycohome/token /etc/mycohome/dikarya.token
 
 What stays here: small alignments and small Quick Trees, for which sending costs more than it
 saves; FastTree and NJ; model selection; RAxML-NG without bootstraps; continuing a MrBayes run. A

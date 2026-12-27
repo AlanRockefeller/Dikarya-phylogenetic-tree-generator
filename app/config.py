@@ -581,7 +581,7 @@ class Config:
     # trees that belong to an administrator) or everyone. Off changes nothing at all.
     MYCOHOME_TREES = choice_env('MYCOHOME_TREES', 'off', ('off', 'admins', 'everyone'))
     MYCOHOME_URL = os.environ.get('MYCOHOME_URL', 'http://127.0.0.1:18470')
-    MYCOHOME_TOKEN_FILE = os.environ.get('MYCOHOME_TOKEN_FILE', '/etc/dikarya/mycohome.token')
+    MYCOHOME_TOKEN_FILE = os.environ.get('MYCOHOME_TOKEN_FILE', '/etc/mycohome/dikarya.token')
     # Send slow jobs to phylo_network, whose workers mostly wait. Only with "everyone", and only
     # once dikarya-worker-network@ is running: otherwise nobody would serve that queue.
     MYCOHOME_LANE = bool_env('MYCOHOME_LANE', False)
