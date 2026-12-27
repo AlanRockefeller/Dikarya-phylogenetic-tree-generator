@@ -32,7 +32,8 @@ logger = logging.getLogger(__name__)
 # Measured on 100 stored inputs: MAFFT's time follows sequences^2 x length, 0.15 s per million. One
 # core of the first computer is slower than one here, so MAFFT is only sent where it may use more.
 MAFFT_MIN_WORK = 20_000_000
-QUICK_TREE_MIN_CELLS = 100_000  # sequences x columns
+# A Quick Tree gains nothing from more cores, and so nothing from the network, below about a million.
+QUICK_TREE_MIN_CELLS = 1_000_000  # sequences x columns
 
 # While the network cannot take a step and the local turn is taken, try the network this often.
 RETRY_SECONDS = 15.0
@@ -317,9 +318,6 @@ def iqtree(fasta: Path, prefix: str, *, model: str, data_type: str, seed: int, b
         params["bnni"] = True
     if fast:
         params["search_iterations"] = 5
-        if count * longest < 1_000_000:
-            # On one thread the result is the same file as here. More only helps large trees.
-            params["threads"] = 1
     if 0 < alrt < 1000 or 0 < bootstrap < 1000:
         params = None
 

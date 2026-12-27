@@ -161,7 +161,7 @@ def test_small_work_stays_here(tmp_path, config, network):
     source = big_fasta(tmp_path / "in.fasta", count=20)
     assert not network_compute.mafft(source, tmp_path / "out", ["mafft", "--auto", "in"],
                                      config=config)
-    assert not iqtree(tmp_path, config, count=20, fast=True)
+    assert not iqtree(tmp_path, config, count=200, fast=True)
     assert not network.calls
 
 
@@ -258,13 +258,10 @@ def test_iqtree(tmp_path, config, network):
     assert [run.with_suffix(end).read_text() for end in (".treefile", ".iqtree", ".contree")] == [
         "T", "R", "C"]
     network.answers = [{"tree.newick": "T2", "report.txt": "R2"}]
-    assert iqtree(tmp_path, config, fast=True)
-    params = network.calls[1].params
-    assert params["search_iterations"] == 5 and params["threads"] == 1 and "bnni" not in params
-    assert not run.with_suffix(".contree").exists()
-    network.answers = [{"tree.newick": "T3", "report.txt": "R3"}]
     assert iqtree(tmp_path, config, count=2000, fast=True)
-    assert "threads" not in network.calls[2].params  # as many as the other computer can spare
+    params = network.calls[1].params
+    assert params["search_iterations"] == 5 and "bnni" not in params and "threads" not in params
+    assert not run.with_suffix(".contree").exists()
 
 
 def resolved(**changes):
