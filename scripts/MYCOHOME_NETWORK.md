@@ -6,6 +6,9 @@ within about a second, or anything at all goes wrong, Dikarya does it itself as 
 `app/services/network_compute.py`; `app/services/mycohome_client.py` is a copy of
 `client/mycohome_client.py` in the mycohome repository, so change it there.
 
+IQ-TREE gets one thread for DNA alignments with fewer than 300 different columns, where more make it
+slower, and otherwise as many as the other computer can spare, at most 4.
+
 Sequence names stay here: the other computers get SEQ000001 and so on.
 
 ## Settings

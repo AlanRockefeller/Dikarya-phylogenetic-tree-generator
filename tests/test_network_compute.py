@@ -1,4 +1,5 @@
 """MAFFT and trees on the mycohome network: what is sent, where results go, and falling back."""
+import itertools
 import logging
 from pathlib import Path
 from types import SimpleNamespace
@@ -252,7 +253,7 @@ def test_iqtree(tmp_path, config, network):
     assert iqtree(tmp_path, config)
     assert network.calls[0].params == {
         "model": "GTR+G", "sequence_type": "DNA", "seed": 7, "ultrafast_bootstrap": 1000,
-        "alrt": 1000, "bnni": True,
+        "alrt": 1000, "bnni": True, "threads": 1,  # every column is one of four
     }
     run = tmp_path / "tree" / "iqtree_run"
     assert [run.with_suffix(end).read_text() for end in (".treefile", ".iqtree", ".contree")] == [
@@ -260,8 +261,30 @@ def test_iqtree(tmp_path, config, network):
     network.answers = [{"tree.newick": "T2", "report.txt": "R2"}]
     assert iqtree(tmp_path, config, count=2000, fast=True)
     params = network.calls[1].params
-    assert params["search_iterations"] == 5 and "bnni" not in params and "threads" not in params
+    assert params["search_iterations"] == 5 and "bnni" not in params
     assert not run.with_suffix(".contree").exists()
+
+
+@pytest.mark.parametrize("patterns, data_type, threads", [
+    (299, "DNA", 1), (300, "DNA", None), (299, "AA", None),
+])
+def test_iqtree_gets_more_threads_only_where_they_help(
+    tmp_path, config, network, patterns, data_type, threads
+):
+    columns = ["".join(column) for column in itertools.product("ACGT", repeat=5)][:patterns] * 3
+    rows = ["".join(row) for row in zip(*columns)]
+    rows[1] = rows[1].lower()  # the same letters
+    fasta = tmp_path / "a.fasta"
+    # Wrapped lines, as other programs write them.
+    fasta.write_text("".join(
+        f">SEQ{i:06d}\n{row[:80]}\n{row[80:]}\n" for i, row in enumerate(rows, 1)
+    ))
+    network.answers = [{"tree.newick": "T", "report.txt": "R"}]
+    assert network_compute.iqtree(
+        fasta, str(tmp_path / "iqtree_run"), model="MFP", data_type=data_type, seed=7,
+        bootstrap=1000, alrt=1000, fast=False, config=config,
+    )
+    assert network.calls[0].params.get("threads") == threads
 
 
 def resolved(**changes):

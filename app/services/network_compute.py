@@ -34,6 +34,10 @@ logger = logging.getLogger(__name__)
 MAFFT_MIN_WORK = 20_000_000
 # A Quick Tree gains nothing from more cores, and so nothing from the network, below about a million.
 QUICK_TREE_MIN_CELLS = 1_000_000  # sequences x columns
+# Below this many different columns, more threads only get in each other's way. Measured on 13 stored
+# alignments: with 4 threads the smallest took up to twice as long as with 1, and from about 300 up
+# all were faster. One thread also gives the same tree every time.
+IQTREE_MIN_PATTERNS_FOR_THREADS = 300
 
 # While the network cannot take a step and the local turn is taken, try the network this often.
 RETRY_SECONDS = 15.0
@@ -217,6 +221,17 @@ def _shape(fasta: bytes) -> Tuple[int, int]:
     return count, max(longest, length)
 
 
+def _has_patterns(fasta: bytes, wanted: int) -> bool:
+    """Whether an alignment has at least so many different columns. Stops counting there."""
+    rows = [b"".join(record.split(b"\n")[1:]).upper() for record in fasta.split(b">")[1:]]
+    seen = set()
+    for column in zip(*rows):
+        seen.add(column)
+        if len(seen) >= wanted:
+            return True
+    return False
+
+
 def _replace(files: Dict[str, Path], targets: Dict[str, Path]) -> None:
     """All of them or none: a missing file is noticed before the first is moved."""
     sources = {name: files[name] for name in targets}
@@ -318,6 +333,9 @@ def iqtree(fasta: Path, prefix: str, *, model: str, data_type: str, seed: int, b
         params["bnni"] = True
     if fast:
         params["search_iterations"] = 5
+    # An amino acid costs so much more to compute that threads pay off much sooner.
+    if data_type == "DNA" and not _has_patterns(data, IQTREE_MIN_PATTERNS_FOR_THREADS):
+        params["threads"] = 1
     if 0 < alrt < 1000 or 0 < bootstrap < 1000:
         params = None
 

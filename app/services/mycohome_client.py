@@ -198,7 +198,7 @@ class Network:
                 if note and note != noted:
                     noted = note
                     on_progress("".join(c if c.isprintable() else "?" for c in note))
-                pause = min(pause * 1.2, 2.0)
+                pause = min(pause * 1.2, 0.5)
             else:
                 # Never started, or its computer went away and it needs another. If the app itself
                 # failed, the caller finds out sooner by trying than by waiting for that.
