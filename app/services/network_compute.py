@@ -168,7 +168,13 @@ def _offload(
 def _try(app, params, inputs, wants, place, folder, config, job_id, say, log_file, timeout):
     """None if it is done, else the kind of problem."""
     began = time.monotonic()
-    into = None
+    into, running = None, False
+
+    def started(_node: str) -> None:
+        nonlocal running
+        running = True
+        say(f"Running {app} on myco @ home")
+
     try:
         network = Network(
             config.MYCOHOME_URL,
@@ -178,6 +184,7 @@ def _try(app, params, inputs, wants, place, folder, config, job_id, say, log_fil
         into = Path(tempfile.mkdtemp(prefix=".network-", dir=folder))
         result = network.run(
             app, params, inputs, into=into, wants=wants, timeout=timeout, on_progress=say,
+            on_start=started, on_output=say,
         )
         if log_file is not None and "log.txt" in result.files:
             _append_log(log_file, app, params, result)
@@ -188,6 +195,8 @@ def _try(app, params, inputs, wants, place, folder, config, job_id, say, log_fil
             "event=network.not_done app=%s job=%s kind=%s after_seconds=%.2f reason=%s",
             app, job_id, kind, time.monotonic() - began, str(exc)[:200],
         )
+        if running:
+            say("myco @ home did not finish this step")
         return kind
     finally:
         if into is not None:

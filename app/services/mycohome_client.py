@@ -28,6 +28,7 @@ from urllib.parse import urlsplit
 
 _SAFE_NAME = re.compile(r"[a-z0-9][a-z0-9_.-]{0,63}")
 _CHUNK = 1024 * 1024
+_LOG_LIMIT = 1024 * 1024  # of a longer log, log.txt holds only the end
 _FINISHED = ("succeeded", "failed", "cancelled")
 
 
@@ -52,6 +53,52 @@ class _Unreachable(Exception):
     def __init__(self, message: str, *, hung: bool) -> None:
         super().__init__(message)
         self.hung = hung
+
+
+class _Output:
+    """Turns pieces of what the app prints into lines. Positions count characters of its log."""
+
+    def __init__(self, tell: Callable[[str], None]) -> None:
+        self._tell, self._rest = tell, ""
+        self.attempt: int | None = None
+        self.position = 0
+
+    def add(self, attempt: int, start: int, text: str) -> None:
+        if attempt != self.attempt:
+            known, self.attempt = self.attempt, attempt
+            self.position, self._rest = 0, ""
+            if known is not None:  # another computer began again; this piece may lack the start
+                return
+        if start > self.position:
+            self._rest = ""
+            self._tell("[...]")
+        else:
+            text = text[self.position - start :]
+            start = self.position
+        self.position = start + len(text)
+        self._rest += text
+        # A final carriage return may be half of a line end.
+        end = max(self._rest.rfind("\n"), self._rest[:-1].rfind("\r"))
+        if end >= 0:
+            self._say(self._rest[:end])
+            self._rest = self._rest[end + 1 :]
+        self._rest = self._rest[-10_000:]
+
+    def finish(self, attempt: int, log: Path) -> None:
+        """What was printed since the last piece."""
+        if log.stat().st_size < _LOG_LIMIT:
+            text = log.read_bytes().decode("utf-8", "replace")
+            if attempt != self.attempt:
+                self.attempt, self.position, self._rest = attempt, 0, ""
+            self.add(attempt, self.position, text[self.position :])
+        if self._rest:
+            self._say(self._rest)
+
+    def _say(self, text: str) -> None:
+        for line in text.split("\n"):
+            # Of a line that was written over and over, as progress is, only the last state.
+            line = line.rstrip("\r").rsplit("\r", 1)[-1].expandtabs()
+            self._tell("".join(c if c.isprintable() else "?" for c in line))
 
 
 class Network:
@@ -89,14 +136,19 @@ class Network:
         wants: Collection[str] = (),
         timeout: float | None = None,
         on_progress: Callable[[str], None] = lambda note: None,
+        on_start: Callable[[str], None] = lambda node: None,
+        on_output: Callable[[str], None] | None = None,
     ) -> Result:
         """Run it and put the files into a folder. If the caller is interrupted, so is the job.
 
         wants names files the caller cannot do without, to notice an app too old to make them.
+        on_start is told the computer's name. on_output gets every line the app prints, about a
+        second later; then on_progress is only called if the network can't pass those on.
         """
         if self._skipping():
             raise NotDone("skipped", "the connection hung a moment ago")
         job_id, finished = None, False
+        output = None if on_output is None else _Output(on_output)
         try:
             began = time.monotonic()
             self._authorization = f"Bearer {self._token_file.read_text().strip()}"
@@ -121,9 +173,13 @@ class Network:
             )
             job_id = str(uuid.UUID(reply["job_id"]))
             answer = self._wait(job_id, uploaded, None if timeout is None else began + timeout,
-                                on_progress)  # fmt: skip
+                                on_progress, on_start, output)  # fmt: skip
             finished = True
-            return self._fetch(job_id, answer, into)
+            result = self._fetch(job_id, answer, into)
+            if output and "log.txt" in result.files:
+                won = next(attempt for attempt in answer["attempts"] if attempt["won"])
+                output.finish(won["number"], result.files["log.txt"])
+            return result
         except _Unreachable as problem:
             if problem.hung and job_id is None:
                 self._skip()
@@ -169,14 +225,18 @@ class Network:
         submitted: float,
         deadline: float | None,
         on_progress: Callable[[str], None],
+        on_start: Callable[[str], None],
+        output: _Output | None,
     ) -> dict[str, Any]:
         waiting_since: float | None = submitted
         patience, pause, noted = self._start_within, 0.05, ""
         heard = time.monotonic()
+        node, running_since = "", 0.0
         while True:
             try:
                 limit = 5.0 if waiting_since is None else self._start_within
-                job = self._ask("GET", f"/v1/jobs/{job_id}", timeout=limit)
+                more = f"?printed_from={output.position}" if output else ""
+                job = self._ask("GET", f"/v1/jobs/{job_id}{more}", timeout=limit)
                 heard = time.monotonic()
             except _Unreachable:
                 # The computer keeps working while the coordinator restarts.
@@ -194,8 +254,16 @@ class Network:
             if state == "running":
                 if waiting_since is not None:
                     waiting_since, patience, pause = None, self._restart_within, 0.05
+                for attempt in job["attempts"]:
+                    if attempt["state"] == "started" and attempt["node"] != node:
+                        node, running_since = attempt["node"], now
+                        on_start(node)
+                if output and (printed := job.get("printed")):
+                    output.add(printed["attempt"], printed["from"], printed["text"])
                 note = str((job.get("progress") or {}).get("note") or "")
-                if note and note != noted:
+                # Those that can pass on the output do so within a second or two.
+                silent = output is None or (output.attempt is None and now - running_since > 3)
+                if note and note != noted and silent:
                     noted = note
                     on_progress("".join(c if c.isprintable() else "?" for c in note))
                 pause = min(pause * 1.2, 0.5)

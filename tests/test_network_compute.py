@@ -34,8 +34,11 @@ def network(monkeypatch):
         def __init__(self, url, token_file, *, skip_file):
             pass
 
-        def run(self, app, params, inputs, *, into, wants=(), timeout=None, on_progress=None):
+        def run(self, app, params, inputs, *, into, wants=(), timeout=None, on_progress, on_start,
+                on_output):
             state.calls.append(SimpleNamespace(app=app, params=params, inputs=inputs, wants=wants))
+            on_start("com")
+            on_output("said the tool")
             answer = state.answers.pop(0)
             if isinstance(answer, BaseException):
                 raise answer
@@ -89,7 +92,8 @@ def test_mafft_sends_no_names_and_puts_them_back(tmp_path, config, network):
     assert b"name" not in call.inputs["sequences.fasta"]
     headers = [line for line in target.read_text().splitlines() if line.startswith(">")]
     assert headers[2:4] == [">name 2|x", ">_R_name 3|x"] and len(headers) == 200
-    assert "Computed on com" in lines[-1]
+    assert lines[:2] == ["Running mafft on myco @ home", "said the tool"]
+    assert "Computed on com" in lines[-1] and len(lines) == 3
     assert "said the tool" in (tmp_path / "logs" / "a.log").read_text()
     assert not list(tmp_path.glob(".network-*"))
 
@@ -148,8 +152,11 @@ def test_off_means_untouched(tmp_path, config, network):
 ])
 def test_any_problem_means_do_it_here_and_at_once(tmp_path, config, network, problem):
     network.answers = [problem]
-    assert not mafft(tmp_path, config)[0]
+    lines = []
+    assert not mafft(tmp_path, config, notice=lines.append)[0]
     assert len(network.calls) == 1
+    # Unless it was a bug, whoever watches learns why the output starts again.
+    assert (lines[-1] == "myco @ home did not finish this step") != isinstance(problem, RuntimeError)
 
 
 def test_the_jobs_own_time_limit_still_ends_it(tmp_path, config, network):
