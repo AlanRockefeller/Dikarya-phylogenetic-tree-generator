@@ -139,8 +139,11 @@ def _offload(
     notice: Optional[Callable[[str], None]],
     log_file: Optional[Path],
     timeout: Optional[float],
+    problems: Optional[List[str]] = None,
 ) -> bool:
-    """Run one step. ``params`` is None when the network does not offer these settings."""
+    """Run one step. ``params`` is None when the network does not offer these settings.
+
+    The kinds of problem met are added to ``problems``; see worth_another_try."""
     _release_turn()
     in_lane = _in_network_lane()
     wanted = _enabled(config, job_id)
@@ -156,6 +159,8 @@ def _offload(
                            left)
             if outcome is None:
                 return True
+            if problems is not None:
+                problems.append(outcome)
             trying = outcome not in _FINAL
         if not in_lane or _take_turn(config):
             return False
@@ -208,6 +213,11 @@ def _try(app, params, inputs, wants, place, folder, config, job_id, say, log_fil
     )
     say(f"Computed on {result.node} in {elapsed:.1f} s")
     return None
+
+
+def worth_another_try(problems: Collection[str]) -> bool:
+    """Whether the network may do better with a later part of a step it did not do."""
+    return not any(kind in _FINAL for kind in problems)
 
 
 def _append_log(log_file: Path, app: str, params: Dict[str, Any], result) -> None:
@@ -362,16 +372,27 @@ def iqtree(fasta: Path, prefix: str, *, model: str, data_type: str, seed: int, b
                     timeout=timeout)
 
 
+def _chosen_model(report: str) -> str:
+    """The model that RAxML-NG was started with, from the command line in its log."""
+    found = re.search(
+        r"^raxml-ng --all .*?--model ([A-Z][A-Za-z0-9+_.,/{}]{0,199}) ", report, re.MULTILINE
+    )
+    if not found:
+        raise ValueError("the report does not name the model")
+    return found[1]
+
+
 @_optional
-def raxml(fasta: Path, prefix: str, resolved, metrics, *, config, job_id=None, notice=None,
-          log_file=None, timeout=None) -> bool:
+def raxml(fasta: Path, prefix: str, resolved, metrics, *, choose_model=False, problems=None,
+          config, job_id=None, notice=None, log_file=None, timeout=None) -> bool:
+    """With ``choose_model`` MOOSE runs there too, and its choice is put in ``resolved.model``."""
     starts = re.fullmatch(r"(?:pars\{(\d+)\})?,?(?:rand\{(\d+)\})?", resolved.start_tree_spec or "")
     params: Optional[Dict[str, Any]] = None
     if resolved.enable_bootstrap and resolved.bootstrap_cutoff is not None and starts and any(
         starts.groups()
-    ):
+    ) and not (choose_model and resolved.data_type != "DNA"):  # other models to choose from there
         params = {
-            "model": resolved.model,
+            "model": "auto" if choose_model else resolved.model,
             "sequence_type": "DNA" if resolved.data_type == "DNA" else "protein",
             "seed": resolved.seed,
             "parsimony_trees": int(starts[1] or 0),
@@ -387,13 +408,17 @@ def raxml(fasta: Path, prefix: str, resolved, metrics, *, config, job_id=None, n
     names.update({f"support-{metric}.newick": f"support{metric.upper()}" for metric in metrics})
 
     def place(files: Dict[str, Path]) -> None:
+        model = resolved.model
+        if choose_model:
+            model = _chosen_model(files["report.txt"].read_text(encoding="utf-8", errors="replace"))
         for stale in ("support", "supportFBP", "supportTBE"):
             Path(f"{prefix}.raxml.{stale}").unlink(missing_ok=True)
         _replace(files, {name: Path(f"{prefix}.raxml.{end}") for name, end in names.items()})
+        resolved.model = model
 
     return _offload("raxml", params, {"alignment.fasta": fasta.read_bytes()}, names, place,
                     Path(prefix).parent, config=config, job_id=job_id, notice=notice,
-                    log_file=log_file, timeout=timeout)
+                    log_file=log_file, timeout=timeout, problems=problems)
 
 
 @_optional

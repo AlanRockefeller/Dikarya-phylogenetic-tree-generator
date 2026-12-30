@@ -338,6 +338,112 @@ def test_raxml_with_a_file_missing_leaves_nothing_behind(tmp_path, config, netwo
     assert not list(tmp_path.glob("raxml_run*"))
 
 
+RAXML_TREE = "(SEQ000001:1,SEQ000002:1,(SEQ000003:1,SEQ000004:1)90:1);\n"
+RAXML_REPORT = """RAxML-NG was called at 30-Dec-2026 22:46:15 as follows:
+
+raxml-ng --all --msa /job/work/alignment.fasta --model {} --prefix /job/work/run --redo
+
+Bootstrapping converged after 50 replicates.
+"""
+
+
+def raxml_files(report=RAXML_REPORT.format("TN93+FO+G4m")):
+    return {"tree.newick": RAXML_TREE, "support-fbp.newick": RAXML_TREE,
+            "support-tbe.newick": RAXML_TREE, "bootstraps.newick": RAXML_TREE * 50,
+            "model.txt": "TN93{1/2}+FO, noname = 1-600\n", "report.txt": report}
+
+
+@pytest.fixture
+def raxml_here(monkeypatch):
+    """What this server ran itself: "moose" and "tree"."""
+    ran = []
+
+    def moose(fasta, params, config, logger, job_id):
+        ran.append("moose")
+        return "HKY+FO", fasta
+
+    def tree(cmd, **_kwargs):
+        ran.append("tree")
+        assert cmd[cmd.index("--model") + 1] == "HKY+FO"
+        prefix = cmd[cmd.index("--prefix") + 1]
+        Path(f"{prefix}.raxml.supportFBP").write_text(RAXML_TREE)
+        return 0, "", ""
+
+    monkeypatch.setattr(tbs, "_check_raxml_feature", lambda _config, _flag: True)
+    monkeypatch.setattr(tbs, "_run_moose", moose)
+    monkeypatch.setattr(tbs, "run_command", tree)
+    return ran
+
+
+def whole_raxml_step(tmp_path, config, **changes):
+    alignment = big_fasta(tmp_path / "alignment.fasta", count=4)
+    (tmp_path / "tree").mkdir()
+    settings = dict(method="raxml", model="GTR+G", moose_enabled=True, enable_bootstrap=True)
+    return tbs._run_raxml(
+        alignment, tmp_path / "tree" / "tree_original.newick",
+        tmp_path / "tree" / "tree_original.nexus", TreeBuilderParams(**{**settings, **changes}),
+        config, logging.getLogger("test"),
+    )
+
+
+def test_raxml_model_and_tree_in_one_go(tmp_path, config, network, raxml_here):
+    network.answers = [raxml_files()]
+    model, chosen_by, metadata = whole_raxml_step(tmp_path, config)
+    assert (model, chosen_by) == ("TN93+FO+G4m", "MOOSE") and not raxml_here
+    assert [call.params["model"] for call in network.calls] == ["auto"]
+    assert metadata["parameters_applied"]["model"] == "TN93+FO+G4m"
+    assert metadata["parameters_applied"]["moose_enabled"] is True
+    assert metadata["parameters_requested"]["model"] == "GTR+G"
+    assert not metadata["parameter_warnings"]
+    assert "name 3|x" in (tmp_path / "tree" / "tree_original.newick").read_text()
+
+
+def test_raxml_without_moose_keeps_its_model(tmp_path, config, network, raxml_here):
+    network.answers = [raxml_files(RAXML_REPORT.format("GTR+G"))]
+    model, chosen_by, _ = whole_raxml_step(tmp_path, config, moose_enabled=False)
+    assert (model, chosen_by) == ("GTR+G", None) and not raxml_here
+    assert [call.params["model"] for call in network.calls] == ["GTR+G"]
+
+
+def test_raxml_tries_the_network_again_for_the_tree(tmp_path, config, network, raxml_here):
+    """No computer was free at first, and one may be after choosing the model here."""
+    network.answers = [NotDone("not-started", "busy"), raxml_files()]
+    model, chosen_by, _ = whole_raxml_step(tmp_path, config)
+    assert (model, chosen_by) == ("HKY+FO", "MOOSE") and raxml_here == ["moose"]
+    assert [call.params["model"] for call in network.calls] == ["auto", "HKY+FO"]
+
+
+@pytest.mark.parametrize("answer", [
+    NotDone("failed", "it broke"), NotDone("too-slow", "hours"), NotDone("refused", "expired"),
+    raxml_files("no command line"), raxml_files(RAXML_REPORT.format("../x")),
+])
+def test_raxml_that_failed_there_is_not_sent_again(
+    tmp_path, config, network, raxml_here, answer
+):
+    network.answers = [answer]
+    model, chosen_by, _ = whole_raxml_step(tmp_path, config)
+    assert (model, chosen_by) == ("HKY+FO", "MOOSE") and raxml_here == ["moose", "tree"]
+    assert len(network.calls) == 1
+
+
+def test_raxml_waits_for_its_turn_here_in_the_lane(
+    tmp_path, config, network, raxml_here, in_lane
+):
+    network.answers = [NotDone("failed", "it broke")]
+    whole_raxml_step(tmp_path, config)
+    assert raxml_here == ["moose", "tree"] and network_compute._local_turn is not None
+
+
+def test_raxml_chooses_models_for_protein_here(tmp_path, config, network):
+    settings = resolved(data_type="AA", model="")
+    (tmp_path / "a.fasta").write_text(">SEQ000001\nMKLV\n")
+    assert not network_compute.raxml(
+        tmp_path / "a.fasta", str(tmp_path / "raxml_run"), settings, tbs.RAXML_BOOTSTRAP_METRICS,
+        choose_model=True, config=config,
+    )
+    assert not network.calls and settings.model == ""
+
+
 @pytest.mark.parametrize("runs", [1, 2])
 def test_mrbayes_replaces_what_an_earlier_run_left(tmp_path, config, network, runs):
     nexus = tmp_path / "mrbayes_input.nex"

@@ -937,7 +937,8 @@ def _run_moose(
     
     prefix = str(alignment_fasta.parent / "moose_run")
     
-    # Constrained search space
+    # Constrained search space. The network's RAxML-NG app has the same DNA options built in
+    # (apps/raxml/app.py in the mycohome repository): change them together.
     # DNA: GTR, HKY, TN93. RHAS: G, I+G
     # AA: LG, JTT, WAG. RHAS: G, I+G
     if params.data_type == "DNA":
@@ -1212,19 +1213,58 @@ def _run_raxml(
         )
         resolved.bootstrap_cutoff = None
 
-    # 3. Handle MOOSE
-    moose_mapping = None
+    # 3. Handle Early Stopping Flag
+    if resolved.enable_early_stopping and not has_early_stop_support:
+        task_logger.warning("Early stopping requested but not supported/found in help. Disabling.")
+        resolved.enable_early_stopping = False
+        resolved.warnings.append(
+            "Early stopping was requested but is unsupported by the installed "
+            "RAxML-NG; it was disabled."
+        )
+
+    # 4. Prepare the input
+    from app.services import network_compute
+
+    run_moose = resolved.enable_moose and has_moose_support
+    prefix = str(output_newick.parent / "raxml_run")
+    log_file = output_newick.parent.parent / "logs" / "tree_builder.log"
+    sanitized_fasta = output_newick.parent / (
+        "raxml_input_moose_sanitized.fasta" if run_moose else "raxml_input_sanitized.fasta"
+    )
+    name_mapping = sanitize_fasta_headers(alignment_fasta, sanitized_fasta)
+
+    outgroup_tip = None
+    if resolved.outgroup:
+        from app.services.raxml_validator import resolve_outgroup_id
+        outgroup_tip = resolve_outgroup_id(resolved.outgroup, name_mapping)
+        if not HAS_BIOPYTHON:
+            raise RuntimeError("The requested outgroup rooting requires Biopython.")
+
+    network_problems: list[str] = []
+
+    def build_on_network(**kwargs) -> bool:
+        return network_compute.raxml(
+            sanitized_fasta, prefix, resolved, RAXML_BOOTSTRAP_METRICS, config=config,
+            job_id=job_id, notice=_make_log_callback(job_id, "tree", "stdout"), log_file=log_file,
+            timeout=_tool_timeout_seconds(config, "RAxML"), **kwargs,
+        )
+
+    # 5. Handle MOOSE
     model_selected_by = None
     moose_applied = False
+    built = False
 
     if resolved.enable_moose:
         if has_moose_support:
-            sanitized_fasta_moose = output_newick.parent / "raxml_input_moose_sanitized.fasta"
-            moose_mapping = sanitize_fasta_headers(alignment_fasta, sanitized_fasta_moose)
-
-            best_model, _ = _run_moose(
-                sanitized_fasta_moose, resolved, config, task_logger, job_id
-            )
+            # The network chooses the model and builds the tree in one go.
+            built = build_on_network(choose_model=True, problems=network_problems)
+            if built:
+                best_model = resolved.model
+                task_logger.info(f"Using MOOSE-selected model: {best_model}")
+            else:
+                best_model, _ = _run_moose(
+                    sanitized_fasta, resolved, config, task_logger, job_id
+                )
             if best_model:
                 resolved.model = best_model
                 model_selected_by = "MOOSE"
@@ -1254,45 +1294,15 @@ def _run_raxml(
             f"No usable model remained after model selection; applied the "
             f"{resolved.data_type} default {resolved.model}."
         )
-            
-    # 4. Handle Early Stopping Flag
-    if resolved.enable_early_stopping and not has_early_stop_support:
-        task_logger.warning("Early stopping requested but not supported/found in help. Disabling.")
-        resolved.enable_early_stopping = False
-        resolved.warnings.append(
-            "Early stopping was requested but is unsupported by the installed "
-            "RAxML-NG; it was disabled."
-        )
 
-    # 5. Prepare Main Run
-    prefix = str(output_newick.parent / "raxml_run")
+    # 6. Main Run
     threads = _get_thread_count(params)
-    
-    if moose_mapping:
-        sanitized_fasta = sanitized_fasta_moose
-        name_mapping = moose_mapping
-    else:
-        sanitized_fasta = output_newick.parent / "raxml_input_sanitized.fasta"
-        name_mapping = sanitize_fasta_headers(alignment_fasta, sanitized_fasta)
-
-    outgroup_tip = None
-    if resolved.outgroup:
-        from app.services.raxml_validator import resolve_outgroup_id
-        outgroup_tip = resolve_outgroup_id(resolved.outgroup, name_mapping)
-        if not HAS_BIOPYTHON:
-            raise RuntimeError("The requested outgroup rooting requires Biopython.")
-    
     cmd = _get_raxml_cmd(resolved, config, sanitized_fasta, prefix, threads)
-    
-    log_file = output_newick.parent.parent / "logs" / "tree_builder.log"
 
-    from app.services import network_compute
+    if not built and network_compute.worth_another_try(network_problems):
+        built = build_on_network()
 
-    if network_compute.raxml(
-        sanitized_fasta, prefix, resolved, RAXML_BOOTSTRAP_METRICS, config=config, job_id=job_id,
-        notice=_make_log_callback(job_id, "tree", "stdout"), log_file=log_file,
-        timeout=_tool_timeout_seconds(config, "RAxML"),
-    ):
+    if built:
         pass  # The files are where RAxML-NG would have put them.
     elif job_id:
         from app.workers.events import publish_command
@@ -1320,7 +1330,7 @@ def _run_raxml(
         if returncode != 0:
             raise RuntimeError(tool_failure_message("RAxML", returncode))
             
-    # 6. Output Handling
+    # 7. Output Handling
     best_tree = Path(f"{prefix}.raxml.bestTree")
     # With --bs-metric fbp,tbe RAxML-NG writes one support tree per metric and
     # no bare .raxml.support; that name is kept as a fallback for a binary
@@ -1353,7 +1363,7 @@ def _run_raxml(
         tbe_tree_path = output_newick.with_name(f"{output_newick.stem}_tbe.newick")
         shutil.copy(support_tbe, tbe_tree_path)
     
-    # 7. Post-Processing: Outgroup Rerooting
+    # 8. Post-Processing: Outgroup Rerooting
     applied_outgroup = None
     if resolved.outgroup and HAS_BIOPYTHON:
         try:
@@ -1377,7 +1387,7 @@ def _run_raxml(
             "tree support is unavailable."
         )
 
-    # 8. Final Name Restoration & Nexus Conversion
+    # 9. Final Name Restoration & Nexus Conversion
     restore_tree_names(output_newick, name_mapping)
     _convert_newick_to_nexus(output_newick, output_nexus,
                              rooted=True if applied_outgroup else None)

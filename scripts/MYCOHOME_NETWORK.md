@@ -28,8 +28,13 @@ The connection is the user service `mycohome-tunnel` of `tree`. To put the token
     install -d -m 0755 /etc/mycohome
     install -o root -g dikarya -m 0640 /home/tree/.config/mycohome/token /etc/mycohome/dikarya.token
 
+RAxML-NG's model (MOOSE) is chosen on the network too, in the same job as the tree. If no computer
+takes that job, MOOSE runs here and the network is asked once more for the tree alone. After a job
+that failed there, both run here.
+
 What stays here: small alignments and small Quick Trees, for which sending costs more than it
-saves; FastTree and NJ; model selection; RAxML-NG without bootstraps; continuing a MrBayes run. A
+saves; FastTree and NJ; MrBayes' model selection; RAxML-NG without bootstraps, and its model
+selection for proteins; continuing a MrBayes run. A
 MrBayes run made on the network leaves no checkpoint, so it is not continued when it has not
 converged. It keeps its tree and the usual warning.
 
