@@ -1500,6 +1500,11 @@ def get_job_log(job_id, log_name):
         from io import BytesIO
         from app.services.tool_progress import tree_builder_log
         log_path = BytesIO(tree_builder_log(job_dir))
+    elif log_name == "pipeline":  # as in the internal route
+        from io import BytesIO
+        from app.services.log_context import without_key_details
+        text = log_path.read_text(encoding="utf-8", errors="replace")
+        log_path = BytesIO(without_key_details(text).encode("utf-8"))
     return send_file(log_path, mimetype="text/plain", as_attachment=False,
                      download_name=LOG_NAMES[log_name])
 

@@ -179,9 +179,17 @@ def summarize_job_params(job_params: dict) -> dict:
     return summary
 
 
+class _JobLogHandler(logging.FileHandler):
+    """Anyone with the job's link can open this file."""
+
+    def format(self, record):
+        from app.services.log_context import without_key_details
+        return without_key_details(super().format(record))
+
+
 def _add_job_log_handler(job_id, log_file):
     """Capture all service logs for this job, without cross-job leakage."""
-    handler = logging.FileHandler(log_file)
+    handler = _JobLogHandler(log_file)
     handler.addFilter(JobContextFilter(job_id))
     # UTC, matching every other Dikarya log timestamp and what the log digest
     # assumes when it reads a timestamp carrying no offset.

@@ -7446,9 +7446,9 @@ def _build_snapshot(job_id: str) -> dict:
 
     # Get RQ job meta
     try:
-        from app.workers.queue import get_queue
-        q = get_queue()
-        rq_job = q.fetch_job(job_id)
+        # Whichever queue it is on: a MrBayes or RAxML job is not on the default one.
+        from app.workers.queue import _fetch_phylo_job
+        rq_job = _fetch_phylo_job(job_id)
         if rq_job and rq_job.meta:
             job_info["meta"] = rq_job.meta
     except Exception:
@@ -7520,15 +7520,18 @@ def _build_snapshot(job_id: str) -> dict:
     
     from app.services import tool_progress
     job_info["progress"] = tool_progress.latest(job_id)
+    job_info["feed"] = tool_progress.feed(job_id)
 
-    # Read log tails (generous limits to capture most output for completed jobs)
+    # Read log tails (generous limits to capture most output for completed jobs).
+    # Not pipeline.log: it is written for troubleshooting, and has its own tab.
     logs_dir = job_dir / "logs"
     log_tails = {
-        "pipeline": _read_log_tail(logs_dir / "pipeline.log", max_lines=500),
         "alignment": tool_progress.worth_showing(
             "align", _read_log_tail(logs_dir / "alignment.log", max_lines=500)),
-        "tree_builder": tool_progress.worth_showing(
-            "tree", _read_log_tail(logs_dir / "tree_builder.log", max_lines=1000)),
+        # The limit is on what is shown: MrBayes ends with 3,000 lines of tables,
+        # which are hidden, and what matters comes before them.
+        "tree_builder": tool_progress.worth_showing("tree", _read_log_tail(
+            logs_dir / "tree_builder.log", max_bytes=1_000_000, max_lines=20000))[-1000:],
     }
     
     return {
@@ -7861,6 +7864,13 @@ def download_log(job_id, log_name):
             as_attachment=True,
             download_name=f"{job_id}_{log_files[log_name]}"
         )
+
+    if log_name == "pipeline":
+        # Jobs from before 2026-12-31 have details of the API keys in theirs.
+        from io import BytesIO
+        from app.services.log_context import without_key_details
+        text = log_path.read_text(encoding="utf-8", errors="replace")
+        log_path = BytesIO(without_key_details(text).encode("utf-8"))
     
     return send_file(
         log_path,

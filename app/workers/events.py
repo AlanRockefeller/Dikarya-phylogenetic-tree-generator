@@ -439,8 +439,9 @@ def publish_overview(job_id: str, message: str, icon: str = STATE_RUNNING,
     }
     if key:
         payload["key"] = key
-    # The feed itself is Redis PubSub only, so once the stream closes there is
-    # no record of what the user was told. Mirroring the line into the job's
+    from app.services import tool_progress
+    tool_progress.keep_message(job_id, message, payload["icon"], key)
+    # That copy, for a reloaded page, goes after two days. Mirroring the line into the job's
     # pipeline.log costs nothing (the root handler installed by
     # _add_job_log_handler picks it up through the job context) and makes the
     # Activity Feed replayable when debugging a finished job.

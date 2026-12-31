@@ -305,6 +305,18 @@ class ContextFormatter(logging.Formatter):
         return f"{first} {suffix}{separator}{rest}"
 
 
+_KEY_DETAILS_RE = re.compile(r",? ?\b(?:api_)?key_(?:source|env|len|sha256)=\S*")
+
+
+def without_key_details(text: str) -> str:
+    """``text`` without what a log line says about an API key (setting, length, hash).
+
+    That helps the site owner in worker.log. A job's own log can be opened by
+    anyone who has the job's link, so it must not be there.
+    """
+    return _KEY_DETAILS_RE.sub("", text)
+
+
 class JobContextFilter(logging.Filter):
     """Allow only records for one application job into its pipeline log."""
     def __init__(self, job_id):
