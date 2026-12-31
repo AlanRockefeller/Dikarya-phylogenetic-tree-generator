@@ -744,23 +744,33 @@ body.tree-expanded #btn-fullscreen i::before {
         display: flex;
     }
 
+    /* Sticks below the sticky site header (.dk-header: a 56px or 60px bar plus its 1px
+       border), which would otherwise cover it. Expanded mode has no header above it. */
+    :root {
+        --tree-header-height: 61px;
+    }
+
     #tree-mobile-toolbar {
         position: sticky;
-        top: 0;
+        top: var(--tree-header-height);
         z-index: 35;
         display: grid;
         grid-template-columns: repeat(7, minmax(0, 1fr));
         gap: 0.25rem;
         padding: 0.35rem;
-        background: rgba(255, 255, 255, 0.96);
+        background: #fff;
         border: 1px solid #e5e7eb;
         border-radius: 0.6rem;
         box-shadow: 0 2px 8px rgba(0, 0, 0, 0.12);
     }
 
+    body.tree-expanded #tree-mobile-toolbar {
+        top: 0;
+    }
+
     .dark #tree-mobile-toolbar {
         color: #f3f4f6;
-        background: rgba(17, 24, 39, 0.97);
+        background: #111827;
         border-color: #374151;
     }
 
@@ -1539,6 +1549,13 @@ body.tree-expanded #btn-fullscreen i::before {
     color: #7b8a80;
 }
 
+/* Matches the site header's compact bar in site_shell.css. */
+@media (pointer: coarse) and (max-width: 767px) {
+    :root {
+        --tree-header-height: 57px;
+    }
+}
+
 /* Status message. A zero-height sticky anchor sits directly above the tree, so the
    message floats over the top of the tree rather than pushing it down, and stays in
    view below the sticky site nav while the page scrolls. */
@@ -1581,6 +1598,70 @@ body.tree-expanded #btn-fullscreen i::before {
 
 .dark #tree-status-dock #status-message[data-status-type="danger"] {
     background-color: #450a0a;
+}
+
+/* Touch screens have no room for a message over the tree, so it takes the place of the
+   one-line mode strip directly above the dock ("Navigate mode: ..."): the tree is neither
+   covered nor moved. A longer message is cut to that line and a tap opens it downwards;
+   showStatus() sets .is-truncated and .is-expanded. A lasting message scrolls away with
+   the strip, under the toolbar (z-index 35); a timed one (.is-timed) stays just below
+   the toolbar. */
+@media (pointer: coarse) {
+    #tree-status-dock {
+        position: relative;
+        top: 0;
+        z-index: 34;
+    }
+
+    /* Header, then the toolbar (46px buttons, 0.35rem padding, borders), then the strip
+       (30px and its 0.3rem margins): where the dock sits when the toolbar starts to stick. */
+    body:not(.tree-expanded) #tree-status-dock:has(> #status-message.is-timed) {
+        position: sticky;
+        top: calc(var(--tree-header-height) + 78px + 1.3rem);
+    }
+
+    #tree-status-dock #status-message {
+        top: auto;
+        bottom: 0.3rem;
+        left: 0;
+        right: 0;
+        transform: none;
+        width: auto;
+        max-width: none;
+        min-height: 30px;
+        padding: 0.3rem 0.6rem;
+        overflow: hidden;
+        font-size: 0.75rem;
+        line-height: 1.15rem;
+        text-align: center;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        box-shadow: none;
+    }
+
+    #tree-status-dock #status-message.is-truncated {
+        padding-right: 1.6rem;
+        text-align: left;
+    }
+
+    #tree-status-dock #status-message.is-truncated::after {
+        content: "\25BE";
+        position: absolute;
+        right: 0.6rem;
+    }
+
+    #tree-status-dock #status-message.is-expanded {
+        top: calc(-0.3rem - 30px);
+        bottom: auto;
+        text-align: left;
+        white-space: normal;
+        box-shadow: 0 4px 14px rgba(0, 0, 0, 0.15);
+    }
+
+    /* The strip can wrap to two lines on a narrow phone; do not let it show around the message. */
+    #tree-mobile-mode-status:has(+ #tree-status-dock > #status-message:not(.hidden)) {
+        visibility: hidden;
+    }
 }
 
 /* Alan 9/24/26 - Type-specimen badge (the gold superscript "T" drawn by

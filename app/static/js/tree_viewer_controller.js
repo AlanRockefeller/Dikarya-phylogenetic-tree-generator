@@ -81,6 +81,8 @@ document.addEventListener('DOMContentLoaded', async () => {
     // previous one. Without this, an earlier timed message (e.g. "...completed.")
     // hides a later sticky message when its old timeout fires.
     let statusHideTimer = null;
+    // Alan 12/26/26 - Touch devices show the status in the one-line strip under the mobile toolbar.
+    const isTouchViewer = () => Boolean(window.matchMedia?.('(pointer: coarse)')?.matches);
     function showStatus(msg, type, timeout = 0) {
         if (!statusMsg) return;
         if (statusHideTimer) { clearTimeout(statusHideTimer); statusHideTimer = null; }
@@ -97,7 +99,15 @@ document.addEventListener('DOMContentLoaded', async () => {
         // opaque now that the message floats over the tree instead of sitting on a card.
         statusMsg.dataset.statusType = colorMap[type] ? type : 'info';
         statusMsg.textContent = msg;
-        statusMsg.classList.remove('hidden');
+        statusMsg.classList.remove('hidden', 'is-truncated', 'is-expanded');
+        // Alan 12/26/26 - On a phone a long message covered the tree. It is now cut to one line
+        // in the strip (see tree_viewer.css) and a tap opens it. Errors open in full, because
+        // they time out and must be readable without a tap.
+        statusMsg.classList.toggle('is-timed', timeout > 0);
+        if (isTouchViewer()) {
+            if (type === 'danger') statusMsg.classList.add('is-expanded');
+            else if (statusMsg.scrollWidth > statusMsg.clientWidth) statusMsg.classList.add('is-truncated');
+        }
         if (timeout > 0) statusHideTimer = setTimeout(() => statusMsg.classList.add('hidden'), timeout);
     }
 
@@ -105,6 +115,12 @@ document.addEventListener('DOMContentLoaded', async () => {
     // dismisses it; otherwise a sticky message would cover those tips until the next one.
     statusMsg?.addEventListener('click', () => {
         if (statusHideTimer) { clearTimeout(statusHideTimer); statusHideTimer = null; }
+        // Alan 12/26/26 - First tap on a cut-off message opens it; the next one dismisses it.
+        if (statusMsg.classList.contains('is-truncated')) {
+            statusMsg.classList.remove('is-truncated');
+            statusMsg.classList.add('is-expanded');
+            return;
+        }
         statusMsg.classList.add('hidden');
     });
 
@@ -3173,15 +3189,27 @@ document.addEventListener('DOMContentLoaded', async () => {
         return info.warnings.filter(Boolean).map(String).join(' ');
     }
 
+    // Alan 12/26/26 - The Auto root prompt, worded for the controls this visitor has. Empty in
+    // view-only mode: someone following a shared link cannot set a sequence of interest.
+    // VIEW_ONLY uses the same owner test as the server's edit check (check_job_access).
+    function sequenceOfInterestPrompt() {
+        if (window.VIEW_ONLY) return '';
+        if (isTouchViewer()) {
+            return "Auto root needs your sequence of interest. Tap Select, tap the sequence, "
+                + "then open More and tap \"Set Sequence of Interest\".";
+        }
+        return "Auto root needs to know which sequence you care about. "
+            + "Click the sequence of interest, then press \"Set Sequence of Interest\".";
+    }
+
     function rootingFinalStatus(mode, result) {
         needsSequenceOfInterest = !!(result && result.needs_sequence_of_interest);
         const info = (result && result.rooting_info) || {};
         if (needsSequenceOfInterest) {
-            return {
-                msg: "Click the sequence you care about, then press \"Set Sequence of Interest\"; Auto root will then choose a useful display root from the other high-quality hits.",
-                type: "warning",
-                timeout: 0
-            };
+            // Alan 12/30/26 - Both places that raise this prompt go through
+            // sequenceOfInterestPrompt(), so nobody without edit access is ever shown it.
+            const soiPrompt = sequenceOfInterestPrompt();
+            return soiPrompt ? { msg: soiPrompt, type: "warning", timeout: 0 } : null;
         }
         if (info.chosen_by === 'midpoint_fallback') {
             return { msg: `Auto root fell back to midpoint (${info.reason || 'no_acceptable_candidates'}).`, type: "warning", timeout: 6000 };
@@ -3471,11 +3499,9 @@ document.addEventListener('DOMContentLoaded', async () => {
                 const loadedMode = (loadedTreeState.root_mode || '').toLowerCase();
                 const loadedInfo = loadedTreeState.rooting_info || {};
                 if (needsSequenceOfInterest && loadedMode === 'auto') {
-                    showStatus(
-                        "Auto root needs to know which sequence you care about. " +
-                        "Click the sequence of interest, then press \"Set Sequence of Interest\".",
-                        "warning"
-                    );
+                    // Alan 12/26/26 - Only prompt people who can act on it, not view-only visitors.
+                    const soiPrompt = sequenceOfInterestPrompt();
+                    if (soiPrompt) showStatus(soiPrompt, "warning");
                 // Alan 5/31/26 - On initial page load (not post-action reloads), tell the user
                 // which sequence auto root chose as the outgroup when the tree opens already auto-rooted.
                 } else if (!opts.fromAction && loadedMode === 'auto' && (loadedInfo.chosen_by === 'auto' || loadedInfo.chosen_by === 'most_divergent_hit') && loadedInfo.chosen_root_target) {
@@ -3851,6 +3877,13 @@ document.addEventListener('DOMContentLoaded', async () => {
         const showSupport = getEl('cb-show-support');
         const mobileShowSupport = getEl('mobile-show-support');
         if (showSupport && mobileShowSupport) mobileShowSupport.checked = showSupport.checked;
+        // Alan 12/26/26 - The sheet had no Set Sequence of Interest, so phones could not answer
+        // the Auto root prompt. It shows and enables exactly when the toolbar button does.
+        const mobileSetSoi = getEl('btn-mobile-set-soi');
+        if (mobileSetSoi && btnSetSoi) {
+            mobileSetSoi.classList.toggle('hidden', btnSetSoi.classList.contains('hidden'));
+            mobileSetSoi.disabled = btnSetSoi.disabled;
+        }
         document.querySelectorAll('[data-mobile-value-for]').forEach((output) => {
             // A number input (font sizes) or a text readout (tip label gap).
             const source = getEl(output.dataset.mobileValueFor);

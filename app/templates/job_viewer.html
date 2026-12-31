@@ -1136,7 +1136,8 @@
         </div>
         {# Zero-height sticky anchor: the status message floats over the top of the tree
            instead of pushing it down. It sits with the tree rather than with the desktop
-           controls, so it is also visible on touch devices, where those are hidden. #}
+           controls, so it is also visible on touch devices, where those are hidden. There
+           it covers the mode strip just above instead of the tree (see tree_viewer.css). #}
         <div id="tree-status-dock">
             <div id="status-message" class="hidden px-4 py-2 rounded-lg text-sm" role="alert"
                 title="Click to dismiss"></div>
@@ -1448,6 +1449,10 @@
                     <button type="button" data-mobile-trigger="btn-add-sequences-link"><i class="fa fa-plus-circle"></i> Add seq</button>
                     {% endif %}
                     <button type="button" data-mobile-trigger="btn-recompute"><i class="fa fa-sync"></i> Recompute</button>
+                    {% if not view_only %}
+                    {# Shown by syncMobileSheetState() only while #btn-set-soi is. #}
+                    <button type="button" id="btn-mobile-set-soi" class="hidden" data-mobile-trigger="btn-set-soi"><i class="fa fa-crosshairs"></i> Set Sequence of Interest</button>
+                    {% endif %}
                 </div>
             </section>
             <section>
@@ -2040,7 +2045,7 @@
 
 <script src="{{ url_for('static', filename='js/tree_map_view.js') }}?v=12"></script>
 
-<script data-viewer-critical="true" src="{{ url_for('static', filename='js/tree_viewer_controller.js') }}?v=134"></script>
+<script data-viewer-critical="true" src="{{ url_for('static', filename='js/tree_viewer_controller.js') }}?v=136"></script>
 
 {% include 'partials/alignment_viewer_modal.html' %}
 {% include 'partials/tree_naming_modal.html' %}
