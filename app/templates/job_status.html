@@ -523,6 +523,8 @@
                 </div>
                 <p id="current-step-detail" class="text-gray-600 dark:text-gray-300 text-sm skeleton">Initializing...
                 </p>
+                <!-- What the tool is doing now. Not aria-live: it changes every second. -->
+                <p id="current-step-progress" class="hidden mt-2 text-base font-medium text-gray-900 dark:text-white tabular-nums"></p>
                 <p id="current-step-time" class="text-xs text-gray-400 mt-2 font-mono"></p>
                 <!-- Shown by job_status.js once the job is complete. The main View button
                      is at the foot of the page, below the fold on a phone, and a visitor
@@ -651,8 +653,9 @@
                         <div id="pane-terminal" class="tab-content active p-0 h-full flex flex-col">
                             <div
                                 class="flex justify-between items-center p-2 bg-gray-800/50 border-b border-gray-700/50 text-xs">
-                                <span class="text-gray-400 font-semibold uppercase tracking-wider ml-2">Live
+                                <span class="text-gray-400 ml-2"><span class="font-semibold uppercase tracking-wider">Live
                                     Output</span>
+                                    <span class="hidden sm:inline ml-2">Full logs: Align and Tree tabs</span></span>
                                 <div class="flex items-center gap-3 mr-2">
                                     <label class="flex items-center gap-1 cursor-pointer hover:text-white transition">
                                         <input type="checkbox" id="autoscroll-checkbox" checked
@@ -822,7 +825,7 @@
 {% endblock %}
 
 {% block scripts %}
-<script src="{{ url_for('static', filename='js/job_status.js') }}?v=31"></script>
+<script src="{{ url_for('static', filename='js/job_status.js') }}?v=32"></script>
 <script>
     // Downloads dropdown. The completed job's downloads are its primary output, so
     // they must be reachable with a mouse, a keyboard and a finger alike.

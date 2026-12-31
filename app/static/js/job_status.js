@@ -62,6 +62,8 @@ class JobStatusClient {
             currentStepCard: document.getElementById('current-step-card'),
             currentStepName: document.getElementById('current-step-name'),
             currentStepDetail: document.getElementById('current-step-detail'),
+            // Alan 12/31/26 - One line, replaced in place, saying what the running tool is doing.
+            currentStepProgress: document.getElementById('current-step-progress'),
             currentStepTime: document.getElementById('current-step-time'),
             overviewFeed: document.getElementById('overview-feed'),
             terminalContent: document.getElementById('terminal-content'),
@@ -381,7 +383,13 @@ class JobStatusClient {
                 // so a long alignment reads as working rather than stalled.
                 if (step.state === 'running' && job.status === 'running') {
                     this._setLiveEntry(startItem, step.started_at ? step.started_at * 1000 : null);
+                    // Alan 12/31/26 - Restore the progress line after a reload or reconnect.
+                    this.renderStepProgress(job.progress?.[stepKey]?.status?.message);
                 }
+                // Alan 12/31/26 - Milestones reached so far, with the keys the live ones carry.
+                (job.progress?.[stepKey]?.milestones || []).forEach(note => {
+                    this.appendOverview({ message: note.message, icon: 'done', ts: note.ts, key: note.key });
+                });
             }
 
             if (step.state === 'done') {
@@ -502,6 +510,11 @@ class JobStatusClient {
             case 'heartbeat':
                 this.handleHeartbeat(event);
                 break;
+            // Alan 12/31/26 - See app/services/tool_progress.py.
+            case 'progress':
+                this._noteActivity();
+                this.renderStepProgress(event.message);
+                break;
             case 'metric':
                 // Optional: could update specific UI elements
                 console.log('Metric:', event);
@@ -598,6 +611,8 @@ class JobStatusClient {
         // Add to overview
         this._noteActivity();
         this._freezeLiveEntry();
+        // Alan 12/31/26 - The tool has exited, so its last progress line no longer holds.
+        this.renderStepProgress('');
         // Alan 12/23/26 - See _isQuietStep.
         if (this._isQuietStep(event.step)) return;
         const started = this._stepStarts[event.step];
@@ -718,7 +733,17 @@ class JobStatusClient {
         return card;
     }
 
+    // Alan 12/31/26 - An empty message hides the line.
+    renderStepProgress(message) {
+        const el = this.elements.currentStepProgress;
+        if (!el) return;
+        el.textContent = message || '';
+        el.classList.toggle('hidden', !message);
+    }
+
     updateCurrentStep(name, detail, status) {
+        // Alan 12/31/26 - A new step starts without the old one's progress line.
+        this.renderStepProgress('');
         const card = this.setCurrentStepState(status);
         card.style.display = 'block';
 
@@ -728,6 +753,8 @@ class JobStatusClient {
 
     updateCurrentStepFailed(event) {
         this.setCurrentStepState('failed');
+        // Alan 12/31/26 - The error takes the place of the progress line.
+        this.renderStepProgress('');
 
         // Alan 12/23/26 - The step's label, not its key ("tree Failed").
         this.elements.currentStepName.textContent =
@@ -1017,6 +1044,8 @@ class JobStatusClient {
         const card = this.setCurrentStepState('completed');
         this.elements.currentStepName.textContent = 'Pipeline Complete';
         this.elements.currentStepDetail.textContent = 'Ready to view results';
+        // Alan 12/31/26 - Nothing is running any more.
+        this.renderStepProgress('');
         // Alan 11/18/26 - A visitor returning to a finished job is not redirected, and the
         // View button sits at the foot of the page, far below the fold on a phone (one
         // visitor reopened this page twice and never reached the tree). Offer it in this
@@ -1279,6 +1308,10 @@ document.addEventListener('DOMContentLoaded', () => {
 
             const logText = await response.text();
             content.textContent = logText || '(Empty log)';
+
+            // Alan 12/31/26 - While the job runs its logs still grow, so opening the tab
+            // again fetches them again. The live terminal no longer repeats them.
+            if (!['completed', 'failed'].includes(window.jobStatusClient?.lastStatus)) return;
 
             // Mark as loaded
             if (logName === 'pipeline') window.pipelineLogLoaded = true;

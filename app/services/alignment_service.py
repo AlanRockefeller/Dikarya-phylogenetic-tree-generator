@@ -333,23 +333,18 @@ def _get_thread_count():
 
 
 def _make_log_callback(job_id: Optional[str], step: str, stream: str):
-    """Create a callback function for streaming output to Redis."""
-    if not job_id:
-        return None
-    
-    from app.workers.events import publish_log
-    
-    def callback(line: str):
-        publish_log(job_id, step, stream, line)
-    
-    return callback
+    """Callback that turns the tool's output into live updates on the status page."""
+    from app.services.tool_progress import live_output
+
+    return live_output(job_id, step, stream)
 
 
 # MAFFT reports one stderr line per pairwise comparison and per progressive
 # step. On a 484-sequence job that is ~105,000 of the log's 107,000 lines, and
 # across var/jobs it accounted for 92% of the 0.77 GiB of alignment.log. The
 # lines carry no information once the run is over -- they are a progress bar --
-# so they are streamed live to the UI but not persisted.
+# so the UI turns them into one status line (tool_progress) and they are not
+# persisted.
 _MAFFT_NOISE_PATTERNS = (
     # "001-0002-0 (thread    1) identical" / "... better" / "... worse"
     re.compile(r"^\d+-\d+-\d+ \(thread\s+\d+\)\s+(identical|better|worse)\s*$"),

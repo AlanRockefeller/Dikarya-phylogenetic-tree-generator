@@ -1496,6 +1496,10 @@ def get_job_log(job_id, log_name):
     log_path = job_dir / "logs" / LOG_NAMES[log_name]
     if not validate_safe_file_path(log_path, job_dir / "logs"):
         return error_response(code="not_found", message="Log not available yet.", status=404)
+    if log_name == "tree_builder":
+        from io import BytesIO
+        from app.services.tool_progress import tree_builder_log
+        log_path = BytesIO(tree_builder_log(job_dir))
     return send_file(log_path, mimetype="text/plain", as_attachment=False,
                      download_name=LOG_NAMES[log_name])
 
@@ -1736,7 +1740,8 @@ def job_events(job_id):
                             )
                             close_reason = "terminal_completion"
                             break
-                time.sleep(0.05)
+                if message is None:  # as in the internal stream
+                    time.sleep(0.05)
         except GeneratorExit:
             close_reason = "client_disconnect"
             raise

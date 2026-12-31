@@ -475,16 +475,10 @@ def _get_thread_count(params: TreeBuilderParams) -> int:
 
 
 def _make_log_callback(job_id: Optional[str], step: str, stream: str):
-    """Create a callback function for streaming output to Redis."""
-    if not job_id:
-        return None
+    """Callback that turns the tool's output into live updates on the status page."""
+    from app.services.tool_progress import live_output
 
-    from app.workers.events import publish_log
-
-    def callback(line: str):
-        publish_log(job_id, step, stream, line)
-
-    return callback
+    return live_output(job_id, step, stream)
 
 
 def _tool_time_limit_hours(config: Config, tool: str) -> float:
@@ -961,8 +955,10 @@ def _run_moose(
     ]
     
     if job_id:
+        from app.services.tool_progress import publish_status
         from app.workers.events import publish_command
         publish_command(job_id, "tree", cmd)
+        publish_status(job_id, "tree", "Testing substitution models")
     
     log_file = alignment_fasta.parent.parent / "logs" / "moose.log"
     # MOOSE model selection is RAxML-NG over the whole alignment, so it gets
@@ -1004,6 +1000,9 @@ def _run_moose(
             if selected_model and base_model and base_model[0].isalpha():
                 task_logger.info(f"MOOSE selected model configuration: {raw_model}")
                 task_logger.info(f"Using MOOSE-selected model: {selected_model}")
+                if job_id:
+                    from app.services.tool_progress import publish_milestone
+                    publish_milestone(job_id, "tree", "model", f"Best-fit model: {selected_model}")
                 return selected_model, alignment_fasta
         except Exception as exc:
             task_logger.warning(f"Could not read MOOSE model output: {exc}")
@@ -1314,6 +1313,8 @@ def _run_raxml(
         exit_code, stats = run_command_streaming(
             cmd,
             stderr_path=log_file,
+            # The live view shows a summary, so the whole output belongs in the log.
+            stdout_tee_path=log_file,
             on_stdout_line=_make_log_callback(job_id, "tree", "stdout"),
             on_stderr_line=_make_log_callback(job_id, "tree", "stderr"),
             **_tool_limits(config, "RAxML", threads),
@@ -1553,6 +1554,7 @@ def _run_iqtree(
         exit_code, stats = run_command_streaming(
             cmd,
             stderr_path=log_file,
+            stdout_tee_path=log_file,  # as for RAxML-NG
             on_stdout_line=_make_log_callback(job_id, "tree", "stdout"),  # IQ-TREE writes progress to stdout
             on_stderr_line=_make_log_callback(job_id, "tree", "stderr"),
             **_tool_limits(config, "IQ-TREE", threads),
@@ -1697,11 +1699,16 @@ _IQTREE_GAMMA_MODIFIER_RE = re.compile(r"^G\d*$")
 # posterior probabilities.
 MRBAYES_TARGET_SAMPLES_PER_RUN = 2000
 
-# Largest samplefreq used when the stop rule is on (see _run_mrbayes): every
-# 1,000 generations keeps an early stop well sampled, at the cost of up to
-# ngen/1,000 trees per run when a high ceiling is run out in full (~2.7 KB a
-# tree at 87 taxa, so ~54 MB per run at the 20M ceiling).
-MRBAYES_STOPRULE_MAX_SAMPLEFREQ = 1000
+# Largest samplefreq used when the stop rule is on (see _run_mrbayes). 500 is
+# what the old 1M default ceiling gave: small trees often stop at 400,000 to
+# 650,000 generations with a min ESS of only 200 to 300, so sampling half as
+# often would leave many of them under MRBAYES_MIN_ESS. The cost is up to
+# ngen/500 trees per run when a high ceiling is run out in full (~2.7 KB a tree
+# at 87 taxa, so ~108 MB per run at the 20M ceiling, before the weekly gzip).
+MRBAYES_STOPRULE_MAX_SAMPLEFREQ = 500
+# Same idea for the progress lines: ngen // 100 of a 20M ceiling is one line per
+# 200,000 generations, which a small tree may finish before printing three of.
+MRBAYES_STOPRULE_MAX_PRINTFREQ = 10_000
 
 # Standard convergence thresholds. ASDSF below 0.01 and PSRF within 0.02 of 1.0
 # are the values the MrBayes manual recommends; ESS >= 200 is the usual floor
@@ -1723,8 +1730,8 @@ MRBAYES_MIN_ESS = 200.0
 MRBAYES_NAN_MARKER = "Log likelihood nan"
 
 # An early-stopped run that missed ESS/PSRF is continued once, but bounded:
-# running on to the full ngen ceiling (1,000,000 by default) from a stop at
-# 20,000 is ~50x the work, on a worker that runs one job at a time. The
+# running on to the full ngen ceiling (20,000,000 by default) from a stop at
+# 400,000 is ~50x the work, on a worker that runs one job at a time. The
 # continuation ends at the EARLIEST of:
 #   - MRBAYES_CONTINUATION_MAX_FACTOR x the generations the first segment ran;
 #   - the length at which min ESS is predicted to reach MRBAYES_MIN_ESS (ESS
@@ -1916,6 +1923,7 @@ def _run_mrbayes_modelfinder(
             exit_code, stats = run_command_streaming(
                 cmd,
                 stderr_path=log_file,
+                stdout_tee_path=log_file,  # as for RAxML-NG
                 on_stdout_line=_make_log_callback(job_id, "tree", "stdout"),
                 on_stderr_line=_make_log_callback(job_id, "tree", "stderr"),
                 timeout=timeout,
@@ -2237,8 +2245,8 @@ def _run_mrbayes(
 
     # DEFAULT_MCMC_GENERATIONS is a ceiling chosen on the assumption that the
     # stop rule will cut the run short. When it cannot -- one independent run --
-    # that ceiling turns into a promise to run the whole million generations,
-    # 20x the previous default, on a worker that runs one job at a time. Only
+    # that ceiling turns into a promise to run all of its generations, 100x the
+    # fixed-run default, on a worker that runs one job at a time. Only
     # the default is reduced; a generation count the user actually asked for is
     # always honoured.
     requested_ngen = int(params.mcmc_generations or 0)
@@ -2267,9 +2275,11 @@ def _run_mrbayes(
         # many samples an early stop keeps, and ESS cannot exceed that:
         # a 20M ceiling meant samplefreq 10,000, so no stop before ~2.7M
         # generations could ever reach ESS 200 (ljv4 stopped at 280,000 with
-        # 29 samples per run). Ceilings up to 2M are unaffected.
+        # 29 samples per run). Ceilings up to 1M are unaffected.
         samplefreq = min(samplefreq, MRBAYES_STOPRULE_MAX_SAMPLEFREQ)
     printfreq = max(100, ngen // 100)
+    if stop_early:
+        printfreq = min(printfreq, MRBAYES_STOPRULE_MAX_PRINTFREQ)
     # Checkpoints must fall on sampled generations or append=yes refuses the
     # continuation ("Error appending to previous run"): it keeps the samples up
     # to the checkpoint's generation P and then requires P // (samples - 1) ==

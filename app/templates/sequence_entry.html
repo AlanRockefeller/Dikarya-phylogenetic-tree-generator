@@ -2007,7 +2007,7 @@
                     <label for="mb_gen" id="mb_gen_label" class="block text-sm font-medium text-gray-700 dark:text-gray-200 mb-2">
                         Maximum generations
                     </label>
-                    <input type="number" id="mb_gen" value="1000000" step="1000" class="w-full px-4 py-3 border border-gray-300 dark:border-journal-dark rounded-lg
+                    <input type="number" id="mb_gen" value="20000000" step="1000" class="w-full px-4 py-3 border border-gray-300 dark:border-journal-dark rounded-lg
                                   bg-white dark:bg-journal-dark text-gray-900 dark:text-gray-100
                                   focus:ring-2 focus:ring-journal-gold focus:border-transparent">
                 </div>
@@ -7823,7 +7823,7 @@
 
     // MrBayes: generations is a maximum whenever the convergence stop rule is
     // on, so these defaults must match Config.DEFAULT_MCMC_* on the server.
-    const MB_DEFAULT_MAX_GENERATIONS = 1000000;
+    const MB_DEFAULT_MAX_GENERATIONS = 20000000;
     // What a run that cannot stop itself gets instead. The ceiling above is
     // only reasonable because the stop rule is expected to end the run well
     // before it; without one, the ceiling is simply the full length of the run.
@@ -7858,7 +7858,7 @@
     /** Keep the generations field honest about what it means. With the stop
      *  rule on it is a ceiling the run is expected to duck under; with it off
      *  it is the full length of the run, so leaving the ceiling default there
-     *  would silently request 5x the work with no way to finish early. A value
+     *  would silently request 100x the work with no way to finish early. A value
      *  the user typed themselves is never overwritten. */
     function syncMrBayesGenerationsDefault() {
         const mbGen = document.getElementById('mb_gen');
@@ -7867,9 +7867,12 @@
         const label = document.getElementById('mb_gen_label');
         if (label) label.textContent = stopRule ? 'Maximum generations' : 'Generations';
         if (mbGen.dataset.userEdited === '1') return;
-        mbGen.value = stopRule
-            ? MB_DEFAULT_MAX_GENERATIONS
-            : MB_DEFAULT_FIXED_RUN_GENERATIONS;
+        mbGen.value = mbDefaultGenerations();
+    }
+
+    /** What an untouched or emptied generations field stands for. */
+    function mbDefaultGenerations() {
+        return mbStopEarlyValue() ? MB_DEFAULT_MAX_GENERATIONS : MB_DEFAULT_FIXED_RUN_GENERATIONS;
     }
 
     /** What the form is actually asking the server for. */
@@ -7882,9 +7885,8 @@
     // (tests/test_mrbayes_submission_warnings.py keeps them equal): per tier,
     // [largest sequence count or null, recommended ceiling, what past runs needed].
     const MB_GENERATION_GUIDE = [
-        [40, 1000000, '0.4 to 0.9 million'],
-        [55, 5000000, '3 to 4 million'],
-        [null, 20000000, '5 to 15 million'],
+        [55, 10000000, '0.4 to 9 million'],
+        [null, 20000000, '0.9 to 15.5 million'],
     ];
     const MB_LARGE_SEQUENCE_COUNT = 150;
     const MB_MIN_SEQUENCES = 4;
@@ -7903,14 +7905,14 @@
             const ceiling = stopEarly && runs >= 2;
             warnings.push(`MrBayes is set to ${generations.toLocaleString('en-US')} generations for `
                 + `${count} sequences. Past Dikarya runs of this size needed about ${typical} `
-                + 'generations to converge, and shorter runs ended unconverged. Consider '
+                + 'generations to converge, so this one may end unconverged. Consider '
                 + (ceiling
                     ? `a maximum of at least ${recommended.toLocaleString('en-US')}. It stops early once `
                         + 'the runs agree, so a higher maximum costs nothing when it is not needed.'
                     : `at least ${recommended.toLocaleString('en-US')}.`));
         }
         if (count > MB_LARGE_SEQUENCE_COUNT) {
-            warnings.push(`MrBayes with ${count} sequences can take many hours, and one of three past `
+            warnings.push(`MrBayes with ${count} sequences can take many hours, and one of four past `
                 + 'Dikarya runs this large had not converged after 20 million generations. RAxML-NG '
                 + 'or IQ-TREE give a supported tree for this many sequences much faster.');
         }
@@ -7926,7 +7928,7 @@
                 sequenceQueue.length,
                 // The same fallbacks the submission uses for an emptied field, so the
                 // advice describes the run that would actually be sent.
-                parseInt(document.getElementById('mb_gen')?.value, 10) || MB_DEFAULT_MAX_GENERATIONS,
+                parseInt(document.getElementById('mb_gen')?.value, 10) || mbDefaultGenerations(),
                 parseInt(document.getElementById('mb_runs')?.value, 10) || 2,
                 mbStopEarlyValue())
             : [];
@@ -7975,7 +7977,7 @@
             terminalTrim = `${selectedText('its_region')}, ${terminalTrim}`;
         }
         if (treeMethodSelect.value === 'mrbayes') {
-            const generations = parseInt(document.getElementById('mb_gen')?.value, 10) || MB_DEFAULT_MAX_GENERATIONS;
+            const generations = parseInt(document.getElementById('mb_gen')?.value, 10) || mbDefaultGenerations();
             const runs = parseInt(document.getElementById('mb_runs')?.value, 10) || 2;
             const chains = parseInt(document.getElementById('mb_chains')?.value, 10) || 4;
             const burnin = parseFloat(document.getElementById('mb_burnin')?.value) || 0;
@@ -8567,7 +8569,7 @@
                 : 0,
 
             // Bayes params
-            mcmc_generations: parseInt(document.getElementById('mb_gen').value) || MB_DEFAULT_MAX_GENERATIONS,
+            mcmc_generations: parseInt(document.getElementById('mb_gen').value) || mbDefaultGenerations(),
             mcmc_nruns: parseInt(document.getElementById('mb_runs').value) || 2,
             mcmc_nchains: parseInt(document.getElementById('mb_chains').value) || 4,
             mcmc_burnin_fraction: (parseFloat(document.getElementById('mb_burnin').value) || 0) / 100,
@@ -8914,8 +8916,11 @@
             }
         }
 
-        setFieldValue('mb_gen', p.mcmc_generations);
-        if (p.mcmc_generations !== undefined && p.mcmc_generations !== null) {
+        // Only a MrBayes job ran with this number. Any other job stores whatever the
+        // form's default was then, which must not replace today's if the user
+        // switches the recompute to MrBayes.
+        if (method === 'mrbayes' && p.mcmc_generations !== undefined && p.mcmc_generations !== null) {
+            setFieldValue('mb_gen', p.mcmc_generations);
             // What this job actually ran with. Stop the stop-rule default from
             // overwriting it a few lines below.
             const mbGenInput = document.getElementById('mb_gen');
@@ -9013,7 +9018,7 @@
             alrt_replicates: method === 'iqtree'
                 ? (parseInt(document.getElementById('alrt_replicates')?.value, 10) || 0)
                 : 0,
-            mcmc_generations: parseInt(document.getElementById('mb_gen').value, 10) || MB_DEFAULT_MAX_GENERATIONS,
+            mcmc_generations: parseInt(document.getElementById('mb_gen').value, 10) || mbDefaultGenerations(),
             mcmc_nruns: parseInt(document.getElementById('mb_runs').value, 10) || 2,
             mcmc_nchains: parseInt(document.getElementById('mb_chains').value, 10) || 4,
             mcmc_burnin_fraction: (parseFloat(document.getElementById('mb_burnin').value) || 0) / 100,

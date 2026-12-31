@@ -2871,7 +2871,6 @@ def run_phylo_job(job_params: dict) -> dict:
                 job_params.get("bootstrap", Config.DEFAULT_BOOTSTRAPS),
             )
             bootstrap = int(bootstrap)
-            mcmc_gens = int(job_params.get("mcmc_generations", Config.DEFAULT_MCMC_GENERATIONS))
             mcmc_runs = int(job_params.get("mcmc_nruns", Config.DEFAULT_MCMC_NRNS))
             mcmc_chains = int(job_params.get("mcmc_nchains", Config.DEFAULT_MCMC_CHAINS))
             mcmc_burnin = float(
@@ -2880,6 +2879,12 @@ def run_phylo_job(job_params: dict) -> dict:
             # Absent means the job predates the setting, so it ran without the
             # stop rule; every current submission path stores it explicitly.
             mcmc_stop_early = coerce_bool(job_params.get("mcmc_stop_early"), False)[0]
+            # The default maximum is only for a run that can stop itself.
+            mcmc_gens = int(job_params.get(
+                "mcmc_generations",
+                Config.DEFAULT_MCMC_GENERATIONS if mcmc_stop_early and mcmc_runs > 1
+                else Config.DEFAULT_MCMC_GENERATIONS_FIXED_RUN,
+            ))
             
             current_tool = tree_method.lower()
             current_step_label = f"Tree Building ({_tree_method_display(tree_method)})"

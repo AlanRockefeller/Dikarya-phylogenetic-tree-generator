@@ -505,6 +505,21 @@ def build_recompute_job_params(
     # or MrBayes job that never stored a model runs ModelFinder, not GTR+G.
     default_model = Config.default_tree_model(tree_method)
 
+    mcmc_nruns = _int_param(
+        params_dict.get("mcmc_nruns", Config.DEFAULT_MCMC_NRNS),
+        Config.DEFAULT_MCMC_NRNS,
+    )
+    # params_dict is a stored job (plus whatever the Advanced panel chose to
+    # override), so an absent key means the job predates the setting and ran
+    # without the stop rule. Defaulting to True here would re-run an old
+    # analysis under settings it never had.
+    mcmc_stop_early = _bool_param(params_dict, "mcmc_stop_early", False)
+    # The default maximum is only for a run that can stop itself.
+    default_generations = (
+        Config.DEFAULT_MCMC_GENERATIONS if mcmc_stop_early and mcmc_nruns > 1
+        else Config.DEFAULT_MCMC_GENERATIONS_FIXED_RUN
+    )
+
     tree_params = TreeBuilderParams(
         method=tree_method,
         model=params_dict.get("tree_model") or default_model,
@@ -519,13 +534,10 @@ def build_recompute_job_params(
             if tree_method == "iqtree" else 0
         ),
         mcmc_generations=_int_param(
-            params_dict.get("mcmc_generations", Config.DEFAULT_MCMC_GENERATIONS),
-            Config.DEFAULT_MCMC_GENERATIONS,
+            params_dict.get("mcmc_generations", default_generations),
+            default_generations,
         ),
-        mcmc_nruns=_int_param(
-            params_dict.get("mcmc_nruns", Config.DEFAULT_MCMC_NRNS),
-            Config.DEFAULT_MCMC_NRNS,
-        ),
+        mcmc_nruns=mcmc_nruns,
         mcmc_nchains=_int_param(
             params_dict.get("mcmc_nchains", Config.DEFAULT_MCMC_CHAINS),
             Config.DEFAULT_MCMC_CHAINS,
@@ -534,11 +546,7 @@ def build_recompute_job_params(
             params_dict.get("mcmc_burnin_fraction", Config.DEFAULT_MCMC_BURNIN_FRACTION),
             Config.DEFAULT_MCMC_BURNIN_FRACTION,
         ),
-        # params_dict is a stored job (plus whatever the Advanced panel chose to
-        # override), so an absent key means the job predates the setting and ran
-        # without the stop rule. Defaulting to True here would re-run an old
-        # analysis under settings it never had.
-        mcmc_stop_early=_bool_param(params_dict, "mcmc_stop_early", False),
+        mcmc_stop_early=mcmc_stop_early,
         run_preset=params_dict.get("run_preset", "fast_good"),
         bootstrap_preset=params_dict.get("bootstrap_preset", "standard"),
         bootstrap_cap=params_dict.get("bootstrap_cap"),

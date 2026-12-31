@@ -326,7 +326,7 @@ class TreeBuilderParams:
     # MrBayes defaults. mcmc_generations is a *maximum* whenever
     # mcmc_stop_early is on: MrBayes ends the run as soon as the independent
     # runs agree on split frequencies to within DEFAULT_MCMC_STOPVAL.
-    mcmc_generations: int = 1000000
+    mcmc_generations: int = 20000000
     mcmc_nruns: int = 2
     mcmc_nchains: int = 4
     mcmc_burnin_fraction: float = 0.25

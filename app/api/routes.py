@@ -4299,7 +4299,7 @@ def create_job():
     # DEFAULT_MCMC_GENERATIONS is a ceiling the stop rule is expected to end the
     # run well short of, and the stop rule needs two independent runs. A caller
     # who asks for one run and names no generation count would otherwise inherit
-    # the ceiling as a full-length run -- 5x the work, no early exit, on a worker
+    # the ceiling as a full-length run -- 100x the work, no early exit, on a worker
     # that runs one job at a time. Only the unrequested default is reduced.
     if (tree_method == "mrbayes"
             and data.get("mcmc_generations") in (None, "")
@@ -7518,12 +7518,17 @@ def _build_snapshot(job_id: str) -> dict:
                 f"/api/job/{job_id}/download/alignment/inspection"
             )
     
+    from app.services import tool_progress
+    job_info["progress"] = tool_progress.latest(job_id)
+
     # Read log tails (generous limits to capture most output for completed jobs)
     logs_dir = job_dir / "logs"
     log_tails = {
         "pipeline": _read_log_tail(logs_dir / "pipeline.log", max_lines=500),
-        "alignment": _read_log_tail(logs_dir / "alignment.log", max_lines=500),
-        "tree_builder": _read_log_tail(logs_dir / "tree_builder.log", max_lines=1000),
+        "alignment": tool_progress.worth_showing(
+            "align", _read_log_tail(logs_dir / "alignment.log", max_lines=500)),
+        "tree_builder": tool_progress.worth_showing(
+            "tree", _read_log_tail(logs_dir / "tree_builder.log", max_lines=1000)),
     }
     
     return {
@@ -7753,8 +7758,11 @@ def job_events_stream(job_id):
                             close_reason = "terminal_completion"
                             break
                 
-                # Brief sleep to prevent CPU spin (50-100ms effective with pubsub timeout)
-                time.sleep(0.05)
+                # Brief sleep to prevent CPU spin (50-100ms effective with pubsub timeout).
+                # Not after a message: that held the stream to 20 a second, so a tool
+                # with much to say left the page many seconds behind.
+                if message is None:
+                    time.sleep(0.05)
         
         except GeneratorExit:
             close_reason = "client_disconnect"
@@ -7843,6 +7851,16 @@ def download_log(job_id, log_name):
     
     if not validate_safe_file_path(log_path, job_dir / "logs"):
         return jsonify({"status": "error", "error": "Log file not found or invalid"}), 404
+
+    if log_name == "tree_builder":
+        from io import BytesIO
+        from app.services.tool_progress import tree_builder_log
+        return send_file(
+            BytesIO(tree_builder_log(job_dir)),
+            mimetype="text/plain",
+            as_attachment=True,
+            download_name=f"{job_id}_{log_files[log_name]}"
+        )
     
     return send_file(
         log_path,

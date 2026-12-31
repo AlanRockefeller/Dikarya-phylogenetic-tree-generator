@@ -739,8 +739,10 @@ class Config:
     # independent runs MrBayes stops as soon as the average standard deviation
     # of split frequencies falls below DEFAULT_MCMC_STOPVAL. The old 50,000
     # default was demonstrably too short -- a real Dikarya run finished it with
-    # min ESS ~10 and max PSRF ~1.10.
-    DEFAULT_MCMC_GENERATIONS = int(os.environ.get("DEFAULT_MCMC_GENERATIONS", "1000000"))
+    # min ESS ~10 and max PSRF ~1.10. Alan 12/31/26 - raised from 1,000,000:
+    # 15 of 16 past jobs with more than 55 sequences converged under a 20M
+    # maximum, 14 of them after passing 1M, and neither one capped at 1M did.
+    DEFAULT_MCMC_GENERATIONS = int(os.environ.get("DEFAULT_MCMC_GENERATIONS", "20000000"))
     # The ceiling above is only safe because the stop rule is expected to cut the
     # run short, and the stop rule needs two independent runs. A user who picks
     # mcmc_nruns=1 gets no stop rule, so the ceiling becomes a promise to run the
