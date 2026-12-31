@@ -1343,8 +1343,9 @@ def resolve_inaturalist_user_or_project(parsed: Dict[str, Any],
                 "message": (
                     f"No iNaturalist user, project or species was found for "
                     f"'{parsed.get('raw') or value}'. This box takes an observation ID "
-                    "or URL, a username or a project. To start from a species, open "
-                    "its page on iNaturalist and paste that page's URL here."
+                    "or URL, a username, a project, or a Dikarya tree's link or ID. To "
+                    "start from a species, open its page on iNaturalist and paste that "
+                    "page's URL here."
                 ),
             }
     return {
@@ -1701,6 +1702,12 @@ def preview_inaturalist_tree_input(raw_input: str,
                                    resolved_type: Optional[str] = None,
                                    user=None,
                                    ) -> Dict[str, Any]:
+    from app.services.tree_import_service import (
+        describe_tree, find_tree, linked_tree_reference, tree_preview,
+    )
+    linked_tree = linked_tree_reference(raw_input)
+    if linked_tree:
+        return tree_preview(find_tree(linked_tree))
     parsed = parse_inaturalist_tree_input(raw_input)
     if parsed.get("type") == "single_observation":
         observation_id = int(parsed["observation_id"])
@@ -1802,7 +1809,25 @@ def preview_inaturalist_tree_input(raw_input: str,
             "message": message,
         }
 
-    resolved = resolve_inaturalist_user_or_project(parsed, preferred_type=resolved_type)
+    # A bare word can be a Dikarya tree's id or custom URL as well as an
+    # iNaturalist username, a project or a genus; then the page offers the tree
+    # beside the other answer.
+    tree = None
+    plain_word = parsed.get("type") == "plain_candidate" and not resolved_type
+    if plain_word:
+        tree = find_tree(parsed.get("raw"))
+    try:
+        resolved = resolve_inaturalist_user_or_project(parsed, preferred_type=resolved_type)
+    except InatTreeError:
+        if tree is None:
+            raise
+        resolved = {"type": "not_found"}
+    if tree is not None and resolved.get("type") == "not_found" and not resolved.get("taxon_hint"):
+        return tree_preview(tree)
+    also_tree, tree_note = {}, ""
+    if tree is not None and tree["sequence_count"] and not tree["building"]:
+        also_tree = {"dikarya_tree": tree}
+        tree_note = f" There is also a Dikarya tree with that name. {describe_tree(tree)}."
     if resolved.get("type") == "not_found":
         # This is an HTTP-200 preview outcome, so the ordinary failed-request
         # logger cannot see it. Record the bounded original input so an operator
@@ -1819,9 +1844,11 @@ def preview_inaturalist_tree_input(raw_input: str,
             (resolved.get("taxon_hint") or {}).get("id") or "none",
             logged_input,
         )
-        return {"status": "success", **resolved}
-    if resolved.get("type") == "ambiguous":
-        return {"status": "success", **resolved}
+        if plain_word and tree is None and not TAXON_NAME_RE.match(str(raw_input).strip()):
+            resolved["message"] += " No Dikarya tree has that ID or name either."
+    if resolved.get("type") in ("not_found", "ambiguous"):
+        return {"status": "success", **resolved, **also_tree,
+                "message": f"{resolved.get('message') or ''}{tree_note}"}
     scope = resolved["scope"]
     counts = count_tree_eligible_observations(scope)
     message = _message_for_scope_counts(scope, counts)
@@ -1838,8 +1865,10 @@ def preview_inaturalist_tree_input(raw_input: str,
         )
     if login_required:
         message = f"{message} {anonymous_batch_limit_message(eligible)}"
+    message += tree_note
     return {
         "status": "success",
+        **also_tree,
         "type": scope["type"],
         "scope_value": scope.get("value"),
         "display_name": scope.get("display_name"),

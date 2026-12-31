@@ -812,6 +812,7 @@
                         placeholder="1234567, alan_rockefeller, or inaturalist.org/projects/project-slug">
                     <p class="text-xs text-gray-500 dark:text-gray-400 mt-1">
                         Enter an observation ID, observation URL, username, user URL, project name, or project URL.
+                        A Dikarya tree's link or ID adds that tree's sequences.
                     </p>
                 </div>
 
@@ -842,6 +843,9 @@
                         </button>
                         <button type="button" id="inaturalist_use_project_btn" class="btn btn-small btn-outline-gold">
                             Use project
+                        </button>
+                        <button type="button" id="inaturalist_use_tree_btn" class="hidden btn btn-small btn-outline-gold">
+                            Add the tree's sequences
                         </button>
                     </div>
                     <div id="inaturalist_recreate_tree_option"
@@ -6074,6 +6078,7 @@
     const inaturalistTreeChoices = document.getElementById('inaturalist_tree_choices');
     const inaturalistUseUserBtn = document.getElementById('inaturalist_use_user_btn');
     const inaturalistUseProjectBtn = document.getElementById('inaturalist_use_project_btn');
+    const inaturalistUseTreeBtn = document.getElementById('inaturalist_use_tree_btn');
     const inaturalistUseTaxonSearchBtn = document.getElementById('inaturalist_use_taxon_search_btn');
     // Alan 7/15/26 - Require explicit confirmation before replacing an existing iNaturalist tree URL.
     const inaturalistRecreateTreeOption = document.getElementById('inaturalist_recreate_tree_option');
@@ -6083,7 +6088,7 @@
 
     function checkInatState() {
         const val = inaturalistUrlInput.value.trim();
-        const seemsValid = isValidInaturalistInput(val);
+        const seemsValid = isValidInaturalistInput(val) || isDikaryaTreeLink(val);
         updateButtonVisuals(fetchInaturalistBtn, seemsValid);
         clearInaturalistTreePreview();
         updateInaturalistTreeButtonForInput();
@@ -6123,6 +6128,12 @@
         } catch (e) { return false; }
     }
 
+    // Mirrors _TREE_LINK_RE in tree_import_service.py. A bare id or name is looked up by the
+    // preview instead, since it could also be an iNaturalist username.
+    function isDikaryaTreeLink(value) {
+        return /^(?:https?:\/\/)?(?:www\.)?dikarya\.us\/job\/[^/?#\s]+/i.test(value);
+    }
+
     // Alan 9/22/26 - People paste taxon pages (inaturalist.org/taxa/906595-Caesareae)
     // expecting the sequenced observations of that taxon. That is exactly an
     // observation search on taxon_id with the DNA Barcode ITS field present,
@@ -6159,6 +6170,7 @@
 
     function isLikelyInaturalistTreeInput(value) {
         if (!value) return false;
+        if (isDikaryaTreeLink(value)) return true;
         if (/^\d+$/.test(value)) return true;
         if (/^https?:\/\//i.test(value) || /^www\.inaturalist\.org/i.test(value) || /^inaturalist\.org/i.test(value)) {
             try {
@@ -6337,7 +6349,11 @@
     function updateInaturalistTreeButtonForInput() {
         if (!inaturalistTreeBtn) return;
         const value = inaturalistUrlInput.value.trim();
-        const show = isLikelyInaturalistTreeInput(value)
+        // Another tree's sequences are only added to the list; there is no observation to build from.
+        const isDikaryaTree = isDikaryaTreeLink(value)
+            || (currentInaturalistTreePreview?.type === 'dikarya_tree'
+                && currentInaturalistTreePreviewInput === value);
+        const show = isLikelyInaturalistTreeInput(value) && !isDikaryaTree
             && !isDirectInaturalistSequenceSearchInput(value);
         inaturalistTreeBtn.classList.toggle('hidden', !show);
         const previewMatches = Boolean(
@@ -6528,12 +6544,17 @@
             currentInaturalistTreeResolvedType = resolvedType || (data.type === 'user' || data.type === 'project' ? data.type : null);
             setInaturalistTreePreviewMessage(data.message || '');
             setInaturalistExistingTreeLink(
-                data.type === 'single_observation' ? data.phylogenetic_tree_url : ''
+                data.type === 'single_observation' ? data.phylogenetic_tree_url : data.dikarya_tree?.url
             );
             setInaturalistTaxonSearch(data.type === 'not_found' ? data.taxon_hint : null);
             renderInaturalistMycomapOrgChoices(data);
-            if (data.type === 'ambiguous' && inaturalistTreeChoices) {
-                inaturalistTreeChoices.classList.remove('hidden');
+            if (inaturalistTreeChoices) {
+                const ambiguous = data.type === 'ambiguous';
+                const alsoTree = Boolean(data.dikarya_tree) && data.type !== 'dikarya_tree';
+                inaturalistUseUserBtn?.classList.toggle('hidden', !ambiguous);
+                inaturalistUseProjectBtn?.classList.toggle('hidden', !ambiguous);
+                inaturalistUseTreeBtn?.classList.toggle('hidden', !alsoTree);
+                inaturalistTreeChoices.classList.toggle('hidden', !ambiguous && !alsoTree);
             }
             // Alan 7/15/26 - A fresh preview always requires a fresh replacement confirmation.
             if (inaturalistRecreateTreeCheckbox) inaturalistRecreateTreeCheckbox.checked = false;
@@ -6560,6 +6581,7 @@
             nextTarget === inaturalistTreeBtn ||
             nextTarget === inaturalistUseUserBtn ||
             nextTarget === inaturalistUseProjectBtn ||
+            nextTarget === inaturalistUseTreeBtn ||
             nextTarget === inaturalistUseTaxonSearchBtn ||
             nextTarget === inaturalistRecreateTreeCheckbox ||
             nextTarget === inaturalistKeepTreeUrlRadio
@@ -6582,6 +6604,44 @@
     }
     if (inaturalistUseProjectBtn) {
         inaturalistUseProjectBtn.addEventListener('click', () => previewInaturalistTreeInput('project'));
+    }
+    if (inaturalistUseTreeBtn) {
+        inaturalistUseTreeBtn.addEventListener('click', () => {
+            importDikaryaTree(currentInaturalistTreePreview?.dikarya_tree);
+        });
+    }
+
+    // Alan 12/31/26 - Another tree's sequences, as that tree shows them: renames
+    // applied, pruned tips left out.
+    async function importDikaryaTree(tree) {
+        if (!tree) return;
+        fetchInaturalistBtn.disabled = true;
+        showStatus(`Adding the sequences of tree ${tree.ref}...`, 'info');
+        try {
+            const resp = await fetch(`/api/job/${encodeURIComponent(tree.job_id)}/download/fasta/edited`);
+            if (!resp.ok) throw httpError(resp, `The sequences of tree ${tree.ref} could not be loaded.`);
+            const sequences = parseFasta(await resp.text());
+            // A new tree that starts from this one is listed under its MycoMap BLAST, as a clone
+            // is; one that only adds these sequences to others is not.
+            if (sequenceQueue.length === 0) {
+                sequences.forEach(seq => { seq.cloned_from_job_id = tree.job_id; });
+            }
+            const added = addSequences(sequences);
+            const present = sequences.length - added;
+            const notes = document.getElementById('job_notes');
+            if (added && notes && !notes.value.trim()) notes.value = `Sequences from tree ${tree.ref}`;
+            showStatus(
+                `Added ${added} sequence${added === 1 ? '' : 's'} from tree ${tree.ref}.`
+                + (present ? ` ${present} already in your list.` : '')
+                + (tree.pruned_count ? ` ${tree.pruned_count} pruned from that tree left out.` : ''),
+                added ? 'success' : 'info'
+            );
+        } catch (e) {
+            reportWorkflowFailure('tree_builder.tree_import', e);
+            showStatus(e.message, 'error');
+        } finally {
+            fetchInaturalistBtn.disabled = false;
+        }
     }
     if (inaturalistUseTaxonSearchBtn) {
         inaturalistUseTaxonSearchBtn.addEventListener('click', () => {
@@ -6634,7 +6694,12 @@
 
         if (!isValidInaturalistInput(url)) {
             if (isLikelyInaturalistTreeInput(url)) {
-                const preview = await previewInaturalistTreeInput();
+                const shown = currentInaturalistTreePreviewInput === url ? currentInaturalistTreePreview : null;
+                const preview = shown?.type === 'dikarya_tree' ? shown : await previewInaturalistTreeInput();
+                if (preview?.type === 'dikarya_tree') {
+                    await importDikaryaTree(preview.dikarya_tree);
+                    return;
+                }
                 // A not-found preview explains itself in the panel; announcing
                 // "preview ready" over it read as though something had been found.
                 if (preview && preview.type !== 'not_found') {
@@ -6642,7 +6707,7 @@
                 }
                 return;
             }
-            showStatus('Enter an iNaturalist observation ID, observation URL, username, or project.', 'error');
+            showStatus('Enter an iNaturalist observation ID, observation URL, username or project, or a Dikarya tree link.', 'error');
             return;
         }
 
