@@ -235,6 +235,21 @@ def _current_context():
     return context
 
 
+def in_current_log_context(fn):
+    """``fn`` for another thread, logging under this thread's request, user and job."""
+    context = {key: value for key, value in _current_context().items()
+               if value not in (None, "", _UNSET)}
+
+    @functools.wraps(fn)
+    def wrapped(*args, **kwargs):
+        token = _BACKGROUND.set(context)
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            _BACKGROUND.reset(token)
+    return wrapped
+
+
 def install_record_factory():
     global _FACTORY_INSTALLED
     if _FACTORY_INSTALLED:

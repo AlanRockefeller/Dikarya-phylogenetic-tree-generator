@@ -3837,6 +3837,8 @@ def reconcile_delayed_ncbi_results(job_id: str) -> Dict[str, Any]:
         _looks_unfinished,
         get_mycomap_ncbi_queue_status,
         get_mycomap_ncbi_result_count,
+        NCBI_NOT_RUN_MESSAGE,
+        ncbi_search_not_run,
         resolve_mycomap_result_reference,
         record_mycomap_queue_position,
         validate_mycomap_url,
@@ -3908,6 +3910,20 @@ def reconcile_delayed_ncbi_results(job_id: str) -> Dict[str, Any]:
                 mycomap_url, blast_id=blast_id
             )
             queue_position = queue_status["queue_position"]
+            if ncbi_search_not_run(queue_status):
+                # A final answer, not a failed download: stop checking.
+                rerun_details["ncbi_status"] = "not_run"
+                rerun_details["ncbi_fallback_local_only"] = False
+                rerun_details.pop("ncbi_download_failed", None)
+                rerun_details.pop("ncbi_queue_position", None)
+                metrics["mycomap_blast_rerun"] = rerun_details
+                metrics["mycomap_refresh_warnings"] = list(dict.fromkeys(
+                    _without_transient_ncbi_warnings(metrics.get("mycomap_refresh_warnings"))
+                    + [NCBI_NOT_RUN_MESSAGE]))
+                db_job.metrics = metrics
+                db.session.commit()
+                logger.info("event=mycomap.ncbi_not_run blast_id=%s", blast_id)
+                return {"status": "not_run"}
             search_pending = queue_position is not None or (
                 queue_status["source"] == "api"
                 and _looks_unfinished(queue_status["status"])

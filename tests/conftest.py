@@ -214,6 +214,9 @@ def _no_mycomap_org_types_blast(monkeypatch):
     """
     from app.services import mycomap_org_service
 
+    monkeypatch.setattr(mycomap_org_service, "_real_start_types_search",
+                        mycomap_org_service.start_types_search, raising=False)
+    monkeypatch.setattr(mycomap_org_service, "start_types_search", lambda *args, **kwargs: None)
     monkeypatch.setattr(mycomap_org_service, "_real_fetch_type_hits",
                         mycomap_org_service.fetch_type_hits, raising=False)
     monkeypatch.setattr(

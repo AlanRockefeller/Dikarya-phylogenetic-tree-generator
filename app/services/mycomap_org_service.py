@@ -57,6 +57,11 @@ TYPES_WAIT_SECONDS = 30
 # search still running at the deadline would otherwise use all of it, and a
 # type without its sequence cannot be added.
 TYPES_RECORD_RESERVE_SECONDS = 8
+# Alan 12/31/26 - A types search is ready 3.5-6 s after it is asked for, while
+# every "not yet" answer asks for 5 s, so waiting that long landed at 5 or 10 s.
+# Ask every second at first; a server that asks for longer is always obeyed.
+TYPES_FAST_POLL_SECONDS = 10
+TYPES_USUAL_RETRY_AFTER = 5
 TYPES_PAUSE_KEY = "dikarya:mycomap-org:aux-blast-paused"
 TYPES_KEY_REFUSED_KEY = "dikarya:mycomap-org:aux-blast-key-refused"
 _TYPE_DEF_TAG_RE = re.compile(r"\s*\|(sp|type)=([^|]*)", re.I)
@@ -1938,6 +1943,7 @@ def fetch_results(result_id, *, include_ncbi=True, include_local=True,
                   time_budget=None):
     """Return normalized hits and source state for the shared import pipeline."""
     # Imported here: mycomap_service imports this module lazily as well.
+    from app.services.mycomap_df_service import full_sequence
     from app.services.mycomap_service import describe_ncbi_hit
 
     deadline = time.monotonic() + time_budget if time_budget is not None else None
@@ -2073,6 +2079,12 @@ def fetch_results(result_id, *, include_ncbi=True, include_local=True,
                 # A malformed stored sequence falls back to the BLAST
                 # subject text, exactly as a missing one does.
                 stored = _normalize_record_bases(item.get("sequence"))
+                if not stored and hit.get("subject_length") and (
+                        len(hit["sequence"] or "") < hit["subject_length"]):
+                    # Alan 12/31/26 - A record of one of MycoMap's datasets
+                    # (df-<file>-<version>-<row>); its API does not serve them.
+                    stored = full_sequence(hit["id"], hit["description"], hit["sequence"],
+                                           int(hit["subject_length"]))
                 sequence = stored or hit["sequence"]
                 is_fragment = bool(
                     not stored and hit.get("subject_length")
@@ -2177,8 +2189,9 @@ def _read_aux_blast(result_id, database="types", *, deadline=None, timeout=15):
     result_id = str(result_id or "").strip()
     if not re.fullmatch(r"[1-9]\d{0,11}", result_id) or database not in _AUX_BLAST_DATABASES:
         return None, {"reason": "invalid_request"}
+    started = time.monotonic()
     if deadline is None:
-        deadline = time.monotonic() + TYPES_WAIT_SECONDS
+        deadline = started + TYPES_WAIT_SECONDS
 
     key = (os.environ.get("MYCOMAP_ORG_API_KEY") or "").strip()
     send_key = bool(key) and not aux_blast_paused_for() and not _aux_blast_key_refused()
@@ -2217,6 +2230,9 @@ def _read_aux_blast(result_id, database="types", *, deadline=None, timeout=15):
                             result_id, database,
                         )
                         return None, {"reason": "pending_timeout"}
+                    if (delay <= TYPES_USUAL_RETRY_AFTER
+                            and time.monotonic() - started < TYPES_FAST_POLL_SECONDS):
+                        delay = 1
                     time.sleep(min(delay, left))
                     continue
 
@@ -2349,10 +2365,19 @@ def _annotate_existing_type_seq(seq, type_status, type_raw):
         seq["mycomap_type_material"] = type_raw
 
 
+def start_types_search(result_id, *, time_budget=TYPES_WAIT_SECONDS):
+    """Start reading a BLAST's type hits now, for a later ``fetch_type_hits(search=...)``."""
+    from app.services.parallel_calls import ParallelCall
+    budget = max(0.0, float(time_budget))
+    reserve = min(TYPES_RECORD_RESERVE_SECONDS, budget / 3)
+    return ParallelCall(_read_aux_blast, result_id, "types",
+                        deadline=time.monotonic() + budget - reserve)
+
+
 def fetch_type_hits(result_id, *, existing_sequences=None,
                     min_identity=TYPES_MIN_IDENTITY, max_hits=TYPES_MAX_HITS,
                     time_budget=TYPES_WAIT_SECONDS, deadline=None,
-                    search_min_identity=None):
+                    search_min_identity=None, search=None):
     """Fetch matching type-specimen hits from ``GET /api/mycoblast/<id>/types``.
 
     Best-effort: returns an empty ``sequences`` list rather than raising when
@@ -2366,6 +2391,7 @@ def fetch_type_hits(result_id, *, existing_sequences=None,
     hits, one record per specimen, none that match over 5.8S alone.
     ``search_min_identity`` is the user's own Min Identity, when the search had
     one; it matters only when there are too few ordinary hits to go by.
+    ``search`` is a ``start_types_search()`` already under way for this BLAST.
     """
     from app.services import type_hit_selection as selection
     from app.services import type_specimen_service as type_specimens
@@ -2399,7 +2425,13 @@ def fetch_type_hits(result_id, *, existing_sequences=None,
         effective_deadline = deadline if deadline is not None else now + TYPES_WAIT_SECONDS
 
     reserve = min(TYPES_RECORD_RESERVE_SECONDS, max(0.0, effective_deadline - now) / 3)
-    xml_bytes, meta = _read_aux_blast(result_id, "types", deadline=effective_deadline - reserve)
+    if search is None:
+        xml_bytes, meta = _read_aux_blast(result_id, "types", deadline=effective_deadline - reserve)
+    else:
+        try:
+            xml_bytes, meta = search.result(max(0.0, effective_deadline - reserve - now))
+        except TimeoutError:
+            xml_bytes, meta = None, {"reason": "timeout"}
     if not xml_bytes:
         return {**empty, "reason": meta.get("reason") or "unavailable"}
     try:

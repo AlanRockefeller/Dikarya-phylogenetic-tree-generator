@@ -120,6 +120,18 @@ def prealigned_input_error(params):
     return found[0] if found else None
 
 
+def is_alignment(text) -> bool:
+    """True for FASTA that is already aligned: 2+ records of one length, with gaps.
+
+    Equal length alone does not count: reads of one amplicon are often all the
+    same length, and those still have to be aligned.
+    """
+    from app.services.fasta_utils import parse_fasta_records
+    sequences = [sequence for _header, sequence in parse_fasta_records(text or "")]
+    return (len(sequences) > 1 and len({len(sequence) for sequence in sequences}) == 1
+            and any("-" in sequence for sequence in sequences))
+
+
 def submitted_tree_count_error(params, submitted_count=None):
     """Validate known, prepared FASTA counts; leave future imports to the worker.
 

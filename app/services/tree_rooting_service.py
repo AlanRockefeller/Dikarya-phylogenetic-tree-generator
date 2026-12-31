@@ -14,11 +14,12 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from app.services.artifact_storage import artifact_exists, open_artifact
+from app.services.tree_io import read_newick
 
 logger = logging.getLogger(__name__)
 
 try:
-    from Bio import Phylo, SeqIO
+    from Bio import SeqIO
     HAS_BIOPYTHON = True
 except ImportError:
     HAS_BIOPYTHON = False
@@ -262,7 +263,7 @@ def _load_phylo_tree(job_dir: Path):
         path = job_dir / "tree" / name
         if path.exists():
             try:
-                return Phylo.read(str(path), "newick")
+                return read_newick(path)
             except Exception as e:
                 logger.warning("Failed to read %s: %s", path, e)
     return None

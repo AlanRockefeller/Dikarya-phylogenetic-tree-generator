@@ -29,7 +29,7 @@ from app.services.subprocess_utils import run_command
 
 # Try to import BioPython
 try:
-    from Bio import Phylo, AlignIO, SeqIO
+    from Bio import AlignIO, SeqIO
     from io import StringIO
     HAS_BIOPYTHON = True
 except ImportError:
@@ -90,6 +90,7 @@ from app.services.tree_io import (  # noqa: E402,F401
     quote_tree_label,
     label_support_parts,
     merge_support_labels,
+    read_newick,
     reroot_preserving_support,
     root_at_midpoint_preserving_lengths,
     write_nexus_tree,
@@ -746,7 +747,7 @@ def _read_editable_tree(job_dir: Path, tree_json: Dict, what: str = "edit"):
     prune silently lost. Before 2026-09-23 turning midpoint rooting off did
     exactly that; this also repairs trees that were left in that state.
     """
-    tree = Phylo.read(str(_editable_tree_input_path(job_dir, what)), "newick")
+    tree = read_newick(_editable_tree_input_path(job_dir, what))
     removed = _drop_pruned_tips(tree, tree_json)
     if removed:
         logger.warning(
@@ -862,7 +863,7 @@ def prune_taxa(job_dir: Path, tree_json: Dict, taxa_names: List[str]) -> Dict:
     input_path = _editable_tree_input_path(job_dir, "prune")
 
     try:
-        tree = Phylo.read(str(input_path), "newick")
+        tree = read_newick(input_path)
         
         # We need to prune multiple nodes. 
         targets = {name for name in taxa_names if name}
@@ -1832,7 +1833,7 @@ def undo_midpoint_root(job_dir: Path, tree_json: Dict) -> Dict:
     builder_newick = _builder_rooted_newick(job_dir, tree_json)
 
     try:
-        tree = Phylo.read(StringIO(builder_newick), "newick")
+        tree = read_newick(StringIO(builder_newick))
         _drop_pruned_tips(tree, tree_json)
 
         # Ladderize for consistent display
@@ -1879,11 +1880,8 @@ def undo_midpoint_root(job_dir: Path, tree_json: Dict) -> Dict:
         logger.error(f"Undo midpoint root failed: {e}")
         raise
 
-def extract_pruned_fasta(original_fasta: Path, tree_json: Dict, output_fasta: Path) -> None:
-    """
-    Write a new FASTA file containing only sequences corresponding to non-pruned tips.
-    Use original_name to map FASTA headers.
-    """
+def _unpruned_records(original_fasta: Path, tree_json: Dict) -> List:
+    """The FASTA records whose tips were not pruned (matched by original name)."""
     def clean_label(label) -> Optional[str]:
         if label is None:
             return None
@@ -1911,9 +1909,31 @@ def extract_pruned_fasta(original_fasta: Path, tree_json: Dict, output_fasta: Pa
             }
             if record_labels.isdisjoint(pruned_taxa):
                 sequences.append(record)
-                
+    return sequences
+
+
+def extract_pruned_fasta(original_fasta: Path, tree_json: Dict, output_fasta: Path) -> None:
+    """
+    Write a new FASTA file containing only sequences corresponding to non-pruned tips.
+    Use original_name to map FASTA headers.
+    """
+    sequences = _unpruned_records(original_fasta, tree_json)
     with open(output_fasta, "w") as f:
         SeqIO.write(sequences, f, "fasta")
+
+
+def recompute_prealigned_error(job_dir: Path) -> Optional[str]:
+    """Why a recompute of this job cannot skip alignment, or None when it can."""
+    from app.services.tree_io import read_tree_state_readonly
+    from app.services.tree_parameter_validation import unequal_alignment_lengths
+
+    input_raw = job_dir / "input" / "input_raw.fasta"
+    if not input_raw.is_file():
+        return None
+    records = _unpruned_records(input_raw, read_tree_state_readonly(job_dir))
+    found = unequal_alignment_lengths(
+        (record.description, len(record.seq)) for record in records)
+    return found[0] if found else None
 
 
 def _clean_fasta_label(label) -> Optional[str]:
@@ -3513,7 +3533,7 @@ def parse_newick_to_json(path: Path) -> Dict:
         return {"error": "BioPython missing"}
         
     try:
-        tree = Phylo.read(str(path), "newick")
+        tree = read_newick(path)
         return _clade_to_json(tree.root)
     except Exception as e:
         logger.error(f"Failed to parse Newick: {e}")
@@ -3737,7 +3757,7 @@ def initialize_tree(job_dir: Path) -> Path:
         return pruned_path
         
     try:
-        tree = Phylo.read(str(original_path), "newick")
+        tree = read_newick(original_path)
 
         # Save to pruned
         write_tree_file(tree, str(pruned_path), "newick")

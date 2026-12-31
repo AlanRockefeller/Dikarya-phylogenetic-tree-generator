@@ -500,8 +500,14 @@ def _schemas():
                         "model is used (see POST /jobs)."
                     ),
                 },
-                "alignment_method": {"type": "string",
-                                      "enum": ["mafft", "muscle", "clustalo", "default"]},
+                "alignment_method": {
+                    "type": "string",
+                    "enum": ["mafft", "muscle", "clustalo", "default", "none"],
+                    "description": (
+                        "'none' skips alignment and needs a job whose sequences "
+                        "are already aligned (all the same length)."
+                    ),
+                },
                 "trimming_method": {"type": "string",
                                      "enum": ["none", "trimal_gappy", "trimal", "bmge"]},
                 "fix_orientation": {
@@ -635,8 +641,18 @@ def _schemas():
                 },
                 "alignment_method": {
                     "type": "string",
-                    "enum": ["mafft", "muscle", "clustalo", "default"],
+                    "enum": ["mafft", "muscle", "clustalo", "default", "none"],
                     "default": DEFAULT_ALIGNMENT_METHOD,
+                    "description": (
+                        "'none' uses the sequences exactly as aligned, and needs "
+                        "every record to be the same length, gaps included. When "
+                        "this field is omitted and the records already are an "
+                        "alignment (equal lengths, with gaps), 'none' is chosen "
+                        "for you and `meta.notice` in the response says so; name "
+                        "an aligner to align them again. Trimming still applies: "
+                        "to keep every column, also send trimming_method 'none' "
+                        "and trim_terminal_overhangs false."
+                    ),
                 },
                 "trimming_method": {
                     "type": "string",

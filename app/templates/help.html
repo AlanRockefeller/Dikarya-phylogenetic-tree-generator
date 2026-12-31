@@ -747,7 +747,9 @@ ACGTACGTACGT...</code></pre>
                     <li><strong>Newick as plain text</strong>, the current tree at its own address,
                         <code>https://dikarya.us/job/&lt;id&gt;/tree.newick</code>, shown in the browser rather than downloaded.
                         Give that link to ChatGPT, Claude or a script when you want it to read the tree itself: the tree page
-                        draws the tree with JavaScript, which those tools do not run.</li>
+                        draws the tree with JavaScript, which those tools do not run. Until the tree is finished, that
+                        address answers &ldquo;still being built&rdquo; (HTTP 409 with <code>Retry-After</code>), so a
+                        script can wait for it.</li>
                     <li><strong>NEXUS Tree</strong>, using the edited/pruned NEXUS tree when one exists.</li>
                     <li><strong>Processed Input FASTA</strong>, the processed unaligned sequence set used to build the tree, and
                         <strong>Edited FASTA</strong>, that same sequence set with your pruning and tip

@@ -3684,62 +3684,75 @@
                     reject(new Error('Failed to render SVG as image (check for unsupported CSS or external resources).'));
                 };
 
-                img.onload = () => {
+                img.onload = async () => {
                     URL.revokeObjectURL(svgUrl);
                     try {
                         // Alan 10/20/26 - A widened or clade-stretched tree can be wider than
                         // a canvas may be (32,767px a side, ~268M px in all in Chrome), and an
                         // oversized canvas exports silently blank. Lower the resolution to fit.
-                        const scale = Math.min(
+                        const area = Math.max(1, width * height);
+                        const fullScale = Math.min(
                             window.devicePixelRatio || 1,
                             32767 / Math.max(1, width),
                             32767 / Math.max(1, height),
-                            Math.sqrt(268000000 / Math.max(1, width * height))
+                            Math.sqrt(268000000 / area)
                         );
-                        const canvas = document.createElement('canvas');
-                        canvas.width = Math.round(width * scale);
-                        canvas.height = Math.round(height * scale);
-
-                        const ctx = canvas.getContext('2d');
-                        if (!ctx) {
-                            reject(new Error('Could not obtain 2D canvas context.'));
+                        // Alan 12/31/26 - Safari on iPhones and iPads stops far earlier, at
+                        // 8192 x 8192 pixels in all (4096 x 4096 on older ones), and answers
+                        // with no image, so ask again at those sizes.
+                        let imageBlob = null;
+                        let tried = null;
+                        for (const pixels of [Infinity, 8192 * 8192, 4096 * 4096]) {
+                            const scale = Math.min(fullScale, Math.sqrt(pixels / area));
+                            if (scale === tried) continue;
+                            tried = scale;
+                            imageBlob = await this._encodeExportImage(img, width, height, scale, mimeType, quality);
+                            if (imageBlob) break;
+                        }
+                        if (!imageBlob) {
+                            reject(new Error(`this browser could not make a ${extension.toUpperCase()} of a tree this large. Try the SVG download.`));
                             return;
                         }
-
-                        // JPEG has no alpha channel; PNG deliberately retains transparency.
-                        if (mimeType === 'image/jpeg') {
-                            ctx.fillStyle = '#ffffff';
-                            ctx.fillRect(0, 0, canvas.width, canvas.height);
-                        }
-                        ctx.scale(scale, scale);
-                        ctx.drawImage(img, 0, 0, width, height);
-
-                        canvas.toBlob(imageBlob => {
-                            if (!imageBlob) {
-                                reject(new Error(`canvas.toBlob() returned null, so ${extension.toUpperCase()} encoding failed.`));
-                                return;
-                            }
-                            let imageUrl;
-                            try {
-                                imageUrl = URL.createObjectURL(imageBlob);
-                                const link = document.createElement('a');
-                                link.href = imageUrl;
-                                link.download = `tree_${Date.now()}.${extension}`;
-                                document.body.appendChild(link);
-                                link.click();
-                                document.body.removeChild(link);
-                                resolve();
-                            } catch (err) {
-                                reject(err);
-                            } finally {
-                                if (imageUrl) URL.revokeObjectURL(imageUrl);
-                            }
-                        }, mimeType, quality);
-
+                        const imageUrl = URL.createObjectURL(imageBlob);
+                        const link = document.createElement('a');
+                        link.href = imageUrl;
+                        link.download = `tree_${Date.now()}.${extension}`;
+                        document.body.appendChild(link);
+                        link.click();
+                        document.body.removeChild(link);
+                        // Safari reads the file only after the user accepts the download.
+                        setTimeout(() => URL.revokeObjectURL(imageUrl), 60000);
+                        resolve();
                     } catch (err) { reject(err); }
                 };
 
                 img.src = svgUrl;
+            });
+        }
+
+        /**
+         * Draw a loaded SVG image at one scale and encode it.
+         *
+         * @returns {Promise<Blob|null>} null when the browser cannot make a canvas that large
+         */
+        _encodeExportImage(img, width, height, scale, mimeType, quality) {
+            return new Promise(resolve => {
+                const canvas = document.createElement('canvas');
+                canvas.width = Math.round(width * scale);
+                canvas.height = Math.round(height * scale);
+                const ctx = canvas.getContext('2d');
+                if (!ctx) { resolve(null); return; }
+                // JPEG has no alpha channel; PNG deliberately retains transparency.
+                if (mimeType === 'image/jpeg') {
+                    ctx.fillStyle = '#ffffff';
+                    ctx.fillRect(0, 0, canvas.width, canvas.height);
+                }
+                ctx.scale(scale, scale);
+                ctx.drawImage(img, 0, 0, width, height);
+                canvas.toBlob(blob => {
+                    canvas.width = canvas.height = 0; // iOS counts canvases against one memory limit
+                    resolve(blob);
+                }, mimeType, quality);
             });
         }
 

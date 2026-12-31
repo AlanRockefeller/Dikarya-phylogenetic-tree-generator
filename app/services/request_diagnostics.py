@@ -50,6 +50,9 @@ _PROBING_VERBS = frozenset({"PUT", "DELETE", "PATCH", "OPTIONS"})
 # by itself, so one user waiting for a review slot writes several of them.
 # database_unavailable: PostgreSQL restarting (see app/services/error_responses.py).
 EXPECTED_SERVER_FAILURE_CODES = frozenset({"claude_review_busy", "database_unavailable"})
+# "Come back later" answers. A script waiting for its tree gets one a minute, so
+# they are logged at INFO and stay out of errors.log.
+COME_BACK_LATER_CODES = frozenset({"tree_not_built_yet"})
 
 
 def note_request_failure(code):
@@ -720,6 +723,7 @@ def install_request_diagnostics(app):
         # a download or an SSE stream, and reading it here would consume it.
         app.logger.log(
             logging.ERROR if status >= 500 and code not in EXPECTED_SERVER_FAILURE_CODES
+            else logging.INFO if code in COME_BACK_LATER_CODES
             else logging.WARNING,
             "event=http.request_failed method=%s route=%s status=%s reason=%s "
             "duration_ms=%.1f request_bytes=%s path=%s query=%s error=%s",

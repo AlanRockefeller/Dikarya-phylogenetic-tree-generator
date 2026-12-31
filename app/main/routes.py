@@ -5,6 +5,7 @@ from flask import (
 from flask_login import current_user, login_required
 from jinja2 import TemplateNotFound
 from app.main import bp
+from app.services.request_diagnostics import note_request_failure
 from app.services.security_utils import (
     safe_next_url, validate_safe_file_path, validate_job_id,
 )
@@ -1534,7 +1535,7 @@ def job_tree_newick(job_id):
     unknown type. Same public "view" access as the viewer; pruning, rerooting,
     renames and (unless ?type_labels=0) type status as in Current Newick.
     """
-    resolved, _ = _resolve_job_ref(job_id)
+    resolved, db_job = _resolve_job_ref(job_id)
     if resolved.retired:
         return _redirect_to_canonical(resolved, "/tree.newick")
 
@@ -1547,8 +1548,21 @@ def job_tree_newick(job_id):
         logger.exception("Could not read the current tree for job %s", resolved.job_id)
         abort(500)
     if text is None:
-        return Response("No tree has been built for this job yet.\n", status=404,
-                        mimetype="text/plain")
+        status = db_job.status if db_job is not None else ""
+        if status in ("queued", "running"):
+            # Alan 12/31/26 - Scripts wait here for a tree to finish (131 times one
+            # day) and the 404 read as a wrong link. Not a 2xx: `curl -f` would
+            # save this sentence as the tree.
+            note_request_failure("tree_not_built_yet")
+            what = "waiting to be built" if status == "queued" else "still being built"
+            response = Response(f"This tree is {what}. Try again in 15 seconds.\n",
+                                status=409, mimetype="text/plain")
+            response.headers["Retry-After"] = "15"
+            response.headers["Cache-Control"] = "no-store"
+            return response
+        message = ("This tree could not be built." if status == "failed"
+                   else "No tree has been built for this job.")
+        return Response(message + "\n", status=404, mimetype="text/plain")
     if not text.endswith("\n"):
         text += "\n"
     response = Response(text, mimetype="text/plain")

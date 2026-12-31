@@ -5,7 +5,8 @@
   .venv/bin/python scripts/dikarya_df_lookup.py --title "HIT TITLE" df-47-58-10736
   .venv/bin/python scripts/dikarya_df_lookup.py build <dataset folder>
 
-``build`` rewrites the table from a dataset folder and checks every id in it.
+``build`` rewrites both tables (headers, and sequences for shortened BLAST hits)
+from a dataset folder and checks every id in them.
 The folder (index and sequences) is archived in
 /home/tree/df-dataset-2026-12-23.tar.zst; unpack it with ``tar --zstd -xf``.
 Exit code 1 means an id was not found, or no record had the given title.
@@ -47,10 +48,27 @@ def build(source: Path) -> int:
                     datasets.get((row["file_id"], row["version_id"]))):
                 partial.unlink()
                 sys.exit(f"{row['df_id']} does not read back as written; the table was not replaced")
-    os.chmod(partial, 0o664)
-    os.replace(partial, target)
+    # Written first: a full sequence is only looked up through the label table.
+    sequences = target.with_name("df_sequences.sqlite")
+    partial_sequences = sequences.with_name(sequences.name + ".new")
+    sequence_counts = df.build_sequence_table(source, partial_sequences)
+    table = str(partial_sequences), partial_sequences.stat().st_mtime_ns
+    malformed = 0
+    for file_id, version_id, row, sequence in df.read_dataset_sequences(source):
+        stored = df._sequence(table, file_id, version_id, row)
+        malformed += not stored
+        if stored and stored != sequence:
+            partial.unlink()
+            partial_sequences.unlink()
+            sys.exit(f"df-{file_id}-{version_id}-{row}'s sequence does not read back as written; "
+                     "the tables were not replaced")
+    for new, final in ((partial_sequences, sequences), (partial, target)):
+        os.chmod(new, 0o664)
+        os.replace(new, final)
     print(f"{target}: {counts['ids']:,} ids in {counts['versions']} versions, all read back; "
           f"{target.stat().st_size / 1e6:.1f} MB")
+    print(f"{sequences}: {sequence_counts['sequences']:,} sequences for {sequence_counts['ids']:,} ids, "
+          f"all read back; {malformed:,} malformed left out; {sequences.stat().st_size / 1e6:.1f} MB")
     return 0
 
 

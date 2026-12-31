@@ -160,7 +160,8 @@ def test_fetch_type_hits_polls_202_filters_dedups_and_annotates_existing(monkeyp
     assert len(calls) == 2
     assert calls[0][0] == "https://mycomap.org/api/mycoblast/12345/types"
     assert calls[0][1] == "test-key-1234"
-    assert sleeps == [2]
+    # A search is usually ready within seconds, so a short wait is asked again sooner.
+    assert sleeps == [1]
     assert res["types_count"] == 2
     assert res["annotated_existing"] == 2
     assert existing[0]["mycomap_type_status"] == "holotype"

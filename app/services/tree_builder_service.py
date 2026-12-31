@@ -51,6 +51,7 @@ from app.services.tree_parameter_validation import (
 )
 from app.services.tree_io import (
     newick_file_to_nexus,
+    read_newick,
     reroot_preserving_support,
     write_tree_file,
 )
@@ -1046,7 +1047,7 @@ def _root_on_requested_outgroup(output_newick: Path, output_nexus: Path, outgrou
     """
     from app.services.log_context import log_degradation
     try:
-        tree = Phylo.read(str(output_newick), "newick")
+        tree = read_newick(output_newick)
         tip = _resolve_outgroup_tip([c.name for c in tree.get_terminals()], outgroup)
         if tip is None:
             log_degradation(task_logger, "outgroup_not_in_tree",
@@ -1080,7 +1081,7 @@ def _reroot_tree_file_on_tip(tree_path: Path, tip_name: str) -> bool:
     from app.services.artifact_storage import default_file_mode
 
     tree_path = Path(tree_path)
-    tree = Phylo.read(str(tree_path), "newick")
+    tree = read_newick(tree_path)
     # Terminals only: an internal support label can spell the same text as a
     # tip (e.g. "82/99"), and find_clades() would return that clade first.
     target_clade = next((c for c in tree.get_terminals() if c.name == tip_name), None)

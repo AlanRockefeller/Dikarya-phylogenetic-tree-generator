@@ -196,8 +196,17 @@ def genbank_organisms(accessions: List[str], curated: Dict[str, str],
             missing.append(accession)
     if not missing:
         return organisms
-    for _batch, records in fetch_annotation_records(missing, deadline=deadline):
-        for record in (records or {}).values():
+    for batch, records in fetch_annotation_records(missing, deadline=deadline):
+        if records is None:
+            continue
+        returned = {str(key).upper().split(".", 1)[0] for key in records}
+        for accession in batch:
+            if accession not in returned:
+                # NCBI has no such record: remember it, so the next tree with
+                # this label does not ask again today.
+                tip_record_service.cache_write(
+                    tip_record_service._not_found_card(f"gb:{accession}"))
+        for record in records.values():
             bare = str(record.get("accession") or "").upper().split(".", 1)[0]
             organism = _clean(record.get("organism"))
             if not bare or not organism or bare in organisms:

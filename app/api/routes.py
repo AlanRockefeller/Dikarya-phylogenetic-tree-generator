@@ -2593,6 +2593,8 @@ def gather_mycomap_sequences_for_queue(url, include_ncbi=True, include_local=Tru
         fetch_mycomap_fasta,
         get_mycomap_ncbi_queue_status,
         improve_mycomap_sequence_name,
+        NCBI_NOT_RUN_MESSAGE,
+        ncbi_search_not_run,
         normalize_mycomap_url,
         parse_mycomap_ncbi_fasta_header,
         prefer_local_mycomap_taxa,
@@ -2602,6 +2604,7 @@ def gather_mycomap_sequences_for_queue(url, include_ncbi=True, include_local=Tru
         validate_mycomap_url,
     )
     from app.services.fasta_utils import clean_dna_sequence
+    from app.services.parallel_calls import ParallelCall
 
     # Repair a link that arrived wrapped, without https:// or with a query or
     # fragment its page added, instead of refusing it; every later step (and
@@ -2724,6 +2727,23 @@ def gather_mycomap_sequences_for_queue(url, include_ncbi=True, include_local=Tru
                 "ncbi_queue_position": ncbi_queue_position,
                 "retryable": True,
             }, 409)
+    ncbi_not_run = ncbi_search_not_run(ncbi_queue_status)
+    if ncbi_not_run:
+        logger.info("event=mycomap.ncbi_not_run blast_id=%s", blast_id)
+        if not include_local:
+            return None, ({"status": "error", "error": NCBI_NOT_RUN_MESSAGE}, 422)
+    # Alan 12/31/26 - These two need only the BLAST id, so they run while the
+    # sequences download; the type search alone took over half of an import.
+    metrics_call = types_search = None
+    if provider == "com" and (include_ncbi or include_local):
+        metrics_call = ParallelCall(fetch_mycomap_blast_metrics, blast_id, source_url=url)
+    if include_types and blast_id:
+        from app.services.mycomap_org_service import TYPES_WAIT_SECONDS, start_types_search
+        types_budget = (
+            min(TYPES_WAIT_SECONDS, max(5, float(fetch_time_budget)))
+            if fetch_time_budget is not None else TYPES_WAIT_SECONDS
+        )
+        types_search = start_types_search(blast_id, time_budget=types_budget)
     if not include_ncbi and not include_local:
         result = {
             "sequences": [], "fasta_content": "", "ncbi_count": 0, "local_count": 0,
@@ -2749,7 +2769,7 @@ def gather_mycomap_sequences_for_queue(url, include_ncbi=True, include_local=Tru
                            "retryable": True}, 409)
     else:
         result = fetch_mycomap_fasta(
-            blast_id, include_ncbi and not ncbi_queued, include_local,
+            blast_id, include_ncbi and not ncbi_queued and not ncbi_not_run, include_local,
             time_budget=fetch_time_budget
         )
 
@@ -2861,8 +2881,7 @@ def gather_mycomap_sequences_for_queue(url, include_ncbi=True, include_local=Tru
     sequences = cleaned_sequences
     dropped_count = original_count - len(sequences)
 
-    metrics_by_key = ({} if provider == "org"
-                      else fetch_mycomap_blast_metrics(blast_id, source_url=url))
+    metrics_by_key = metrics_call.result() if metrics_call else {}
     query_tokens = set()
     query_sequences = []
     if filter_conflicting_local_fasta:
@@ -3002,16 +3021,10 @@ def gather_mycomap_sequences_for_queue(url, include_ncbi=True, include_local=Tru
     types_count = 0
     types_warning = None
     if include_types and blast_id:
-        from app.services.mycomap_org_service import (
-            TYPES_WAIT_SECONDS, fetch_type_hits,
-        )
-        types_budget = (
-            min(TYPES_WAIT_SECONDS, max(5, float(fetch_time_budget)))
-            if fetch_time_budget is not None else TYPES_WAIT_SECONDS
-        )
+        from app.services.mycomap_org_service import fetch_type_hits
         types_result = fetch_type_hits(
             blast_id, existing_sequences=sequences, time_budget=types_budget,
-            search_min_identity=search_min_identity,
+            search_min_identity=search_min_identity, search=types_search,
         )
         types_reason = str(types_result.get("reason") or "")
         # MycoMap.org answering that it has no such search (400/404/422) is an
@@ -3161,6 +3174,8 @@ def gather_mycomap_sequences_for_queue(url, include_ncbi=True, include_local=Tru
             f" -- WARNING: {named} results could not be retrieved from MycoMap, "
             f"so those sequences are missing. Try again in a moment."
         )
+    if ncbi_not_run:
+        msg += f" -- {NCBI_NOT_RUN_MESSAGE}"
     if result['errors']:
         msg += f" (warnings: {'; '.join(result['errors'])})"
     if types_warning:
@@ -3180,7 +3195,8 @@ def gather_mycomap_sequences_for_queue(url, include_ncbi=True, include_local=Tru
         "ncbi_count": result['ncbi_count'],
         "local_count": result['local_count'],
         "types_count": types_count,
-        "warnings": [types_warning] if types_warning else [],
+        "warnings": [warning for warning in (
+            NCBI_NOT_RUN_MESSAGE if ncbi_not_run else None, types_warning) if warning],
         "failed_sources": failed_sources,
         "pending_sources": result.get("pending_sources", ["ncbi"] if ncbi_queued else []),
         "ncbi_queue_position": ncbi_queue_position,

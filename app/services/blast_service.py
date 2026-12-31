@@ -294,6 +294,19 @@ def _in_web_request() -> bool:
         return False
 
 
+def _says_no_such_record(response) -> bool:
+    """True for efetch's 400 about ids it does not hold ("Failed to retrieve sequence: X").
+
+    Alan 12/31/26 - That is NCBI's answer, not a failure, and every caller
+    reports it itself; archiving it put a specimen number that looks like an
+    accession (LK11912000) in errors.log each time its tree was opened. NCBI
+    writes the message with a space after every letter.
+    """
+    if response.status_code != 400:
+        return False
+    return "failedtoretrievesequence:" in re.sub(r"\s+", "", response.text or "").lower()
+
+
 def _ncbi_request(method: str, url: str, max_retries: int = 5, deadline=None, **kwargs) -> requests.Response:
     """
     Helper to perform NCBI requests with:
@@ -362,7 +375,7 @@ def _ncbi_request(method: str, url: str, max_retries: int = 5, deadline=None, **
             kwargs["timeout"] = _clamp_timeout(kwargs.get("timeout"), remaining)
         try:
             response = requests.request(method, url, **kwargs)
-            if response.status_code >= 400:
+            if response.status_code >= 400 and not _says_no_such_record(response):
                 record_requests_failure(response)
             
             # Check for 429 Too Many Requests

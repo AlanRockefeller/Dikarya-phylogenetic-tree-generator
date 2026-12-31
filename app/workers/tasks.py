@@ -223,8 +223,9 @@ def validate_pipeline_outputs(job_dir, job_params, logger_obj=logger,
                               recompute: bool = False) -> dict:
     """Check completed artifacts without modifying them or job status."""
     from io import StringIO
-    from Bio import Phylo, SeqIO
+    from Bio import SeqIO
     from app.services.log_context import log_degradation
+    from app.services.tree_io import read_newick
 
     if recompute:
         required = [
@@ -291,7 +292,7 @@ def validate_pipeline_outputs(job_dir, job_params, logger_obj=logger,
     tree_path = required[3]
     if tree_path.is_file() and tree_path.stat().st_size:
         try:
-            tree = Phylo.read(StringIO(tree_path.read_text(errors="replace")), "newick")
+            tree = read_newick(StringIO(tree_path.read_text(errors="replace")))
             terminal_count = len(tree.get_terminals())
             tip_names = [str(tip.name or "") for tip in tree.get_terminals()]
             tree_quality = _summarize_tree_quality(

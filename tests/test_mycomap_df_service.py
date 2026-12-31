@@ -86,5 +86,50 @@ def test_build_script_checks_names_against_the_dataset_list(table, tmp_path, mon
     spec.loader.exec_module(script)
     target = tmp_path / "built.sqlite"
     monkeypatch.setattr(Config, "MYCOMAP_DF_TABLE", target)
+    write_fasta(tmp_path / "source")
     assert script.build(tmp_path / "source") == 0
-    assert target.exists() and "8 ids in 3 versions" in capsys.readouterr().out
+    printed = capsys.readouterr().out
+    assert target.exists() and "8 ids in 3 versions" in printed
+    assert (tmp_path / "df_sequences.sqlite").exists() and "3 sequences for 5 ids" in printed
+    assert "1 malformed left out" in printed and not list(tmp_path.glob("*.new"))
+
+
+FULL = "ACGTTGCAAGGCTTACCGATN" * 8
+OTHER = "GGATCCTTAAGCATCGGATTACA" * 8
+
+
+def write_fasta(source):
+    (source / "versions").mkdir()
+    (source / "current.fasta").write_text(
+        f">df-47-72-0 {NEW[0]}\n{FULL[:60]}\n{FULL[60:].lower()}\n>df-47-72-1 {NEW[1]}\n{OTHER}\n"
+        f">df-47-72-2 {NEW[2]}\nACGT{'-' * 6}{FULL}\n")
+    (source / "versions" / "df-47-58.fasta").write_text(
+        f">df-47-58-0 {OLD[0]}\n{OTHER}\n>df-47-58-3 {OLD[3]}\n{FULL}\n>df-47-58-2 {OLD[2]}\nnot dna!\n")
+
+
+@pytest.fixture
+def sequences(table, tmp_path):
+    write_fasta(tmp_path / "source")
+    return df.build_sequence_table(tmp_path / "source", df.sequence_table_path())
+
+
+def test_a_shortened_hit_gets_its_whole_record(sequences):
+    assert sequences == {"sequences": 3, "ids": 5}
+    assert df.full_sequence("df-47-72-0", NEW[0], FULL[20:90], len(FULL)) == FULL
+    reverse = OTHER[10:80].translate(str.maketrans("ACGT", "TGCA"))[::-1]
+    assert df.full_sequence("df-47-72-1", NEW[1], reverse, len(OTHER)) == OTHER
+    # BOLD's alignment gaps count in the hit's length but are not returned.
+    assert df.full_sequence("df-47-72-2", NEW[2], FULL[:70], len(FULL) + 10) == "ACGT" + FULL
+    # Old searches counted rows from 1; the title finds the right one.
+    assert df.full_sequence("df-47-58-1", OLD[0], OTHER[:70], len(OTHER)) == OTHER
+
+
+def test_a_hit_that_does_not_prove_its_record_stays_as_it_is(sequences):
+    assert df.full_sequence("df-47-72-0", NEW[0], FULL[20:90], len(FULL) + 1) == ""
+    assert df.full_sequence("df-47-72-0", NEW[0], OTHER[:70], len(FULL)) == ""
+    assert df.full_sequence("df-47-58-2", OLD[2], "ACGT", 7) == ""
+    assert df.full_sequence("bogus", "", "ACGT", 4) == ""
+
+
+def test_no_sequence_table_is_not_an_error(table):
+    assert df.full_sequence("df-47-72-0", NEW[0], FULL[20:90], len(FULL)) == ""

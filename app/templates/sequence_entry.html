@@ -3621,7 +3621,11 @@
         // explicit exclusion instead of sending an observation id to NCBI.
         const largeScale = /^(?:([A-Z]{4})\d{8,10}|([A-Z]{6})\d{9,11})(?:\.\d+)?$/i.exec(cleaned);
         const prefix = largeScale && (largeScale[1] || largeScale[2]);
-        return !prefix || prefix.toUpperCase() !== 'INAT';
+        if (!prefix) return true;
+        // No accession mixes letter cases: "DMbf1420634136" is a sample id. Also as the backend.
+        const oneCase = prefix === prefix.toUpperCase() || prefix === prefix.toLowerCase()
+            || prefix === prefix[0].toUpperCase() + prefix.slice(1).toLowerCase();
+        return oneCase && prefix.toUpperCase() !== 'INAT';
     }
 
     // Alan 10/12/26 - People copy the GenBank record page URL as often as the bare
