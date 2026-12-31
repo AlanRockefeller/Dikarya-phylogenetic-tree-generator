@@ -6452,7 +6452,8 @@ def download_mrbayes_files(job_id):
         return jsonify({"status": "error", "error": error_msg}), status_code
 
     from io import BytesIO
-    from zipfile import ZIP_DEFLATED, ZipFile
+    from shutil import copyfileobj
+    from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
     from app.services.fasta_utils import NAME_MAP_FILENAME
 
@@ -6460,10 +6461,10 @@ def download_mrbayes_files(job_id):
     tree_dir = job_dir / "tree"
     files = []
     if tree_dir.exists() and tree_dir.is_dir():
-        files = [
-            path for path in sorted(tree_dir.glob("mrbayes_input.nex*"))
-            if not path.name.endswith("~") and validate_safe_file_path(path, job_dir)
-        ]
+        # Older runs are stored gzipped; the reader gets MrBayes' own files.
+        names = {path.name.removesuffix(".gz") for path in tree_dir.glob("mrbayes_input.nex*")}
+        stored = [resolve_artifact(tree_dir / name) for name in sorted(names) if not name.endswith("~")]
+        files = [path for path in stored if path and validate_safe_file_path(path, job_dir)]
     if not files:
         return jsonify({
             "status": "error",
@@ -6473,7 +6474,11 @@ def download_mrbayes_files(job_id):
     archive = BytesIO()
     with ZipFile(archive, "w", compression=ZIP_DEFLATED) as zip_file:
         for path in files:
-            zip_file.write(path, arcname=path.name)
+            name = path.name.removesuffix(".gz")
+            info = ZipInfo.from_file(path, arcname=name)
+            info.compress_type = ZIP_DEFLATED
+            with open_artifact(tree_dir / name, "rb") as source, zip_file.open(info, "w") as target:
+                copyfileobj(source, target, 1024 * 1024)
         name_map = _mrbayes_name_map_text(job_dir)
         if name_map:
             zip_file.writestr(NAME_MAP_FILENAME, name_map)

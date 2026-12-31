@@ -2,7 +2,7 @@
 """
 Reclaim disk space in var/jobs without losing anything a user can ask for.
 
-Five independent passes, each safe to re-run and each skippable:
+Six independent passes, each safe to re-run and each skippable:
 
   scratch    Delete tree/*_input_sanitized.fasta -- header-sanitized copies of
              the trimmed alignment written purely as argv for the tree binary
@@ -14,22 +14,25 @@ Five independent passes, each safe to re-run and each skippable:
              Identical content, ~68% smaller for tree states.
   reports    gzip alignment/*_report.html (trimAl -htmlout, ~43x).
   alignments gzip the aligned/trimmed FASTAs (~30x).
+  builders   gzip what IQ-TREE and MrBayes leave beside the tree (bootstrap and
+             sampled trees, distance matrices, logs).
 
 The gzip passes depend on the readers in app/services/artifact_storage.py, so
 this script must not run against a deployment that predates them.
 
-MUST RUN AS THE `dikarya` USER -- var/jobs is dikarya-owned, and files created
-by another user would be unreadable or unwritable by the web and worker
-processes:
+Run it as `tree` (or `dikarya`). var/jobs is group-writable and setgid, so what
+it writes belongs to group dikarya, and it keeps files group-writable: the web
+and worker processes can still rewrite them.
 
-    sudo -u dikarya .venv/bin/python scripts/dikarya_reclaim_job_space.py --dry-run
-    sudo -u dikarya .venv/bin/python scripts/dikarya_reclaim_job_space.py --apply
+    .venv/bin/python scripts/dikarya_reclaim_job_space.py --dry-run
+    .venv/bin/python scripts/dikarya_reclaim_job_space.py --apply
 
 Dry run is the default. Jobs touched within --min-age-hours (default 24) are
 skipped entirely so a live or recently finished run is never disturbed.
 """
 
 import argparse
+import fcntl
 import gzip
 import json
 import os
@@ -68,7 +71,13 @@ COMPRESSIBLE_ALIGNMENTS = (
 
 COMPACTABLE_JSON = ("tree_state.json", "input_info.json")
 
-PASSES = ("scratch", "logs", "json", "reports", "alignments")
+# The app does not read these again, apart from the MrBayes files it zips for
+# download. IQ-TREE's report stays plain because people and analysis scripts
+# read it in place, and mrbayes_input.nex (not matched) because the app does.
+BUILDER_GLOBS = ("tree/iqtree_run.*", "tree/mrbayes_input.nex.*")
+BUILDER_KEPT_PLAIN = (".iqtree", ".gz", ".tmp", "~")
+
+PASSES = ("scratch", "logs", "json", "reports", "alignments", "builders")
 
 
 class Tally:
@@ -91,8 +100,19 @@ def human(n):
         n /= 1024.0
 
 
+def _keep_mode_and_dates(original: Path, copy) -> None:
+    """Give copy the original's dates, and its mode plus group write.
+
+    A tree's build date is read from its files. The copy belongs to whoever runs
+    this, so the web and worker processes reach it through the group.
+    """
+    stat = original.stat()
+    os.chmod(copy, (stat.st_mode | 0o060) & 0o7777)
+    os.utime(copy, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+
+
 def replace_atomically(path: Path, data) -> int:
-    """Write data over path via a same-directory temp file, preserving mode.
+    """Write data over path via a same-directory temp file, keeping mode and dates.
 
     ``data`` is either a bytes object or an iterable of bytes chunks. The
     iterable form exists for alignment.log, which is the largest text artifact
@@ -108,10 +128,7 @@ def replace_atomically(path: Path, data) -> int:
                 written += handle.write(chunk)
             handle.flush()
             os.fsync(handle.fileno())
-        try:
-            os.chmod(temp_name, path.stat().st_mode & 0o7777)
-        except OSError:
-            os.chmod(temp_name, 0o644)
+        _keep_mode_and_dates(path, temp_name)
         os.replace(temp_name, path)
     except BaseException:
         try:
@@ -131,7 +148,8 @@ def gzip_in_place(path: Path, apply: bool) -> int:
     a truncated one. resolve_artifact() prefers the plain file, so that state is
     correct, just not yet compact; the next run finishes the job.
     """
-    original = path.stat().st_size
+    before = path.stat()
+    original = before.st_size
     if original < MIN_COMPRESS_BYTES:
         return 0
     target = path.with_name(path.name + ".gz")
@@ -154,9 +172,17 @@ def gzip_in_place(path: Path, apply: bool) -> int:
     # half-written archive in each job it touched, permanently.
     tmp = target.with_name(target.name + ".tmp")
     try:
-        with open(path, "rb") as src, gzip.open(tmp, "wb", compresslevel=GZIP_LEVEL) as dst:
-            shutil.copyfileobj(src, dst, length=1024 * 1024)
-        shutil.copymode(path, tmp)
+        with open(path, "rb") as src, open(tmp, "wb") as raw:
+            with gzip.GzipFile(filename="", mode="wb", compresslevel=GZIP_LEVEL, fileobj=raw) as dst:
+                shutil.copyfileobj(src, dst, length=1024 * 1024)
+            # The original is deleted below, so the copy has to be on disk first.
+            raw.flush()
+            os.fsync(raw.fileno())
+        _keep_mode_and_dates(path, tmp)
+        now = path.stat()
+        if (now.st_ino, now.st_mtime_ns, now.st_size) != (before.st_ino, before.st_mtime_ns, original):
+            tmp.unlink()
+            return 0  # the tree was rebuilt meanwhile; this is its new file
         os.replace(tmp, target)
     except BaseException:
         tmp.unlink(missing_ok=True)
@@ -290,12 +316,23 @@ def pass_alignments(job_dir: Path, apply: bool, tally: Tally) -> None:
             tally.add("alignments", saved)
 
 
+def pass_builders(job_dir: Path, apply: bool, tally: Tally) -> None:
+    for pattern in BUILDER_GLOBS:
+        for path in sorted(job_dir.glob(pattern)):
+            if path.name.endswith(BUILDER_KEPT_PLAIN) or not path.is_file():
+                continue
+            saved = gzip_in_place(path, apply)
+            if saved:
+                tally.add("builders", saved)
+
+
 PASS_FUNCS = {
     "scratch": pass_scratch,
     "logs": pass_logs,
     "json": pass_json,
     "reports": pass_reports,
     "alignments": pass_alignments,
+    "builders": pass_builders,
 }
 
 def recently_touched(job_dir: Path, min_age_seconds: float) -> bool:
@@ -353,9 +390,16 @@ def main():
     if apply and not os.access(jobs_root, os.W_OK):
         sys.exit(
             f"{jobs_root} is not writable by uid {os.getuid()}.\n"
-            "Re-run as the dikarya user:\n"
-            f"  sudo -u dikarya {sys.executable} {' '.join(sys.argv)}"
+            "Run this as a member of the dikarya group; a login older than the "
+            "group grant does not have it yet."
         )
+    # Two runs writing the same .gz.tmp could spoil it and then delete the original.
+    lock = open(__file__)
+    if apply:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            sys.exit("Another --apply run is in progress.")
 
     min_age_seconds = args.min_age_hours * 3600.0
     tally = Tally()

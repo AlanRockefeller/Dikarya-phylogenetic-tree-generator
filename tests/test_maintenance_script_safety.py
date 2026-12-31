@@ -81,6 +81,56 @@ def test_successful_compression_replaces_the_original(reclaim, tmp_path):
         assert handle.read() == payload
 
 
+def test_a_file_rebuilt_while_it_is_compressed_is_left_alone(reclaim, tmp_path, monkeypatch):
+    path = tmp_path / "alignment_raw.fasta"
+    path.write_text(">a\n" + "ACGT" * 5000 + "\n")
+    copy = reclaim.shutil.copyfileobj
+
+    def copy_then_rebuild(src, dst, length):
+        copy(src, dst, length)
+        new = tmp_path / "new"
+        new.write_text(">b\n" + "TTTT" * 5000 + "\n")
+        new.replace(path)
+
+    monkeypatch.setattr(reclaim.shutil, "copyfileobj", copy_then_rebuild)
+    assert reclaim.gzip_in_place(path, apply=True) == 0
+    assert path.read_text().startswith(">b\n")
+    assert [item.name for item in tmp_path.iterdir()] == ["alignment_raw.fasta"]
+
+
+def test_builder_files_are_compressed_with_their_dates_and_the_reports_stay_plain(reclaim, tmp_path):
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    names = ("iqtree_run.ufboot", "iqtree_run.iqtree", "iqtree_run.ckp.gz", "mrbayes_input.nex",
+             "mrbayes_input.nex.run1.t", "mrbayes_input.nex.ckp~", "tree_original.newick")
+    for name in names:
+        (tree / name).write_bytes(b"(A:1,B:2);\n" * 2000)
+        os.utime(tree / name, (1_700_000_000, 1_700_000_000))
+    (tree / "iqtree_run.log").write_bytes(b"small")
+    (tree / "mrbayes_input.nex.run1.t").chmod(0o644)
+
+    dry = reclaim.Tally()
+    reclaim.pass_builders(tmp_path, apply=False, tally=dry)
+    assert dry.by_pass["builders"][0] == 2 and (tree / "iqtree_run.ufboot").exists()
+
+    reclaim.pass_builders(tmp_path, apply=True, tally=reclaim.Tally())
+    assert {path.name for path in tree.iterdir()} == {
+        "iqtree_run.ufboot.gz", "iqtree_run.iqtree", "iqtree_run.ckp.gz", "iqtree_run.log", "mrbayes_input.nex",
+        "mrbayes_input.nex.run1.t.gz", "mrbayes_input.nex.ckp~", "tree_original.newick"}
+    stored = (tree / "mrbayes_input.nex.run1.t.gz").stat()
+    # The web and worker processes reach it through the group.
+    assert (int(stored.st_mtime), stored.st_mode & 0o777) == (1_700_000_000, 0o664)
+
+
+def test_rewritten_json_keeps_its_date(reclaim, tmp_path):
+    state = tmp_path / "tree_state.json"
+    state.write_text('{ "renames": {},   "pruned_taxa": [] }')
+    os.utime(state, (1_700_000_000, 1_700_000_000))
+    reclaim.pass_json(tmp_path, apply=True, tally=reclaim.Tally())
+    assert state.read_text() == '{"renames":{},"pruned_taxa":[]}'
+    assert int(state.stat().st_mtime) == 1_700_000_000
+
+
 def test_interrupted_final_unlink_leaves_a_resolver_safe_pair(
     reclaim, tmp_path, monkeypatch
 ):
