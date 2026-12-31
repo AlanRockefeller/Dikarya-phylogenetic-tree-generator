@@ -1943,6 +1943,7 @@ def _run_mycomap_blast_request(data):
     from app.services.mycomap_org_service import (
         OrgResultError, ncbi_search_results, search_from_query,
     )
+    from app.services import background_requests
 
     # Alan 12/3/26 - A follow-up for the NCBI half of an earlier search, which
     # MycoMap.org had not finished when that search returned its local hits.
@@ -1956,6 +1957,12 @@ def _run_mycomap_blast_request(data):
             raise ValueError
         min_identity = max(50.0, min(100.0, min_identity))
         max_sequences = max(1, min(500, int(data.get('max_sequences', 50))))
+        # Alan 12/30/26 - The observation panels ask for MycoMap and GenBank hits
+        # separately; without this, max_sequences limits each source.
+        search_limits = {}
+        if data.get('ncbi_max_sequences') is not None:
+            search_limits['ncbi_max_sequences'] = max(
+                1, min(500, int(data['ncbi_max_sequences'])))
     except (TypeError, ValueError, OverflowError):
         return jsonify({"status": "error", "error": "Enter valid identity and result limits."}), 400
     include_types, include_types_ok = coerce_bool(data.get('include_types'), default=True)
@@ -1965,6 +1972,12 @@ def _run_mycomap_blast_request(data):
         # The first response normally carried the types already. Only one that had
         # no hits to compare them with says types_deferred, and then the page asks.
         include_types = False
+    # Alan 12/30/26 - The iNaturalist observation this sequence came from, so the
+    # finished search can be linked from it when it has no MycoMap BLAST yet.
+    inat_observation_id = str(data.get('inat_observation_id') or '').strip()
+    if inat_observation_id and not re.fullmatch(r"[1-9]\d{0,11}", inat_observation_id):
+        return jsonify({"status": "error", "error": "Invalid iNaturalist observation ID."}), 400
+    inat_field = None
 
     try:
         if ncbi_result_id is not None:
@@ -1982,8 +1995,15 @@ def _run_mycomap_blast_request(data):
         else:
             result = search_from_query(
                 query, min_identity=min_identity, max_sequences=max_sequences,
-                time_budget=200,
+                time_budget=200, on_progress=background_requests.report_progress,
+                **search_limits,
             )
+            if inat_observation_id:
+                from app.services.inaturalist_tree_service import (
+                    add_mycomap_blast_field_if_missing,
+                )
+                inat_field = add_mycomap_blast_field_if_missing(
+                    int(inat_observation_id), query, result['result_url'])
         ncbi_pending = "ncbi" in result.get("pending_sources", [])
         if ncbi_pending and not result.get("sequences"):
             # No local hit passed the cutoff and NCBI is still running: the
@@ -1996,6 +2016,7 @@ def _run_mycomap_blast_request(data):
                 "types_deferred": bool(include_types),
                 "ncbi_queue_position": result.get("ncbi_queue_position"),
                 "mycomap_blast_url": result["result_url"], "warnings": [],
+                "inat_field": inat_field,
                 "message": "MycoMap BLAST found no local sequences; NCBI results are still running.",
             })
         payload, err = gather_mycomap_sequences_for_queue(
@@ -2010,6 +2031,7 @@ def _run_mycomap_blast_request(data):
             body, status = err
             return jsonify(body), status
         payload['mycomap_blast_url'] = result['result_url']
+        payload['inat_field'] = inat_field
         payload['warnings'] = (list(result.get('warnings') or [])
                                + list(payload.get('warnings') or []))
         # Alan 12/3/26 - Name what came from where, and say when NCBI is still
@@ -2079,7 +2101,10 @@ def background_request_status(task_id):
                       "(the site may have restarted). Please try again."),
         }), 410
     if record.get("state") != "done":
-        return jsonify({"status": "running"}), 202
+        running = {"status": "running"}
+        if isinstance(record.get("progress"), dict):
+            running["progress"] = record["progress"]
+        return jsonify(running), 202
     response = current_app.response_class(
         record.get("body") or "", status=int(record.get("status") or 500),
         mimetype="application/json",
@@ -4889,6 +4914,7 @@ def job_comment_image_snippet(job_id):
             "width": image.width,
             "height": image.height,
             "focal": image.focal_name,
+            "focal_label": image.focal_label,
             "shown": image.shown,
             "total": image.total,
             "observations": observation_for_tip(job_dir, image.focal_name),

@@ -216,6 +216,31 @@ def start(kind, handler, *args):
     return task_id
 
 
+def report_progress(progress):
+    """Attach a small ``progress`` dict to the task this thread is running.
+
+    The poll returns it while the task runs, so the page can say what it is
+    waiting for. A no-op outside a background task, and never raises: progress
+    is decoration. ``xx``/``keepttl`` keep it from reviving a record that
+    expired or was abandoned, or from making a lost task look alive for longer.
+    """
+    task_id = g.get("background_task_id")
+    with _live_lock:
+        live = _live_tasks.get(task_id)
+    if not live:
+        return
+    conn, key, _kind = live
+    try:
+        record = json.loads(conn.get(key) or "null")
+        if not isinstance(record, dict) or record.get("state") != "running":
+            return
+        record["progress"] = progress
+        conn.set(key, json.dumps(record), xx=True, keepttl=True)
+    except Exception as exc:
+        logger.info("event=background_request.progress_failed task_id=%s error=%s",
+                    task_id, type(exc).__name__)
+
+
 def abandon_unfinished():
     """Delete the records of tasks this process will not finish; return how many.
 

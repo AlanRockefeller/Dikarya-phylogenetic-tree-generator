@@ -689,18 +689,20 @@ def _search_bounds(min_identity, max_sequences):
     return identity, max(1, min(500, limit))
 
 
-def _filter_search_hits(result, identity, limit):
+def _filter_search_hits(result, identity, limit, ncbi_limit=None):
     """Apply the cutoff, then the hit limit to each source separately.
 
     The limit is per source, as the MycoMap link import's own NCBI and local
     limits are: NCBI hits come first in ``sequences``, so one shared limit
-    would have let them crowd out every local hit.
+    would have let them crowd out every local hit. ``ncbi_limit`` gives NCBI a
+    limit of its own; without it both sources use ``limit``.
     """
     kept = {"ncbi": [], "local": []}
+    limits = {"ncbi": limit if ncbi_limit is None else ncbi_limit, "local": limit}
     for hit in result.get("sequences", []):
         source = "ncbi" if hit.get("hit_source") == "ncbi" else "local"
         if (hit.get("identity") is not None and hit["identity"] >= identity
-                and len(kept[source]) < limit):
+                and len(kept[source]) < limits[source]):
             kept[source].append(hit)
     result["sequences"] = kept["ncbi"] + kept["local"]
     result["ncbi_count"] = len(kept["ncbi"])
@@ -709,7 +711,8 @@ def _filter_search_hits(result, identity, limit):
 
 
 def search_from_query(query, *, min_identity=90.0, max_sequences=50,
-                      time_budget=SEARCH_REQUEST_BUDGET_SECONDS, include_ncbi=True):
+                      time_budget=SEARCH_REQUEST_BUDGET_SECONDS, include_ncbi=True,
+                      ncbi_max_sequences=None, on_progress=None):
     """Search MycoMap.org (its local database and NCBI) and return import-ready hits.
 
     ``submit`` creates a BLAST search, not a persistent sequence record. The
@@ -720,9 +723,21 @@ def search_from_query(query, *, min_identity=90.0, max_sequences=50,
     The local half is required. The NCBI half is waited for up to
     SEARCH_NCBI_WAIT_SECONDS; if it is still running then, the result carries
     ``pending_sources == ["ncbi"]`` and the local hits alone.
+
+    ``max_sequences`` limits each source; ``ncbi_max_sequences``, when given,
+    is the NCBI limit instead. MycoMap.org takes one limit for the whole
+    search, so it is asked for the larger and each source is trimmed here.
+
+    ``on_progress(dict)`` is called whenever what the search is waiting for
+    changes: ``local_done``, ``ncbi_running`` and ``queue_position`` (its place
+    in MycoMap's queue for NCBI searches, or None when it is not queued).
     """
     query_type, normalized_query = _search_query(query)
     identity, limit = _search_bounds(min_identity, max_sequences)
+    ncbi_limit = limit
+    if ncbi_max_sequences is not None:
+        ncbi_limit = _search_bounds(min_identity, ncbi_max_sequences)[1]
+    submit_limit = max(limit, ncbi_limit) if include_ncbi else limit
     try:
         budget = float(time_budget)
     except (TypeError, ValueError):
@@ -741,7 +756,7 @@ def search_from_query(query, *, min_identity=90.0, max_sequences=50,
         submitted = json.loads(_read(
             "submit", method="POST", authenticated=True, deadline=deadline,
             body={"type": query_type, "input": normalized_query,
-                  "limit": rerun_max_hits(limit), "localOnly": not include_ncbi},
+                  "limit": rerun_max_hits(submit_limit), "localOnly": not include_ncbi},
         ))
     except (ValueError, UnicodeDecodeError) as exc:
         raise OrgResultError("MycoMap.org returned an invalid search response.") from exc
@@ -749,12 +764,13 @@ def search_from_query(query, *, min_identity=90.0, max_sequences=50,
     if not re.fullmatch(r"[1-9]\d{0,11}", result_id):
         raise OrgResultError("MycoMap.org did not return a valid BLAST search ID.")
     logger.info("event=mycomap_org.search_submitted result_id=%s query_type=%s "
-                "max_hits=%s min_identity=%s ncbi=%s", result_id, query_type, limit,
-                identity, include_ncbi)
+                "max_hits=%s ncbi_max_hits=%s min_identity=%s ncbi=%s", result_id, query_type,
+                limit, ncbi_limit, identity, include_ncbi)
     submitted_at = time.monotonic()
     # Alan 12/3/26 - Stop waiting for NCBI in time to fetch what it published.
     ncbi_wait_until = min(submitted_at + SEARCH_NCBI_WAIT_SECONDS,
                           deadline - SEARCH_FETCH_RESERVE_SECONDS)
+    reported = None
 
     while True:
         remaining()
@@ -784,6 +800,14 @@ def search_from_query(query, *, min_identity=90.0, max_sequences=50,
                 raise OrgResultError("MycoMap.org finished the search without publishing BLAST results.")
         ncbi = record.get("ncbi") if isinstance(record.get("ncbi"), dict) else {}
         ncbi_running = include_ncbi and str(ncbi.get("status") or "").lower() in _SEARCH_RUNNING_STATES
+        if on_progress:
+            progress = {
+                "local_done": local_done, "ncbi_running": ncbi_running,
+                "queue_position": _queue_position(ncbi) if ncbi_running else None,
+            }
+            if progress != reported:
+                reported = progress
+                on_progress(progress)
         if local_done and (not ncbi_running or time.monotonic() >= ncbi_wait_until):
             break
         pause = min(SEARCH_POLL_INTERVAL_SECONDS, remaining())
@@ -802,7 +826,7 @@ def search_from_query(query, *, min_identity=90.0, max_sequences=50,
         result.get("pending_sources") or [])
     if local_failed or (result.get("errors") and not include_ncbi):
         raise OrgResultError("MycoMap.org could not load the completed local BLAST results.")
-    _filter_search_hits(result, identity, limit)
+    _filter_search_hits(result, identity, limit, ncbi_limit)
     if "ncbi" in (result.get("pending_sources") or []):
         logger.info("event=mycomap_org.search_ncbi_pending result_id=%s waited_seconds=%.0f "
                     "queue_position=%s", result_id, time.monotonic() - submitted_at,
@@ -833,6 +857,12 @@ def ncbi_search_results(result_id, *, min_identity=90.0, max_sequences=50,
     return result
 
 
+def _queue_position(source_status):
+    """A source's place in MycoMap's NCBI queue as a non-negative int, or None."""
+    from app.services.mycomap_service import _coerce_queue_position
+    return _coerce_queue_position((source_status or {}).get("queue_position"))
+
+
 def rerun_pending(details):
     """Check requested rerun sources against the saved pre-rerun XML dates.
 
@@ -850,6 +880,8 @@ def rerun_pending(details):
     for source in sources:
         current = record.get(source) or {}
         state = current.get("status")
+        if source == "ncbi":
+            details["org_ncbi_queue_position"] = _queue_position(current)
         if state in {"queued", "pending", "running", "processing"}:
             states[source] = "running"
             pending = True

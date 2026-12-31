@@ -1408,18 +1408,16 @@ def _render_job_viewer(job_id, job_name, db_job):
                               _scheme="https"),
     }
 
-    # Alan 12/17/26 - A one-click tree for a single observation: the viewer
-    # offers a ready-made comment for that observation (comment_image_modal).
-    comment_target = None
-    job_metrics = db_job.metrics if db_job and isinstance(db_job.metrics, dict) else {}
-    for site, key in (("inat", "inat_observation_id"), ("mo", "mo_observation_id")):
-        try:
-            observation_id = int(job_metrics.get(key) or 0)
-        except (TypeError, ValueError):
-            observation_id = 0
-        if observation_id > 0:
-            comment_target = {"site": site, "id": observation_id}
-            break
+    # The observation the viewer offers a ready-made comment for (comment_image_modal).
+    # Display only; never stops the render.
+    try:
+        from app.services.comment_image_service import comment_target_for_job
+        comment_target = comment_target_for_job(
+            job_dir, db_job.metrics if db_job else None, tip_record_refs,
+            job_details.get("inat_source_url"))
+    except Exception:
+        logger.exception("Could not resolve the comment target for job %s", job_id)
+        comment_target = None
 
     return render_template(
         'job_viewer.html', job_id=job_id, job_details=job_details, view_only=view_only,

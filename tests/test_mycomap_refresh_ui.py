@@ -17,7 +17,7 @@ def test_inactive_ncbi_limit_is_disabled_and_explained():
     ncbi_input = source[source.index('id="mycomap_refresh_ncbi_limit"'):
                         source.index('id="mycomap_refresh_ncbi_limit"') + 180]
     assert "disabled" in ncbi_input
-    assert "Local and NCBI hit counts are separate" in source
+    assert "The two hit counts are separate" in source
     assert "updateMycomapRefreshOptions" in source
 
 
@@ -26,4 +26,4 @@ def test_refresh_request_announces_and_sends_the_local_limit_it_uses():
 
     assert "requestedLocalHits" in source
     assert "local_limit: requestedLocalHits" in source
-    assert "local BLAST for up to ${requestedLocalHits} hits" in source
+    assert "Searching MycoMap again for up to ${requestedLocalHits} hits" in source

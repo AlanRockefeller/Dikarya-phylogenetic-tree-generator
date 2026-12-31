@@ -710,23 +710,15 @@ body.tree-expanded #btn-fullscreen i::before {
 
     /* The page-level actions (Alignment Viewer, Annotations, Export) follow the
        desktop controls: the mobile sheet reaches them by id, and "Show all advanced
-       controls" brings them back. Analyze is the page's primary action, so it alone
-       stays in the header on a phone instead of being buried at the bottom of More.
+       controls" brings them back. Share and Analyze stay in the header on a phone
+       instead of being buried at the bottom of More.
        Id selectors so Tailwind's .flex cannot win. */
     #tree-title-actions {
-        display: none;
-    }
-
-    #tree-title-actions:has(#btn-claude-review) {
         display: flex;
     }
 
-    body:not(.mobile-show-desktop-controls) #tree-title-actions > :not(#btn-claude-review) {
+    body:not(.mobile-show-desktop-controls) #tree-title-actions > :not(#btn-claude-review):not(#btn-comment-image) {
         display: none;
-    }
-
-    body.mobile-show-desktop-controls #tree-title-actions {
-        display: flex;
     }
 
     /* Touch devices navigate with #tree-mobile-toolbar; the desktop toolbar only

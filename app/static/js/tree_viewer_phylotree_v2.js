@@ -1396,20 +1396,13 @@
                         (node) => window.DikaryaTipRecords?.showCardForNode(node, { pinned: true }),
                         (node) => Boolean(window.DikaryaTipRecords?.hasCardForNode?.(node))
                     ]);
-                    // Alan 12/17/26 - A ready-to-paste comment for this tip's own iNaturalist or
-                    // Mushroom Observer observation: a frozen picture of the tree centred on it
-                    // (partials/comment_image_modal.html, comment_image_service.py).
-                    const commentSiteFor = (node) => {
-                        const refs = window.DikaryaTipRecords?.refsForNode(node) || [];
-                        if (refs.some(ref => String(ref).startsWith('inat:'))) return 'inat';
-                        if (refs.some(ref => String(ref).startsWith('mo:'))) return 'mo';
-                        return null;
-                    };
+                    // Alan 12/31/26 - Share a frozen picture of the tree centered on this tip, as an
+                    // iNaturalist or Mushroom Observer comment or a plain link. Offered for every tip;
+                    // it used to need an observation (partials/comment_image_modal.html).
                     n.menu_items.push([
-                        (node) => (commentSiteFor(node) === 'mo' ? 'Copy MO comment' : 'Copy iNat comment'),
-                        (node) => window.DikaryaCommentImage?.open(
-                            window.DikaryaTipRecords?.originalName(node), commentSiteFor(node)),
-                        (node) => Boolean(window.DikaryaCommentImage && commentSiteFor(node))
+                        () => 'Share tree around this',
+                        (node) => window.DikaryaCommentImage?.open(this._getNodeId(node)),
+                        (node) => Boolean(window.DikaryaCommentImage && this._getNodeId(node))
                     ]);
                     // Alan 12/12/26 - Pan the collection-site map to this tip (tree_map_view.js).
                     // Alan 12/12/26 - When the clicked tip is part of a multi-tip selection (e.g. a
@@ -6465,6 +6458,13 @@
         getTipHighlightStyles() {
             return this._tipHighlightStyles instanceof Map
                 ? new Map(this._tipHighlightStyles) : new Map();
+        }
+
+        // Alan 12/31/26 - The tip Share centers its picture on: the one selected last, because
+        // clicks add to the selection and an earlier pick is often still in it.
+        getLastSelectedTipName() {
+            const tips = new Set(this.getSelectedTipNames());
+            return this._getVisibleSelectionIds().reverse().find(id => tips.has(id)) || null;
         }
 
         // Alan 5/13/26 - Expose visible selected tip names so the Alignment Viewer can default to selection.

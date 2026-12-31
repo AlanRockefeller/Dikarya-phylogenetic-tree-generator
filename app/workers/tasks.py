@@ -71,13 +71,15 @@ def _tree_page_path(job_id):
 def _publish_org_refresh_progress(job, wait_details):
     """Share each MycoMap.org rerun's state with the browser that polls this job.
 
-    Only fixed source names and states are stored -- nothing from the result --
-    because get_job_status() returns this to the browser as ``progress``.
+    Only fixed source names and states and the queue position are stored --
+    nothing from the result -- because get_job_status() returns this to the
+    browser as ``progress``.
     """
     if not job:
         return
     progress = dict(job.meta.get("mycomap_refresh_progress") or {})
     progress.update(wait_details.get("org_source_states") or {})
+    progress["ncbi_queue_position"] = wait_details.get("org_ncbi_queue_position")
     job.meta["mycomap_refresh_progress"] = progress
     job.save_meta()
 

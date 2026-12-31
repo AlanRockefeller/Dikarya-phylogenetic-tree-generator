@@ -637,6 +637,7 @@ class CommentImage:
     total: int
     method_name: Optional[str]
     support_name: Optional[str]
+    focal_label: Optional[str] = None   # the focal tip as drawn, with any rename
 
 
 def _publish_once(path: Path, data: bytes) -> bool:
@@ -715,7 +716,8 @@ def ensure_comment_image(job_dir: Path, focal_name: Optional[str] = None) -> Com
                     sanitize_log_text(model.focal_name or "-"))
     return CommentImage(key=key, width=width, height=height, focal_name=model.focal_name,
                         shown=model.shown, total=model.total, method_name=model.method_name,
-                        support_name=model.support_name)
+                        support_name=model.support_name,
+                        focal_label=model.labels.get(id(model.focal)) if model.focal else None)
 
 
 def caption_text(image: CommentImage) -> str:
@@ -739,6 +741,42 @@ def snippets(image_url: str, tree_url: str, caption: str) -> Dict[str, str]:
         "markdown": f"[![{alt}]({image_url})]({tree_url})\n\n{caption}\n{tree_url}",
         "textile": f"\"!{image_url}!\":{tree_url}\n\n{caption}\n{tree_url}",
     }
+
+
+def comment_target_for_job(job_dir: Path, metrics: Any, tip_refs: Any,
+                           inat_source_url: Any = None) -> Optional[Dict[str, Any]]:
+    """The observation the viewer offers a ready-made comment for, or None.
+
+    Alan 12/30/26 - Only one-click trees record their observation in the job
+    metrics, so a tree built from the queue never got the prompt (job o6rw, whose
+    sequence of interest is the observation it was made for). Next choice is the
+    sequence of interest's own record, which is the tip the picture is drawn
+    around; last, the single iNaturalist observation the job was imported from.
+    """
+    metrics = metrics if isinstance(metrics, dict) else {}
+    for site, key in (("inat", "inat_observation_id"), ("mo", "mo_observation_id")):
+        try:
+            observation_id = int(metrics.get(key) or 0)
+        except (TypeError, ValueError):
+            observation_id = 0
+        if observation_id > 0:
+            return {"site": site, "id": observation_id}
+
+    name = str(_load_state(job_dir).get("sequence_of_interest") or "")
+    names = (tip_refs or {}).get("names") or {}
+    refs = [str(ref).partition(":") for ref in
+            (names.get(name) or names.get(_strip_reversed(name)) or [])] if name else []
+    for site in ("inat", "mo"):
+        for ref_site, _, ident in refs:
+            if ref_site == site and ident.isdigit():
+                return {"site": site, "id": int(ident)}
+    if name:
+        # A comment is drawn around the sequence of interest; do not offer it
+        # for an observation that is some other tip.
+        return None
+    match = re.fullmatch(r"https://www\.inaturalist\.org/observations/(\d+)",
+                         str(inat_source_url or ""))
+    return {"site": "inat", "id": int(match.group(1))} if match else None
 
 
 def observation_for_tip(job_dir: Path, tip_name: Optional[str]) -> Dict[str, Optional[Dict[str, Any]]]:

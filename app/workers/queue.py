@@ -608,6 +608,9 @@ def get_job_status(job_id: str) -> Dict[str, Any]:
                 source: state for source, state in progress.items()
                 if source in ("local", "ncbi") and state in ("running", "done", "failed")
             }
+            position = progress.get("ncbi_queue_position")
+            if type(position) is int and response["progress"].get("ncbi") == "running":
+                response["progress"]["ncbi_queue_position"] = position
             
         return response
         

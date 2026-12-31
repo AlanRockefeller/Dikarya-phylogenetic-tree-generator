@@ -283,6 +283,34 @@ def test_hit_limit_applies_to_each_source(search):
     assert (result["ncbi_count"], result["local_count"]) == (1, 1)
 
 
+def test_progress_reports_each_change_of_queue_position(search):
+    done = {"status": "complete", "has_results": True}
+    waiting = lambda position: {"status": "processing", "local": done,
+                                "ncbi": {"status": "queued", "queue_position": position}}
+    search.statuses.side_effect = [
+        {"status": "processing", "local": {"status": "queued"}, "ncbi": {"status": "queued"}},
+        waiting(3), waiting(3), waiting("1"),
+        {"status": "complete", "local": done, "ncbi": done},
+    ]
+    seen = []
+    org.search_from_query(QUERY, on_progress=seen.append)
+    assert [(p["local_done"], p["ncbi_running"], p["queue_position"]) for p in seen] == [
+        (False, True, None), (True, True, 3), (True, True, 1), (True, False, None)]
+
+
+def test_ncbi_can_have_its_own_hit_limit(search):
+    search.result["sequences"] = [
+        {"name": "n1", "identity": 99, "hit_source": "ncbi"},
+        {"name": "n2", "identity": 98, "hit_source": "ncbi"},
+        {"name": "l1", "identity": 97, "hit_source": "local"},
+        {"name": "l2", "identity": 96, "hit_source": "local"},
+    ]
+    result = org.search_from_query(QUERY, max_sequences=1, ncbi_max_sequences=100)
+    assert [hit["name"] for hit in result["sequences"]] == ["n1", "n2", "l1"]
+    # MycoMap.org takes one limit, so it is asked for the larger of the two.
+    assert search.submit.call_args.kwargs["body"]["limit"] >= 100
+
+
 def test_ncbi_follow_up_reads_only_the_ncbi_half(search):
     search.result["sequences"] = [
         {"name": "n1", "identity": 99, "hit_source": "ncbi"},

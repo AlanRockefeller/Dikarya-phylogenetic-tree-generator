@@ -521,3 +521,24 @@ def test_robots_lets_assistants_user_fetchers_read_tree_pages():
         assert f"User-agent: {agent}" in group
     for crawler in ("GPTBot", "ClaudeBot"):
         assert crawler not in group
+
+
+def test_any_tree_can_be_shared_around_any_tip(client, monkeypatch):
+    test_client, jobs = client
+    names = pleurotus_names(40)
+    make_job(jobs, "q0xb", balanced(names), {})
+    record = SimpleNamespace(user_id=None, status="completed", metrics={})
+    monkeypatch.setattr("app.api.routes.check_job_access",
+                        lambda job_id, mode="view": (record, None, 200))
+    html = test_client.get("/job/q0xb").get_data(as_text=True)
+    assert 'id="btn-comment-image"' in html
+    assert 'id="notice-comment-target"' not in html
+
+    overview = test_client.get("/api/job/q0xb/comment-image").get_json()
+    assert overview["status"] == "ok" and overview["focal_label"] is None
+    assert overview["shown"] < overview["total"] == 40
+    around = test_client.get("/api/job/q0xb/comment-image",
+                             query_string={"tip": names[5]}).get_json()
+    assert around["focal"] == names[5]
+    assert around["focal_label"] == names[5].replace("_", " ")
+    assert around["image_url"] != overview["image_url"]

@@ -962,9 +962,11 @@ def _http_request(url: str, *, method: str = "GET", body: Optional[Dict[str, Any
 
 
 def fetch_observation(observation_id: int, *, max_attempts: Optional[int] = None,
-                     timeout: Optional[float] = None) -> Dict[str, Any]:
+                     timeout: Optional[float] = None,
+                     deadline: Optional[float] = None) -> Dict[str, Any]:
     url = f"{INAT_API_BASE}/observations/{int(observation_id)}"
-    payload = _http_request(url, max_attempts=max_attempts, timeout=timeout)
+    payload = _http_request(url, max_attempts=max_attempts, timeout=timeout,
+                            **({} if deadline is None else {"deadline": deadline}))
     results = (payload or {}).get('results') or []
     if not results:
         record_api_failure(url, reason="observation_not_found", status=200,
@@ -1936,16 +1938,20 @@ def get_observation_field_id_by_name(field_name: str) -> int:
 # Writing back to iNaturalist (uses the site-wide OAuth/JWT token)
 # ---------------------------------------------------------------------------
 
-def set_observation_field_value(observation_id: int, field_name: str, value: str) -> Dict[str, Any]:
+def set_observation_field_value(observation_id: int, field_name: str, value: str, *,
+                                observation: Optional[Dict[str, Any]] = None,
+                                deadline: Optional[float] = None) -> Dict[str, Any]:
     """Create or update an observation_field_value for the given observation.
 
     Uses the site-wide JWT (NOT the requesting user's account). If a value
     for ``field_name`` already exists on the observation, that OFV is
-    updated in place rather than creating a duplicate.
+    updated in place rather than creating a duplicate. ``observation`` is a
+    copy the caller fetched a moment ago; ``deadline`` (monotonic) bounds the
+    requests to iNaturalist for a caller answering a live request.
     """
     from app.services.inaturalist_oauth_service import get_api_jwt
     jwt = get_api_jwt()
-    obs = fetch_observation(observation_id)
+    obs = observation if observation is not None else fetch_observation(observation_id)
     # A job writes twice (the MycoMap URL, then the tree link). When the first
     # was refused because of the observer's account setting, the second would
     # be too; skip it for as long as the observation still reports the setting
@@ -1983,13 +1989,51 @@ def set_observation_field_value(observation_id: int, field_name: str, value: str
         url = f"{INAT_API_BASE}/observation_field_values"
         method = 'POST'
     try:
-        return _http_request(url, method=method, body=body, bearer=jwt) or {}
+        return _http_request(url, method=method, body=body, bearer=jwt,
+                             **({} if deadline is None else {"deadline": deadline})) or {}
     except InatTreeError as exc:
         # Remembered only under a setting other than "anyone", so a refusal
         # iNaturalist's own data does not explain is always tried again.
         if exc.failure_code == INAT_FIELDS_REFUSED_CODE and fields_by not in ("", "anyone"):
             _store_lookup(refused_key, fields_by, FIELDS_REFUSED_CACHE_SECONDS)
         raise
+
+
+def add_mycomap_blast_field_if_missing(observation_id: int, sequence: str, mycomap_url: str,
+                                       *, time_budget: float = 25.0) -> Dict[str, Any]:
+    """Link a finished MycoMap BLAST from the observation it was run for.
+
+    Alan 12/30/26 - One-Click Tree already did this; the Tree Builder's MycoMap
+    BLAST button now does too. Writes only when the observation has no Mycomap
+    BLAST Results value and its own barcode is the sequence that was searched,
+    so a request naming some other observation cannot put a link on it. Returns
+    ``{"status": "added" | "exists" | "skipped" | "failed", "message": str}``
+    and never raises: the search is worth having without the link.
+    """
+    from app.services.fasta_utils import clean_dna_sequence
+    from app.services.log_context import log_degradation
+
+    deadline = time.monotonic() + time_budget
+    try:
+        observation = fetch_observation(observation_id, max_attempts=1, deadline=deadline)
+        if _has_nonempty_field(observation, MYCOMAP_BLAST_FIELD_NAME):
+            return {"status": "exists", "message": ""}
+        barcode = clean_dna_sequence(observation_barcode_value(observation) or "") or ""
+        if not barcode or barcode.upper() != (clean_dna_sequence(sequence or "") or "").upper():
+            logger.info("event=inat_mycomap_field.skipped observation=%s reason=sequence_differs",
+                        int(observation_id))
+            return {"status": "skipped", "message": ""}
+        set_observation_field_value(observation_id, MYCOMAP_BLAST_FIELD_NAME, mycomap_url,
+                                    observation=observation, deadline=deadline)
+    except Exception as exc:
+        # Only an InatTreeError's text is written for the user.
+        message = str(exc) if isinstance(exc, InatTreeError) else "iNaturalist could not be updated."
+        log_degradation(logger, "inat_mycomap_field_not_added", str(exc) or type(exc).__name__,
+                        observation=int(observation_id), url=mycomap_url)
+        return {"status": "failed", "message": message}
+    logger.info("event=inat_mycomap_field.added observation=%s url=%s",
+                int(observation_id), mycomap_url)
+    return {"status": "added", "message": ""}
 
 
 # ---------------------------------------------------------------------------

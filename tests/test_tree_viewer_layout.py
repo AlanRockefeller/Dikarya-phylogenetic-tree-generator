@@ -215,13 +215,17 @@ class TreeViewerLayoutTests(unittest.TestCase):
         self.assertNotIn("btn-claude-review", self.minimal_ids)
 
     def test_title_actions_hide_with_the_desktop_controls_on_touch(self):
+        # Share and Analyze stay in the header on a phone; the rest wait for
+        # "Show all advanced controls".
         css = CSS.read_text(encoding="utf-8")
         coarse = css.split("@media (pointer: coarse) {", 1)[1]
-        self.assertRegex(coarse, r"#tree-title-actions\s*\{\s*display:\s*none;")
+        self.assertRegex(coarse, r"#tree-title-actions\s*\{\s*display:\s*flex;")
         self.assertRegex(
             coarse,
-            r"body\.mobile-show-desktop-controls #tree-title-actions\s*\{\s*display:\s*flex;",
+            r"body:not\(\.mobile-show-desktop-controls\) #tree-title-actions > "
+            r":not\(#btn-claude-review\):not\(#btn-comment-image\)\s*\{\s*display:\s*none;",
         )
+        self.assertIn("tree-title-actions", self.minimal_ids["btn-comment-image"].ancestors)
 
     def test_rooting_notice_is_a_chip_under_the_title(self):
         chip = self.full_ids["notice-rooting"]

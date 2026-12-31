@@ -153,7 +153,7 @@
 <meta name="twitter:image" content="{{ social.image_url }}">
 <meta name="twitter:image:alt" content="{{ social.image_alt }}">
 {% endif %}
-<link rel="stylesheet" href="{{ url_for('static', filename='css/tree_viewer.css') }}?v=36">
+<link rel="stylesheet" href="{{ url_for('static', filename='css/tree_viewer.css') }}?v=39">
 <link rel="stylesheet" href="{{ url_for('static', filename='css/phylotree.css') }}?v=4">
 <link rel="stylesheet" href="{{ url_for('static', filename='css/phylotree-menus.css') }}?v=3">
 <link rel="stylesheet" href="{{ url_for('static', filename='css/alignment_viewer.css') }}?v=25">
@@ -345,12 +345,6 @@
                     <button type="button" id="btn-save-png" class="tree-menu-item">PNG</button>
                     <button type="button" id="btn-save-jpg" class="tree-menu-item">JPG</button>
 
-                    <p class="tree-menu-heading">Share</p>
-                    <button type="button" id="btn-comment-image" data-open-comment-image class="tree-menu-item"
-                        title="A picture of the tree around the highlighted sequence, linked to this tree, ready to paste into an iNaturalist or Mushroom Observer comment">
-                        Comment on iNaturalist / MO
-                    </button>
-
                     <p class="tree-menu-heading">Sequences</p>
                     <a id="fasta-edited" download class="tree-menu-item edited-fasta-link is-unavailable" aria-disabled="true"
                         tabindex="-1" title="Available after pruning or renaming sequences.">
@@ -389,6 +383,14 @@
                     </a>
                 </div>
             </details>
+
+            {# Opens partials/comment_image_modal.html for the selected sequence, else the
+               sequence of interest, else an overview, so every tree can be shared. #}
+            <button type="button" id="btn-comment-image" data-open-comment-image
+                class="px-3 py-2 text-sm font-semibold rounded-lg border border-journal-gold bg-white dark:bg-journal-panel text-gray-700 dark:text-gray-100 hover:bg-journal-gold/15 transition-colors flex items-center gap-2"
+                title="Share a picture of this tree with a link. Click a sequence's name first to center the picture on it.">
+                <i class="fas fa-share-nodes text-journal-gold" aria-hidden="true"></i> Share
+            </button>
 
             {% if claude_review_enabled %}
             <!-- Claude review of the alignment and tree: the page's primary action -->
@@ -1052,7 +1054,7 @@
                 </button>
             </div>
             {% endif %}
-            {# Alan 12/17/26 - One-click tree of a single observation: offer the ready-made
+            {# Alan 12/17/26 - Tree made for one observation (comment_target_for_job): offer the ready-made
                comment for it (partials/comment_image_modal.html). Dismissed per job in
                localStorage; the modal's script shows it. #}
             {% if comment_target %}
@@ -1485,6 +1487,7 @@
                     {% endif %}
                     <button type="button" data-mobile-trigger="btn-alignment-viewer"><i class="fa fa-stream"></i> Alignment</button>
                     <button type="button" data-mobile-trigger="btn-annotations"><i class="fa fa-tags"></i> Annotations</button>
+                    <button type="button" data-mobile-trigger="btn-comment-image"><i class="fas fa-share-nodes"></i> Share</button>
                     {% if claude_review_enabled %}
                     <button type="button" data-mobile-trigger="btn-claude-review"><i class="fas fa-wand-magic-sparkles"></i> Analyze</button>
                     {% endif %}
@@ -2029,7 +2032,7 @@
 
 <script data-viewer-critical="true" src="{{ url_for('static', filename='js/phylotree.js') }}?v=29"></script>
 
-<script data-viewer-critical="true" src="{{ url_for('static', filename='js/tree_viewer_phylotree_v2.js') }}?v=144"></script>
+<script data-viewer-critical="true" src="{{ url_for('static', filename='js/tree_viewer_phylotree_v2.js') }}?v=145"></script>
 
 <script data-viewer-critical="true" src="{{ url_for('static', filename='js/tree_viewer_api.js') }}?v=10"></script>
 

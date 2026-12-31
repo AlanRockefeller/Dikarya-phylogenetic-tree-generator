@@ -1,12 +1,14 @@
-{#- Alan 12/17/26 - "Comment on iNaturalist / Mushroom Observer": a frozen picture
-    of the tree around one tip, linked to the tree, as a snippet to paste into an
-    observation comment. The image and both snippets come from
+{#- Alan 12/31/26 - "Share this tree": a frozen picture of the tree, linked to it, as
+    a snippet to paste into an iNaturalist or Mushroom Observer comment, or the
+    plain link for anywhere else. The image and both snippets come from
     GET /api/job/<id>/comment-image (comment_image_service); nothing here is
     posted anywhere -- the user pastes it.
 
-    Opened by any [data-open-comment-image] element (Export menu, the one-click
-    hint) for the sequence of interest, and by the tip node menu through
-    window.DikaryaCommentImage.open(tipName, site). -#}
+    The picture is centered on the last selected sequence, else on the sequence of
+    interest, else it is an overview with one sequence per clade. Opened by any
+    [data-open-comment-image] element (the Share button; the observation hint, which
+    ignores the selection) and by the tip node menu through
+    window.DikaryaCommentImage.open(tipName). -#}
 <div id="modal-comment-image" class="fixed inset-0 z-50 hidden" aria-labelledby="comment-image-title" role="dialog"
     aria-modal="true">
     <div class="fixed inset-0 bg-gray-500 bg-opacity-75 transition-opacity" data-backdrop></div>
@@ -15,18 +17,17 @@
             <div class="relative transform overflow-hidden rounded-lg bg-white dark:bg-gray-800 text-left shadow-xl transition-all sm:my-8 sm:w-full sm:max-w-2xl">
                 <div class="bg-white dark:bg-gray-800 px-4 pb-4 pt-5 sm:p-6 sm:pb-4">
                     <h3 class="text-base font-semibold leading-6 text-gray-900 dark:text-gray-100" id="comment-image-title">
-                        <i class="far fa-comment text-journal-gold mr-2" aria-hidden="true"></i>Comment with this tree
+                        <i class="fas fa-share-nodes text-journal-gold mr-2" aria-hidden="true"></i>Share this tree
                     </h3>
-                    <p class="mt-1 text-sm text-gray-600 dark:text-gray-300">
-                        Paste this as a comment on the observation. The picture shows the tree as it is now;
-                        the link always opens the current tree.
-                    </p>
+                    <p id="comment-image-intro" class="mt-1 text-sm text-gray-600 dark:text-gray-300"></p>
 
-                    <div class="mt-3 inline-flex rounded-md shadow-sm ring-1 ring-inset ring-gray-300 dark:ring-gray-600 text-sm" role="radiogroup" aria-label="Comment format">
+                    <div class="mt-3 inline-flex rounded-md shadow-sm ring-1 ring-inset ring-gray-300 dark:ring-gray-600 text-sm" role="radiogroup" aria-label="Where to share">
                         <button type="button" data-comment-site="inat" role="radio" aria-checked="true"
                             class="comment-site-btn px-3 py-1.5 rounded-l-md font-medium">iNaturalist</button>
                         <button type="button" data-comment-site="mo" role="radio" aria-checked="false"
-                            class="comment-site-btn px-3 py-1.5 rounded-r-md font-medium border-l border-gray-300 dark:border-gray-600">Mushroom Observer</button>
+                            class="comment-site-btn px-3 py-1.5 font-medium border-l border-gray-300 dark:border-gray-600">Mushroom Observer</button>
+                        <button type="button" data-comment-site="link" role="radio" aria-checked="false"
+                            class="comment-site-btn px-3 py-1.5 rounded-r-md font-medium border-l border-gray-300 dark:border-gray-600">Link</button>
                     </div>
 
                     <div class="mt-3 rounded-md ring-1 ring-gray-200 dark:ring-gray-700 bg-white max-h-[45vh] overflow-y-auto">
@@ -34,8 +35,15 @@
                         <img id="comment-image-preview" class="hidden w-full h-auto" alt="Phylogenetic tree as it will appear in the comment">
                     </div>
 
+                    <div class="mt-1.5 flex items-start justify-between gap-3 text-xs text-gray-600 dark:text-gray-300">
+                        <p id="comment-image-focus" class="min-w-0 break-words"></p>
+                        <a id="comment-image-save" href="#" download="dikarya-{{ job_id }}.png"
+                            class="hidden shrink-0 font-medium underline decoration-dotted underline-offset-2 hover:text-journal-gold">Save picture</a>
+                    </div>
+
                     <label for="comment-image-snippet" class="mt-3 block text-sm font-medium text-gray-700 dark:text-gray-200">
-                        Comment text <span id="comment-image-format" class="font-normal text-gray-500 dark:text-gray-400">(Markdown)</span>
+                        <span id="comment-image-label">Comment text</span>
+                        <span id="comment-image-format" class="font-normal text-gray-500 dark:text-gray-400">(Markdown)</span>
                     </label>
                     <textarea id="comment-image-snippet" rows="4" readonly spellcheck="false"
                         class="mt-1 w-full rounded-md border-0 py-1.5 px-2 font-mono text-xs text-gray-900 dark:text-gray-100 shadow-sm ring-1 ring-inset ring-gray-300 dark:ring-gray-700 focus:ring-2 focus:ring-inset focus:ring-journal-gold bg-gray-50 dark:bg-gray-900"></textarea>
@@ -46,9 +54,13 @@
                     <a id="comment-image-observation" href="#" target="_blank" rel="noopener"
                         class="hidden inline-flex w-full justify-center items-center rounded-md bg-white dark:bg-gray-700 px-3 py-2 text-sm font-semibold text-gray-900 dark:text-gray-100 shadow-sm ring-1 ring-inset ring-gray-300 dark:ring-gray-600 hover:bg-gray-50 dark:hover:bg-gray-600 sm:w-auto">
                         <i class="fas fa-external-link-alt mr-1.5" aria-hidden="true"></i><span id="comment-image-observation-text">Open observation</span></a>
+                    {# Shown only where the browser has a system share sheet (mostly phones). #}
+                    <button type="button" id="comment-image-native"
+                        class="hidden inline-flex w-full justify-center items-center rounded-md bg-white dark:bg-gray-700 px-3 py-2 text-sm font-semibold text-gray-900 dark:text-gray-100 shadow-sm ring-1 ring-inset ring-gray-300 dark:ring-gray-600 hover:bg-gray-50 dark:hover:bg-gray-600 sm:w-auto">
+                        <i class="fas fa-share-nodes mr-1.5" aria-hidden="true"></i>Send to an app</button>
                     <button type="button" id="comment-image-copy" disabled
                         class="inline-flex w-full justify-center items-center rounded-md bg-journal-gold px-3 py-2 text-sm font-semibold text-journal-dark shadow-sm hover:bg-journal-gold-light disabled:opacity-50 disabled:cursor-not-allowed sm:w-auto">
-                        <i class="far fa-copy mr-1.5" aria-hidden="true"></i>Copy comment</button>
+                        <i class="far fa-copy mr-1.5" aria-hidden="true"></i><span id="comment-image-copy-text">Copy comment</span></button>
                 </div>
             </div>
         </div>
@@ -63,6 +75,9 @@
 <script>
 (function () {
     const JOB = {{ job_id|tojson }};
+    const TREE_URL = {{ tree_naming.url|tojson }};
+    // The site of the observation this tree was made for, used when no sequence is selected.
+    const TARGET_SITE = {{ (comment_target.site if comment_target else none)|tojson }};
     const SITE_NAMES = { inat: 'iNaturalist', mo: 'Mushroom Observer' };
     const $ = (id) => document.getElementById(id);
     const modal = $('modal-comment-image');
@@ -72,9 +87,12 @@
     const textarea = $('comment-image-snippet');
     const copyBtn = $('comment-image-copy');
     const obsLink = $('comment-image-observation');
+    const focusEl = $('comment-image-focus');
+    const saveLink = $('comment-image-save');
+    const nativeBtn = $('comment-image-native');
     const notify = (msg, kind) => (typeof window.showStatus === 'function'
         ? window.showStatus(msg, kind) : console.log(msg));
-    const state = { site: 'inat', data: null, seq: 0, siteChosen: false };
+    const state = { site: 'link', data: null, file: null, seq: 0, siteChosen: false };
     let opener = null;
     // Alan 12/17/26 - Tab stays inside the dialog while it is open.
     const FOCUSABLE = 'a[href]:not(.hidden), button:not([disabled]), textarea, input, select, [tabindex]:not([tabindex="-1"])';
@@ -83,17 +101,28 @@
     }
 
     function setSite(site) {
-        state.site = site === 'mo' ? 'mo' : 'inat';
+        state.site = site === 'mo' || site === 'inat' ? site : 'link';
         modal.querySelectorAll('[data-comment-site]').forEach((b) =>
             b.setAttribute('aria-checked', String(b.dataset.commentSite === state.site)));
-        $('comment-image-format').textContent = state.site === 'mo' ? '(Textile)' : '(Markdown)';
+        const link = state.site === 'link';
+        $('comment-image-intro').textContent = link
+            ? 'Anyone with the link can open this tree. It always shows the current version.'
+            : 'Paste this as a comment on ' + (state.site === 'mo' ? 'a Mushroom Observer' : 'an iNaturalist')
+                + ' observation. The picture shows the tree as it is now; the link always opens the current tree.';
+        $('comment-image-label').textContent = link ? 'Link' : 'Comment text';
+        $('comment-image-format').textContent = link ? '' : (state.site === 'mo' ? '(Textile)' : '(Markdown)');
+        $('comment-image-copy-text').textContent = link ? 'Copy link' : 'Copy comment';
+        textarea.rows = link ? 1 : 4;
+        nativeBtn.classList.toggle('hidden', !link || typeof navigator.share !== 'function');
         render();
     }
 
     function render() {
         const data = state.data;
-        textarea.value = data ? (state.site === 'mo' ? data.textile : data.markdown) : '';
-        copyBtn.disabled = !data;
+        // The link needs no picture, so it can be copied while one is drawn, or without one.
+        if (state.site === 'link') textarea.value = TREE_URL;
+        else textarea.value = data ? (state.site === 'mo' ? data.textile : data.markdown) : '';
+        copyBtn.disabled = !textarea.value;
         const obs = data && data.observations ? data.observations[state.site] : null;
         obsLink.classList.toggle('hidden', !obs);
         if (obs) {
@@ -103,19 +132,39 @@
         }
     }
 
-    // A tip's own records decide the starting format: an MO tip starts on Mushroom Observer.
-    function preferredSite(data, requested) {
-        if (requested) return requested;
-        const obs = (data && data.observations) || {};
-        if (obs.mo && !obs.inat) return 'mo';
-        return 'inat';
+    // A tip's own records decide where sharing starts: an MO tip on Mushroom Observer, a
+    // GenBank tip on the plain link. Without a tip it is the tree's own observation.
+    function startingSite(tipName) {
+        if (!tipName) return TARGET_SITE || 'link';
+        const refs = (window.DikaryaTipRecords?.refsForName?.(tipName) || []).map(String);
+        if (refs.some((ref) => ref.startsWith('inat:'))) return 'inat';
+        if (refs.some((ref) => ref.startsWith('mo:'))) return 'mo';
+        return 'link';
+    }
+
+    // What the picture shows and, when no sequence was picked, how to pick one.
+    function focusText(data, tipName) {
+        const whole = data.shown === data.total;
+        const label = data.focal_label;
+        let text = whole ? 'The whole tree.' : 'An overview of the tree, with one sequence per clade.';
+        if (label) {
+            text = whole ? 'The whole tree, with ' + label + ' highlighted.'
+                : 'Centered on ' + label + ' and its closest relatives.';
+        }
+        if (tipName) return text;
+        return text + ' To ' + (whole ? 'highlight' : 'center it on') + (label ? ' a different' : ' one')
+            + ' sequence, ' + (window.matchMedia?.('(pointer: coarse)')?.matches
+                ? 'tap Select, tap the sequence, then press Share again.'
+                // A record number in a label is a link; the rest of the label selects the tip.
+                : 'click its name on the tree and press Share again.');
     }
 
     async function open(tipName, site) {
         const seq = ++state.seq;
         state.data = null;
+        state.file = null;
         // Alan 12/17/26 - A format picked by hand while the image loads must win
-        // over preferredSite() when the answer arrives.
+        // over the starting one when the answer arrives.
         state.siteChosen = false;
         if (modal.classList.contains('hidden')) opener = document.activeElement;
         modal.classList.remove('hidden');
@@ -123,7 +172,10 @@
         statusEl.classList.remove('hidden');
         img.classList.add('hidden');
         img.removeAttribute('src');
-        setSite(site || state.site);
+        focusEl.textContent = '';
+        saveLink.classList.add('hidden');
+        site = site || startingSite(tipName);
+        setSite(site);
         const current = modal.querySelector('[data-comment-site][aria-checked="true"]');
         if (current) current.focus();
         const params = new URLSearchParams();
@@ -147,8 +199,19 @@
             };
             img.onerror = () => { if (seq === state.seq) statusEl.textContent = 'The image could not be loaded.'; };
             img.src = data.image_url;
+            focusEl.textContent = focusText(data, tipName);
+            saveLink.href = data.image_url;
+            saveLink.classList.remove('hidden');
+            // The share sheet must open within the tap, so the picture is fetched beforehand.
+            if (typeof navigator.canShare === 'function') {
+                fetch(data.image_url).then((r) => (r.ok ? r.blob() : null)).then((blob) => {
+                    if (blob && seq === state.seq) {
+                        state.file = new File([blob], saveLink.download, { type: 'image/png' });
+                    }
+                }).catch(() => { /* The link is still shared. */ });
+            }
             // A format picked while loading is kept, but still needs drawing now that the data is here.
-            if (!state.siteChosen) setSite(preferredSite(data, site));
+            if (!state.siteChosen) setSite(site);
             else render();
         } catch (err) {
             if (seq === state.seq) statusEl.textContent = 'Could not draw the tree: ' + (err && err.message ? err.message : err);
@@ -174,11 +237,23 @@
         if (!textarea.value) return;
         try {
             await navigator.clipboard.writeText(textarea.value);
-            notify('Comment copied. Paste it on the ' + SITE_NAMES[state.site] + ' observation.', 'success');
+            notify(state.site === 'link' ? 'Link copied: ' + TREE_URL
+                : 'Comment copied. Paste it on the ' + SITE_NAMES[state.site] + ' observation.', 'success');
         } catch (err) {
             textarea.focus();
             textarea.select();
-            notify('Press Ctrl+C (or Cmd+C) to copy the selected comment.', 'info');
+            notify('Press Ctrl+C (or Cmd+C) to copy the selected text.', 'info');
+        }
+    });
+    nativeBtn.addEventListener('click', async () => {
+        const title = document.title;
+        // With a file attached some apps drop the url field, so the link goes in the text.
+        const withPicture = state.file && { title, text: TREE_URL, files: [state.file] };
+        try {
+            await navigator.share(withPicture && navigator.canShare(withPicture)
+                ? withPicture : { title, url: TREE_URL });
+        } catch (err) {
+            if (!err || err.name !== 'AbortError') notify('Could not open the share menu. Copy the link instead.', 'warning');
         }
     });
     modal.querySelectorAll('[data-comment-site]').forEach((b) =>
@@ -200,9 +275,9 @@
     document.querySelectorAll('[data-open-comment-image]').forEach((b) => b.addEventListener('click', () => {
         const menu = b.closest('details');
         if (menu) menu.open = false;
-        // The Export menu and the hint draw the sequence of interest; the hint
-        // also knows which site its observation is on.
-        open(null, target && target.contains(b) ? target.dataset.site : null);
+        // The hint is about the tree's own observation, whatever is selected.
+        if (target && target.contains(b)) { open(null, target.dataset.site); return; }
+        open(window.dikaryaViewer?.getLastSelectedTipName?.() || null);
     }));
 
     if (target) {
