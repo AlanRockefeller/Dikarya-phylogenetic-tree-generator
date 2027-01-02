@@ -818,7 +818,7 @@ def remap_outgroup_to_final_header(job_params: dict, header_map,
     return final
 
 
-def apply_mycomap_names_to_job(job_params: dict, fasta_text: str) -> tuple[str, bool, int]:
+def apply_mycomap_names_to_job(job_params: dict, fasta_text: str) -> tuple[str, bool, int, int]:
     """Give GenBank-accession tips MycoMap's curated name before alignment.
 
     Alan 12/21/26 - MycoMap's names override GenBank's, but until now only on
@@ -832,8 +832,9 @@ def apply_mycomap_names_to_job(job_params: dict, fasta_text: str) -> tuple[str, 
     The stored submitted FASTA, the metadata rows and the outgroup follow a
     renamed header, as they do for a label the observation dedup merged, so a
     rebuild starts from the names the tree shows. Returns ``(fasta_text,
-    job_params_changed, renamed_count)``. Best effort: any failure leaves the
-    labels as submitted and never fails the job.
+    job_params_changed, renamed_count, species_named_count)``; the last counts
+    "Genus sp." labels given the species GenBank now files the record under. Best
+    effort: any failure leaves the labels as submitted and never fails the job.
     """
     try:
         from app.services.mycomap_name_service import (
@@ -845,20 +846,20 @@ def apply_mycomap_names_to_job(job_params: dict, fasta_text: str) -> tuple[str, 
         new_headers = result.get("new_headers") or {}
         changed = record_name_details(job_params, result)
         if not new_headers:
-            return fasta_text, changed, 0
+            return fasta_text, changed, 0, 0
         stored = job_params.get("sequence")
         if isinstance(stored, str) and stored.strip():
             job_params["sequence"] = rename_headers_in_fasta(stored, new_headers)
         follow_renames_in_metadata(job_params.get("sequence_metadata"), new_headers)
         remap_outgroup_to_final_header(
             job_params, result.get("header_map"), cause="the MycoMap name override")
-        return result["text"], True, len(new_headers)
+        return result["text"], True, result["renamed"], result["species_named"]
     except Exception:
         logger.warning(
             "event=mycomap_names.failed The GenBank tips were not compared with "
             "MycoMap's names; their labels are as submitted.", exc_info=True,
         )
-        return fasta_text, False, 0
+        return fasta_text, False, 0, 0
 
 
 def dedupe_and_uniquify_fasta(fasta_text: str) -> tuple[str, dict]:
@@ -2474,8 +2475,8 @@ def run_phylo_job(job_params: dict) -> dict:
             # from the names the tree will show.
             submitted_outgroup = job_params.get("outgroup")
             submitted_headers = [header for header, _seq in parse_fasta_records(final_fasta)]
-            final_fasta, names_changed, names_replaced = apply_mycomap_names_to_job(
-                job_params, final_fasta)
+            final_fasta, names_changed, names_replaced, species_named = (
+                apply_mycomap_names_to_job(job_params, final_fasta))
             if names_changed:
                 _save_job_params(input_info_path, job_params)
             if names_replaced:
@@ -2483,6 +2484,13 @@ def run_phylo_job(job_params: dict) -> dict:
                     job_id,
                     f"Replaced GenBank's name with MycoMap's curated name on "
                     f"{names_replaced} record{'' if names_replaced == 1 else 's'}",
+                    icon=STATE_DONE,
+                )
+            if species_named:
+                publish_overview(
+                    job_id,
+                    "Used GenBank's species name in place of a \u201csp.\u201d placeholder on "
+                    f"{_count_noun(species_named, 'record')}",
                     icon=STATE_DONE,
                 )
             if job_params.get("preserve_exact_duplicate_records"):

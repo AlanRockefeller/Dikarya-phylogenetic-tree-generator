@@ -235,13 +235,13 @@ def _no_mycomap_curation_from_genbank_fetches():
 
     fetch_fasta_for_accessions() asks MycoMap.org for curated names; tests mock
     NCBI and would otherwise make that call for real. A test of the override
-    monkeypatches blast_service._mycomap_curated_names itself.
+    monkeypatches blast_service._mycomap_row_names itself.
     """
     from app.services import blast_service
 
-    original = blast_service._mycomap_curated_names
-    blast_service._mycomap_curated_names = lambda accessions: {}
+    original = blast_service._mycomap_row_names
+    blast_service._mycomap_row_names = lambda accessions: ({}, {})
     try:
         yield
     finally:
-        blast_service._mycomap_curated_names = original
+        blast_service._mycomap_row_names = original

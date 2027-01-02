@@ -1882,26 +1882,31 @@ def _build_header(record: Dict, display_organism: Optional[str] = None) -> str:
 MYCOMAP_CURATION_BUDGET_SECONDS = 10.0
 
 
-def _mycomap_curated_names(accessions: List[str]) -> Dict[str, str]:
-    """MycoMap.org's curated name per bare accession; {} when unavailable.
+def _mycomap_row_names(accessions: List[str]) -> Tuple[Dict[str, str], Dict[str, str]]:
+    """MycoMap.org's ``(curated, uncurated)`` names per bare accession; empty when unavailable.
 
     Best effort, inside the current request budget: GenBank's names stand
     whenever MycoMap.org cannot answer in time. tests/conftest.py stubs this
     out so the suite never reaches mycomap.org.
     """
     if not accessions:
-        return {}
+        return {}, {}
     try:
         budget = MYCOMAP_CURATION_BUDGET_SECONDS
         remaining = _remaining_budget()
         if remaining is not None:
             budget = min(budget, remaining)
-        from app.services.mycomap_org_service import _curated_genbank_names
-        return _curated_genbank_names(accessions, deadline=time.monotonic() + budget)
+        from app.services.mycomap_org_service import _genbank_row_names
+        return _genbank_row_names(accessions, deadline=time.monotonic() + budget)
     except Exception as exc:  # a label lookup must never fail the fetch
         logger.warning("event=genbank.mycomap_curation_skipped count=%s error=%s",
                        len(accessions), exc)
-        return {}
+        return {}, {}
+
+
+def _mycomap_curated_names(accessions: List[str]) -> Dict[str, str]:
+    """MycoMap.org's curated name per bare accession; {} when unavailable."""
+    return _mycomap_row_names(accessions)[0]
 
 
 def fetch_fasta_for_accessions(accessions: List[str]) -> str:
