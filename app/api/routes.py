@@ -5605,6 +5605,18 @@ def rebuild_with_duplicates(job_id):
 @limiter.limit("6 per minute")
 def rebuild_with_import_filtered(job_id):
     """Start a new job with restorable records excluded by MycoMap import filters."""
+    return _rebuild_with_restored_records(job_id)
+
+
+@bp.route('/job/<job_id>/rebuild-with-similar-hits', methods=['POST'])
+@limiter.limit("6 per minute")
+def rebuild_with_similar_hits(job_id):
+    """Start a new job with every hit a deep search left out (common_species_service)."""
+    return _rebuild_with_restored_records(job_id, similar_hits=True)
+
+
+def _rebuild_with_restored_records(job_id, *, similar_hits=False):
+    """Queue a copy of a job with the records its import left out added back."""
     db_job, error_msg, status_code = check_job_access(job_id, mode="edit")
     if error_msg:
         return jsonify({"status": "error", "error": error_msg}), status_code
@@ -5621,10 +5633,14 @@ def rebuild_with_import_filtered(job_id):
         with open(input_info_path, "r") as handle:
             source_params = _json.load(handle)
 
-        mycomap_filters = (
-            (source_params.get("import_filter_details") or {}).get("mycomap") or {}
-        )
-        filtered_records = mycomap_filters.get("filtered_records") or []
+        if similar_hits:
+            from app.services.common_species_service import load_left_out_hits
+            filtered_records = load_left_out_hits(Config.JOB_DIR / job_id)
+        else:
+            mycomap_filters = (
+                (source_params.get("import_filter_details") or {}).get("mycomap") or {}
+            )
+            filtered_records = mycomap_filters.get("filtered_records") or []
         restored = [
             record for record in filtered_records
             if isinstance(record, dict) and str(record.get("sequence") or "").strip()
@@ -5633,6 +5649,8 @@ def rebuild_with_import_filtered(job_id):
             return jsonify({
                 "status": "error",
                 "error": (
+                    "The hits left out of this tree are no longer stored."
+                    if similar_hits else
                     "These import-filter records do not contain restorable sequence data. "
                     "Older jobs recorded their names and reasons only."
                 ),
@@ -5640,10 +5658,13 @@ def rebuild_with_import_filtered(job_id):
 
         job_params = dict(source_params)
         _append_restored_records(job_params, restored)
-        job_params["skip_observation_dedup"] = True
-        job_params["preserve_exact_duplicate_records"] = True
+        if not similar_hits:
+            # The left-out hits of a deep search were never deduplicated, so their
+            # GenBank and MycoMap copies of one observation are still merged.
+            job_params["skip_observation_dedup"] = True
+            job_params["preserve_exact_duplicate_records"] = True
         import_details = dict(job_params.get("import_filter_details") or {})
-        import_details.pop("mycomap", None)
+        import_details.pop("similar_hits" if similar_hits else "mycomap", None)
         job_params["import_filter_details"] = import_details
         job_params["input_type"] = "pasted_sequence"
         job_params["blast_mode"] = "off"
@@ -5652,10 +5673,12 @@ def rebuild_with_import_filtered(job_id):
         job_params.pop("_mo_tree_preparation", None)
         job_params["notes"] = (
             f"Rebuild of {job_id} including {len(restored)} sequence"
-            f"{'' if len(restored) == 1 else 's'} excluded by import filters"
+            f"{'' if len(restored) == 1 else 's'} "
+            f"{'left out as near-identical' if similar_hits else 'excluded by import filters'}"
         )
         job_params["rebuilt_from_job_id"] = job_id
-        job_params["import_filtered_rebuild"] = True
+        if not similar_hits:
+            job_params["import_filtered_rebuild"] = True
 
         prepare_phylo_job_params(job_params)
         new_job_id = generate_job_id()
@@ -5670,7 +5693,8 @@ def rebuild_with_import_filtered(job_id):
                 "alignment_method": job_params.get("alignment_method"),
                 "trimming_method": job_params.get("trimming_method"),
                 "rebuilt_from_job_id": job_id,
-                "restored_import_filtered_count": len(restored),
+                ("restored_similar_hits_count" if similar_hits
+                 else "restored_import_filtered_count"): len(restored),
             },
         )
         if db_job is not None and db_job.user_id:

@@ -717,7 +717,7 @@ def _filter_search_hits(result, identity, limit, ncbi_limit=None):
 
 def search_from_query(query, *, min_identity=90.0, max_sequences=50,
                       time_budget=SEARCH_REQUEST_BUDGET_SECONDS, include_ncbi=True,
-                      ncbi_max_sequences=None, on_progress=None):
+                      ncbi_max_sequences=None, on_progress=None, select_hits=None):
     """Search MycoMap.org (its local database and NCBI) and return import-ready hits.
 
     ``submit`` creates a BLAST search, not a persistent sequence record. The
@@ -736,6 +736,8 @@ def search_from_query(query, *, min_identity=90.0, max_sequences=50,
     ``on_progress(dict)`` is called whenever what the search is waiting for
     changes: ``local_done``, ``ncbi_running`` and ``queue_position`` (its place
     in MycoMap's queue for NCBI searches, or None when it is not queued).
+
+    ``select_hits`` is passed to fetch_results(), to load only some of the hits.
     """
     query_type, normalized_query = _search_query(query)
     identity, limit = _search_bounds(min_identity, max_sequences)
@@ -821,8 +823,10 @@ def search_from_query(query, *, min_identity=90.0, max_sequences=50,
             pause = min(pause, max(0.0, ncbi_wait_until - time.monotonic()))
         time.sleep(pause)
 
+    # select_hits is passed only when given, so a plain search calls as it always did.
     result = fetch_results(result_id, include_ncbi=include_ncbi, include_local=True,
-                           time_budget=remaining())
+                           time_budget=remaining(),
+                           **({"select_hits": select_hits} if select_hits else {}))
     # No deadline check here: fetch_results() is itself bounded by that
     # budget, and when the NCBI downloads spent the last of it the local hits
     # it already loaded must come back with NCBI in failed_sources, not be
@@ -1147,6 +1151,10 @@ def _parse_xml(data, source):
             "query_cover": _percent(abs(_number(hsp.findtext("Hsp_query-to")) - _number(hsp.findtext("Hsp_query-from"))) + 1, query_length),
             "subject_cover": _percent(abs(hit_to - hit_from) + 1, subject_length),
             "source": source,
+            # The alignment itself, for comparing hits with each other (hit_thinning).
+            "query_aligned": (hsp.findtext("Hsp_qseq") or "").upper(),
+            "subject_aligned": (hsp.findtext("Hsp_hseq") or "").upper(),
+            "query_length": query_length,
             "query_from": int(query_from),
             "query_to": int(query_to),
             "query_sequence": re.sub(
@@ -1940,8 +1948,12 @@ def hand_rename_warning(observations):
 
 
 def fetch_results(result_id, *, include_ncbi=True, include_local=True,
-                  time_budget=None):
-    """Return normalized hits and source state for the shared import pipeline."""
+                  time_budget=None, select_hits=None):
+    """Return normalized hits and source state for the shared import pipeline.
+
+    ``select_hits(hits_by_source, deadline)`` may cut the parsed hits down before
+    names and full GenBank records are fetched for them.
+    """
     # Imported here: mycomap_service imports this module lazily as well.
     from app.services.mycomap_df_service import full_sequence
     from app.services.mycomap_service import describe_ncbi_hit
@@ -1955,6 +1967,14 @@ def fetch_results(result_id, *, include_ncbi=True, include_local=True,
               # record was unusable). Deliberately not in "errors", which
               # search_from_query() treats as a failed local search.
               "local_fragment_count": 0}
+    selected = {}
+    if select_hits:
+        for source, wanted in (("local", include_local), ("ncbi", include_ncbi)):
+            if wanted and (record.get(source) or {}).get("has_results"):
+                selected[source] = _parse_xml(
+                    _read(f"{result_id}/{source}", limit=MAX_XML_BYTES, deadline=deadline),
+                    source)
+        selected = select_hits(selected, deadline)
     # Local first: its hits are what a search must return, and the NCBI half
     # (XML, full GenBank records, curation) must not spend the budget they
     # need. The output keeps NCBI hits first, as before.
@@ -1973,9 +1993,12 @@ def fetch_results(result_id, *, include_ncbi=True, include_local=True,
                 result["errors"].append(f"{source} BLAST failed on MycoMap.org")
             continue
         try:
-            data = _read(f"{result_id}/{source}", limit=MAX_XML_BYTES,
-                         deadline=deadline)
-            hits = _parse_xml(data, source)
+            if source in selected:
+                hits = selected[source]
+            else:
+                data = _read(f"{result_id}/{source}", limit=MAX_XML_BYTES,
+                             deadline=deadline)
+                hits = _parse_xml(data, source)
         except OrgResultError as exc:
             result["failed_sources"].append(source)
             result["errors"].append(str(exc))

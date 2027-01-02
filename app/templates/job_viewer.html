@@ -153,7 +153,7 @@
 <meta name="twitter:image" content="{{ social.image_url }}">
 <meta name="twitter:image:alt" content="{{ social.image_alt }}">
 {% endif %}
-<link rel="stylesheet" href="{{ url_for('static', filename='css/tree_viewer.css') }}?v=39">
+<link rel="stylesheet" href="{{ url_for('static', filename='css/tree_viewer.css') }}?v=40">
 <link rel="stylesheet" href="{{ url_for('static', filename='css/phylotree.css') }}?v=4">
 <link rel="stylesheet" href="{{ url_for('static', filename='css/phylotree-menus.css') }}?v=3">
 <link rel="stylesheet" href="{{ url_for('static', filename='css/alignment_viewer.css') }}?v=25">
@@ -474,6 +474,16 @@
                             If you select a clade and a clade nested inside it, only the outer one is collapsed —
                             collapsing both would be the same single wedge. Collapsed clades are not saved:
                             reloading the page shows the whole tree again.
+                        </p>
+                    </div>
+                    <div>
+                        <h4 class="font-semibold text-journal-dark dark:text-gray-100 mb-1">Fold identical</h4>
+                        <p>
+                            <strong>Fold identical</strong> keeps one row for each set of sequences of a species
+                            that have no difference between them in the tree, and writes
+                            <strong>+&nbsp;N&nbsp;identical</strong> after it. Click that label to open one set, or the
+                            button again to show everything. Type specimens and the sequence of interest are never
+                            folded away. Like collapsing, it changes only the display, and it is not saved.
                         </p>
                     </div>
                     <div>
@@ -943,6 +953,11 @@
                     <i class="fas fa-map-location-dot"></i> Map
                 </button>
                 {% endif %}
+                {# Alan 12/31/26 - One row per set of identical tips. Display only; updateButtons() enables it. #}
+                <button type="button" class="tree-tool" id="btn-fold-identical"
+                    title="Show one row for each set of identical sequences" aria-pressed="false" disabled>
+                    <i class="fas fa-layer-group"></i> Fold identical
+                </button>
                 <button type="button" class="tree-tool" id="btn-display-settings"
                     title="Show or hide display settings: support, sequence filters and colors"
                     aria-expanded="false" aria-controls="tree-settings-panel">
@@ -1033,7 +1048,25 @@
         {# Persistent notices. The rooting line now lives as a chip under the page title;
            the duplicate line is a single dismissible row pointing at the table further down. #}
         {% set dup_filters = (job_details.get('import_filter_details') or {}).get('duplicates') %}
-        <div id="tree-notices" class="flex flex-col gap-2 mb-4 {% if not dup_filters %}hidden{% endif %}">
+        {# Alan 12/31/26 - Written by common_species_service when a common species filled the hit lists. #}
+        {% set similar_hits = (job_details.get('import_filter_details') or {}).get('similar_hits') %}
+        {% set query_group = ((similar_hits.get('groups') or [])|selectattr('query_group')|list|first) if similar_hits else None %}
+        <div id="tree-notices" class="flex flex-col gap-2 mb-4 {% if not dup_filters and not similar_hits %}hidden{% endif %}">
+            {% if similar_hits %}
+            <div id="notice-similar-hits"
+                class="flex items-center gap-2 text-sm rounded-lg px-3 py-1.5 bg-blue-50 dark:bg-blue-900/20 text-gray-800 dark:text-gray-100 ring-1 ring-blue-300/60 dark:ring-blue-700/60">
+                <i class="fas fa-layer-group shrink-0 text-blue-600 dark:text-blue-300" aria-hidden="true"></i>
+                <span class="min-w-0 flex-1">
+                    {% if query_group %}Showing <strong>{{ query_group.get('kept') }} of {{ query_group.get('total') }}</strong>
+                    near-identical {{ query_group.get('name') }} sequences, to make room for its relatives.
+                    {% else %}Showing {{ similar_hits.get('kept_hits') }} of {{ similar_hits.get('total_hits') }} hits, a few from each group of near-identical sequences.{% endif %}
+                    <a href="#similar-hits"
+                        class="underline decoration-dotted hover:text-journal-gold font-medium">See the groups</a>{% if not view_only %} or
+                    <a href="#btn-rebuild-with-similar-hits"
+                        class="underline decoration-dotted hover:text-journal-gold font-medium">rebuild with every hit</a>{% endif %}.
+                </span>
+            </div>
+            {% endif %}
             {% if dup_filters %}
             <div id="notice-duplicates"
                 class="flex items-center gap-2 text-sm rounded-lg px-3 py-1.5 bg-amber-50 dark:bg-amber-900/20 text-amber-900 dark:text-amber-100 ring-1 ring-amber-400/50">
@@ -1462,6 +1495,7 @@
                     <button type="button" data-mobile-trigger="btn-layout-radial">Radial</button>
                     <button type="button" data-mobile-trigger="btn-align-tips">Align tips</button>
                     <button type="button" data-mobile-trigger="btn-ladderize">Sort</button>
+                    <button type="button" data-mobile-trigger="btn-fold-identical">Fold identical</button>
                     {% if (tip_record_refs or {}).get('names') %}
                     <button type="button" data-mobile-trigger="btn-map-view"><i class="fas fa-map-location-dot"></i> Map</button>
                     {% endif %}
@@ -1619,6 +1653,52 @@
     </div>
 
     {% set import_filters = job_details.get('import_filter_details', {}) %}
+    {% if similar_hits and similar_hits.get('groups') %}
+    <div id="similar-hits" class="mt-6 pt-4 border-t border-gray-200 dark:border-gray-700 scroll-mt-20">
+        <div class="flex flex-wrap items-center justify-between gap-3 mb-2">
+            <h4 class="font-semibold text-journal-gold-ink dark:text-journal-gold uppercase text-xs tracking-wider">
+                Groups of Near-Identical Sequences ({{ similar_hits.get('groups')|length }})
+            </h4>
+            {% if not view_only %}
+            <button type="button" id="btn-rebuild-with-similar-hits"
+                data-total="{{ similar_hits.get('total_hits', 0) }}"
+                class="scroll-mt-20 px-3 py-2 text-sm font-semibold rounded-lg bg-journal-gold hover:bg-journal-gold-light text-journal-dark transition-colors shadow-sm flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
+                title="Start a new job with every hit of the search, leaving this tree untouched.">
+                <i class="fas fa-rotate-right"></i> Rebuild tree with every hit
+            </button>
+            {% endif %}
+        </div>
+        <p class="text-sm text-gray-700 dark:text-gray-300">
+            Most of the closest hits were one species, which left no room for its relatives. Dikarya
+            {% if similar_hits.get('search_url') %}<a href="{{ similar_hits.get('search_url') }}" target="_blank" rel="noopener noreferrer"
+                class="underline decoration-dotted hover:text-journal-gold">searched deeper</a>{% else %}searched deeper{% endif %},
+            grouped the {{ similar_hits.get('total_hits') }} hits by sequence (at least {{ '%g'|format(similar_hits.get('min_identity', 99)) }}% identical),
+            and placed a few of each group in this tree. Records that disagree with their group's name are kept where there is room.
+        </p>
+        <div class="mt-3 overflow-x-auto">
+            <table class="min-w-full text-xs text-left text-gray-600 dark:text-gray-300">
+                <thead class="text-gray-500 dark:text-gray-400 uppercase border-b border-gray-200 dark:border-gray-700">
+                    <tr>
+                        <th class="py-2 pr-4 font-semibold">Most Common Name</th>
+                        <th class="py-2 pr-4 font-semibold">Identity to This Sequence</th>
+                        <th class="py-2 pr-4 font-semibold">In This Tree</th>
+                        <th class="py-2 pr-4 font-semibold">Found</th>
+                    </tr>
+                </thead>
+                <tbody class="divide-y divide-gray-100 dark:divide-gray-800">
+                    {% for group in similar_hits.get('groups') %}
+                    <tr>
+                        <td class="py-2 pr-4 {% if group.get('query_group') %}font-semibold text-gray-800 dark:text-gray-100{% endif %}">{{ group.get('name') }}</td>
+                        <td class="py-2 pr-4 whitespace-nowrap">{% if group.get('query_group') %}at least {{ '%g'|format(similar_hits.get('min_identity', 99)) }}%{% else %}{{ group.get('identity') }}%{% endif %}</td>
+                        <td class="py-2 pr-4">{{ group.get('kept') }}</td>
+                        <td class="py-2 pr-4">{{ group.get('total') }}</td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </div>
+    {% endif %}
     {% set duplicate_filters = import_filters.get('duplicates') if import_filters else None %}
     {% if duplicate_filters and duplicate_filters.get('removed_records') %}
     <div id="duplicate-records" class="mt-6 pt-4 border-t border-gray-200 dark:border-gray-700 scroll-mt-6">
@@ -2037,15 +2117,15 @@
 
 <script data-viewer-critical="true" src="{{ url_for('static', filename='js/phylotree.js') }}?v=29"></script>
 
-<script data-viewer-critical="true" src="{{ url_for('static', filename='js/tree_viewer_phylotree_v2.js') }}?v=146"></script>
+<script data-viewer-critical="true" src="{{ url_for('static', filename='js/tree_viewer_phylotree_v2.js') }}?v=148"></script>
 
 <script data-viewer-critical="true" src="{{ url_for('static', filename='js/tree_viewer_api.js') }}?v=10"></script>
 
 <script src="{{ url_for('static', filename='js/tree_tip_records.js') }}?v=14"></script>
 
-<script src="{{ url_for('static', filename='js/tree_map_view.js') }}?v=12"></script>
+<script src="{{ url_for('static', filename='js/tree_map_view.js') }}?v=13"></script>
 
-<script data-viewer-critical="true" src="{{ url_for('static', filename='js/tree_viewer_controller.js') }}?v=136"></script>
+<script data-viewer-critical="true" src="{{ url_for('static', filename='js/tree_viewer_controller.js') }}?v=138"></script>
 
 {% include 'partials/alignment_viewer_modal.html' %}
 {% include 'partials/tree_naming_modal.html' %}

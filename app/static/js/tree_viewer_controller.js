@@ -3314,6 +3314,8 @@ document.addEventListener('DOMContentLoaded', async () => {
             },
             // Alan 8/24/26 - A collapse/expand is a viewer-only change, so it never touches the
             // server; it only claims the single Undo slot and reports what it folded.
+            // Alan 12/31/26 - One "+ N identical" group was opened; refresh the counts.
+            onFoldChange: () => updateButtons(),
             onCollapseChange: (change) => {
                 updateButtons();
                 if (!change || !change.count) return;
@@ -3361,6 +3363,9 @@ document.addEventListener('DOMContentLoaded', async () => {
             supportCollapseThreshold: null,
             // Alan 10/20/26 - Long-branch breaks ship checked; honour the box if a cached page differs.
             breakLongBranches: getEl('cb-break-long-branches') ? getEl('cb-break-long-branches').checked : true,
+            // Alan 12/31/26 - Fold identical tips starts off; it folds a tip only with its namesakes.
+            foldIdentical: false,
+            speciesNameOf: extractSpeciesName,
             layout: 'linear',
             alignTips: false,
             // grab initial DOM values
@@ -5037,6 +5042,18 @@ document.addEventListener('DOMContentLoaded', async () => {
             rerenderForCollapse();
         });
 
+        // Alan 12/31/26 - Fold identical tips. Display only, like Collapse; not saved.
+        getEl('btn-fold-identical')?.addEventListener('click', () => {
+            if (!viewer) return;
+            const on = !viewer.options.foldIdentical;
+            const count = viewer.getFoldableTipCount();
+            viewer.setFoldIdentical(on);
+            updateButtons();
+            showStatus(on
+                ? `Folded ${count} identical sequence${count === 1 ? '' : 's'}. Click a "+ N identical" label to open one group.`
+                : 'Showing every sequence again.', "info", 4000);
+        });
+
         // SVG Save
         getEl('btn-save-svg')?.addEventListener('click', (e) => {
             e.preventDefault();
@@ -5308,6 +5325,33 @@ document.addEventListener('DOMContentLoaded', async () => {
             }
         });
 
+        // Alan 12/31/26 - Rebuild with every hit a deep search left out (common_species_service).
+        const btnRebuildSimilar = getEl('btn-rebuild-with-similar-hits');
+        if (btnRebuildSimilar) btnRebuildSimilar.addEventListener('click', async () => {
+            if (!confirm(
+                `Start a new job with all ${btnRebuildSimilar.dataset.total} hits?\n\n` +
+                "A tree this large takes much longer to build. This tree is left unchanged."
+            )) return;
+            btnRebuildSimilar.disabled = true;
+            try {
+                const csrf = document.querySelector('meta[name="csrf-token"]')?.getAttribute('content');
+                const headers = { 'Content-Type': 'application/json' };
+                if (csrf) headers['X-CSRFToken'] = csrf;
+                const resp = await fetch(`/api/job/${JOB_ID}/rebuild-with-similar-hits`, {
+                    method: 'POST',
+                    credentials: 'same-origin',
+                    headers
+                });
+                const data = await resp.json().catch(() => ({}));
+                if (!resp.ok) throw new Error(data.error || "Could not start the rebuild.");
+                showStatus(`Queued a new tree with ${data.restored_count} more sequences. Opening it now...`, "success", 0);
+                setTimeout(() => { window.location.href = data.status_url || `/job/${data.job_id}`; }, 1200);
+            } catch (error) {
+                showStatus(error.message || "Could not start the rebuild.", "danger", 5000);
+                btnRebuildSimilar.disabled = false;
+            }
+        });
+
         // Alan 5/13/26 - Open the full-screen Alignment Viewer for selected/visible tree tips.
         if (btnAlignmentViewer) btnAlignmentViewer.addEventListener('click', () => {
             if (!viewer || typeof viewer.getVisibleTipOrder !== 'function') {
@@ -5528,12 +5572,30 @@ document.addEventListener('DOMContentLoaded', async () => {
         // removeRerootCapture is now top-level
     }
 
+    // Alan 12/31/26 - Fold identical is available only when the tree has identical tips. In
+    // view-only mode too: it changes nothing but this browser's drawing.
+    function updateFoldButton() {
+        const btnFold = getEl('btn-fold-identical');
+        if (btnFold) {
+            const foldable = viewer ? viewer.getFoldableTipCount() : 0;
+            const folded = Boolean(viewer?.options?.foldIdentical);
+            btnFold.disabled = foldable === 0;
+            btnFold.setAttribute('aria-pressed', folded ? 'true' : 'false');
+            btnFold.title = foldable === 0
+                ? 'No two sequences of the same species are identical in this tree'
+                : folded ? 'Show every sequence again'
+                    : `Show one row for each set of identical sequences of a species, hiding ${foldable}. Display only; the tree and downloads are unchanged.`;
+        }
+    }
+
     function updateButtons() {
         // Alan 8/24/26 - Refreshed before the viewer guard and before every early
         // return below, so the Undo button is correct in view-only mode, while an
         // action is in flight, and before a tree has finished loading.
         updateUndoButton();
         if (!viewer) return;
+        // Alan 12/31/26 - Before the view-only return below, for the same reason.
+        updateFoldButton();
         if (annotationMembershipPicker) {
             annotationMembershipPicker.confirmSelectedGroup = false;
             updateAnnotationMembershipPicker();

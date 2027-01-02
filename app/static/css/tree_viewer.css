@@ -1719,6 +1719,19 @@ body.tree-expanded #btn-fullscreen i::before {
     --dirty-read-badge: #fbbf24;
 }
 
+/* Alan 12/31/26 - "+ 31 identical" after a folded row (_decorateFoldedTips). */
+:root {
+    --fold-badge: #1d4ed8;
+}
+
+.dark {
+    --fold-badge: #93c5fd;
+}
+
+tspan.fold-badge:hover {
+    text-decoration: underline;
+}
+
 /* ---- Alan 12/12/26 - Tip record cards and the collection-site map ----
    tree_tip_records.js (the hover card) and tree_map_view.js (the map pane).
    #tree-split is a plain block until the map opens, so the tree's layout is

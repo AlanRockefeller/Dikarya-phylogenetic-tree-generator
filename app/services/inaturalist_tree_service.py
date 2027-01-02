@@ -3025,6 +3025,17 @@ def _build_fasta_text(sequences: List[Dict[str, Any]]) -> str:
     return ''.join(parts)
 
 
+def _deep_search_query(observation: Dict[str, Any], observation_id: int,
+                       sequences: List[Dict[str, Any]]) -> str:
+    """The observation's own sequence: its barcode, else its record among the hits."""
+    from app.services.fasta_utils import clean_dna_sequence
+    barcode = clean_dna_sequence(observation_barcode_value(observation) or "")
+    if barcode:
+        return barcode
+    return next((str(sequence.get("sequence") or "") for sequence in sequences
+                 if _name_has_observation_id(str(sequence.get("name") or ""), observation_id)), "")
+
+
 def _build_sequence_metadata(sequences: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Preserve MycoMap header provenance separately from rendered tip labels."""
     metadata = []
@@ -4599,6 +4610,21 @@ def prepare_inat_tree_job(observation_id: int, *, include_ncbi: bool = True,
             status=422,
         )
 
+    # Alan 12/31/26 - A common species can fill both hit lists (job nvs8); then
+    # search deeper and take a few tips of each group of near-identical hits.
+    # A user who chose how many hits to add gets exactly those.
+    from app.services.common_species_service import (
+        LEFT_OUT_KEY, deepen_if_saturated, hit_limits_are_default,
+    )
+    if include_ncbi and include_local and hit_limits_are_default(
+            mycomap_local_limit, mycomap_ncbi_limit):
+        payload = deepen_if_saturated(
+            payload, _deep_search_query(observation, observation_id, sequences),
+            keep_observation=f"inat:{int(observation_id)}",
+            include_types=include_types, progress=progress,
+        )
+        sequences = payload["sequences"]
+
     # Ensure an observation's own ITS barcode is represented in the tree.
     # The barcode is this search's own query when the observation had no
     # search saved, or the search in use is the one created from the barcode.
@@ -4678,6 +4704,7 @@ def prepare_inat_tree_job(observation_id: int, *, include_ncbi: bool = True,
         "metrics": metrics,
         "mycomap_blast_url": mycomap_url,
         "inat_added_its_sequence": bool(added_inat_its),
+        LEFT_OUT_KEY: (payload or {}).get(LEFT_OUT_KEY) or [],
     }
 
 

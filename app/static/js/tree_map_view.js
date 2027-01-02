@@ -173,8 +173,9 @@
     // Alan 12/15/26 - A tip hidden by the BLAST coverage/identity sliders (notshown) is out of
     // the view, so it is off the map and out of the export too. A tip inside a collapsed clade
     // (hidden) stays: collapsing is display-only, and its pin leads to the collapsed clade.
+    // Alan 12/31/26 - So does a tip folded into an identical one ("+ 31 identical").
     function isFilteredOut(node) {
-        return Boolean(node && node.notshown);
+        return Boolean(node && node.notshown && !node.__foldedInto);
     }
 
     function leafNodes() {

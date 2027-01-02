@@ -837,6 +837,9 @@
         getStats() { return { supportType: 'none', maxSupport: 0 }; }
 
         // Alan 5/9/26 - Add a public metric-filter stats hook so the controller can size sequence filter sliders from the loaded tree.
+        // Alan 12/31/26 - Fold identical tips (stubs for the no-op viewer).
+        setFoldIdentical() { return this.getSequenceFilterStats(); }
+        getFoldableTipCount() { return 0; }
         getSequenceFilterStats() { return { totalTips: 0, visibleTips: 0, hiddenTips: 0, metricTips: 0, metricsAvailable: false }; }
 
         // Alan 5/9/26 - Add a public metric-filter setter so toolbar sliders can hide tips without mutating the saved tree.
@@ -1192,6 +1195,9 @@
             const next = (typeof name === 'string' && name) ? name : null;
             if (this.focalTipName === next) return;
             this.focalTipName = next;
+            // Alan 12/31/26 - The sequence of interest keeps its own row when identical tips are folded.
+            // Unfolded, this only recounts what the button would hide.
+            if (this.tree) this._applySequenceFilters({ updateDisplay: Boolean(this.options.foldIdentical) });
             if (this.tree && typeof this._updateNodeStylesOnly === 'function') this._updateNodeStylesOnly();
         }
 
@@ -2162,6 +2168,8 @@
                     // Alan 9/24/26 - Re-add the type-specimen badge after phylotree rewrites the label.
                     this._decorateTypeSpecimen(element, node);
                     this._decorateDirtyRead(element, node);
+                    // Alan 12/31/26 - "+ N identical" on a row that stands for folded tips.
+                    this._decorateFoldedTips(element, node);
                     // Alan 11/11/26 - Give the label its saved font now; drawNode just reset it.
                     this._sizeTipLabel(element, node);
                     // Alan 9/23/26 - Runs after phylotree (re)draws each node, so a polytomy
@@ -3238,6 +3246,10 @@
                 const savedName = n.data.__original_name || "";
                 n.__search_match = name.toLowerCase().includes(term) || savedName.toLowerCase().includes(term);
             }
+            // Alan 12/31/26 - A match on a folded tip lights up the row that stands for it.
+            for (const n of this.allNodes) {
+                if (n.__foldedInto && n.__search_match) n.__foldedInto.__search_match = true;
+            }
 
             this._updateNodeStylesOnly();
         }
@@ -3332,11 +3344,19 @@
                     if (!display) return;
                     node.data.__original_name = id;
                     node.data.name = (display.data || display).name;
-                    node.notshown = Boolean(display.notshown);
+                    // Alan 12/31/26 - Folding is only how the tree is drawn; the file keeps those tips.
+                    node.notshown = Boolean(display.notshown && !display.__foldedInto);
                 });
             }
-            // Alan 12/13/26 - No {Selected} tag: Biopython read 'A B'{Selected} as a tip named "{Selected}", losing the real name.
-            return tree.getNewick(() => "");
+            // Alan 12/31/26 - Same for the display tree itself, put back once it is written.
+            const folded = this.exportTree ? [] : this._getLeafNodes().filter(node => node.__foldedInto);
+            folded.forEach((node) => { node.notshown = false; });
+            try {
+                // Alan 12/13/26 - No {Selected} tag: Biopython read 'A B'{Selected} as a tip named "{Selected}", losing the real name.
+                return tree.getNewick(() => "");
+            } finally {
+                folded.forEach((node) => { node.notshown = true; });
+            }
         }
 
         exportSVG() {
@@ -4262,7 +4282,8 @@
         _getSequenceFilterStats(leaves = null) {
             const leafNodes = leaves || this._getLeafNodes();
             const totalTips = leafNodes.length;
-            const hiddenTips = leafNodes.filter(node => node.notshown).length;
+            // Alan 12/31/26 - A folded tip is not one the sliders filtered out.
+            const hiddenTips = leafNodes.filter(node => node.notshown && !node.__foldedInto).length;
             const metricTips = leafNodes.filter(node => node.__sequenceMetrics?.blast_metrics_available).length;
 
             return {
@@ -4289,6 +4310,8 @@
             leaves.forEach(leaf => {
                 leaf.notshown = !this._passesSequenceFilters(leaf);
             });
+            // Alan 12/31/26 - Fold identical tips among those the sliders left on show.
+            this._foldIdenticalTips(leaves);
 
             const stats = this._getSequenceFilterStats(leaves);
             if (updateDisplay) {
@@ -4297,6 +4320,96 @@
                 window.DikaryaTreeMap?.visibilityChanged?.();
             }
             return stats;
+        }
+
+        /**
+         * Alan 12/31/26 - "Fold identical": of the tips with no distance between them, keep one
+         * per species name and mark the rest folded, so a common species takes one row
+         * ("... + 31 identical"). Display only: a folded tip is notshown like a filtered one,
+         * but __foldedInto keeps it in the Newick download, the map and the filter counts.
+         * Types, the sequence of interest and suspected dirty reads always keep their own row.
+         */
+        _foldIdenticalTips(leaves) {
+            this._foldableTipCount = 0;
+            leaves.forEach((leaf) => { leaf.__foldedInto = null; leaf.__foldedCount = 0; });
+            const seen = new Set();
+            for (const leaf of leaves) {
+                if (leaf.notshown || seen.has(leaf)) continue;
+                const component = this._zeroLengthPolytomyForTip(leaf);
+                if (!component) continue;
+                component.tips.forEach((tip) => seen.add(tip));
+                const members = new Set(component.tips);
+                const rows = new Map();
+                for (const tip of leaves) {
+                    if (!members.has(tip) || tip.notshown || tip.__typeSpecimen || tip.__dirtyRead
+                        || this._getNodeId(tip) === this.focalTipName) continue;
+                    const name = this._foldName(tip);
+                    if (!rows.has(name)) rows.set(name, []);
+                    rows.get(name).push(tip);
+                }
+                rows.forEach(([first, ...others]) => {
+                    this._foldableTipCount += others.length;
+                    if (!this.options.foldIdentical || !others.length
+                        || this._unfoldedTips?.has(this._getNodeId(first))) return;
+                    first.__foldedCount = others.length;
+                    others.forEach((tip) => { tip.notshown = true; tip.__foldedInto = first; });
+                });
+            }
+        }
+
+        // Alan 12/31/26 - The species name in a tip label; tips are folded only with their namesakes.
+        _foldName(tip) {
+            const label = String((tip.data || tip).name || '');
+            const extract = this.options.speciesNameOf;
+            return (typeof extract === 'function' && extract(label)) || '';
+        }
+
+        // Alan 12/31/26 - Turn folding on or off. Off also forgets groups opened one at a time.
+        setFoldIdentical(on) {
+            this.options.foldIdentical = Boolean(on);
+            this._unfoldedTips = new Set();
+            return this._applySequenceFilters({ updateDisplay: true });
+        }
+
+        // Alan 12/31/26 - How many tips folding hides, or would hide.
+        getFoldableTipCount() {
+            return this._foldableTipCount || 0;
+        }
+
+        // Alan 12/31/26 - "+ 31 identical" after a folded row's label; clicking it opens that group.
+        _decorateFoldedTips(element, node) {
+            const group = element && typeof element.node === 'function' ? element.node() : null;
+            const label = group?.querySelector?.('text.phylotree-node-text');
+            if (!label) return;
+            let badge = label.querySelector('tspan.fold-badge');
+            const count = (node && node.__foldedCount) || 0;
+            if (!count || !label.textContent) {
+                badge?.remove();
+                return;
+            }
+            if (!badge) {
+                badge = document.createElementNS(SVG_NS, 'tspan');
+                badge.setAttribute('class', 'fold-badge');
+                badge.setAttribute('dx', '0.4em');
+                badge.style.setProperty('font-weight', '700', 'important');
+                badge.style.setProperty('fill', 'var(--fold-badge, #1d4ed8)', 'important');
+                badge.style.setProperty('cursor', 'pointer');
+                // The label selects its tip on click, so the badge keeps its own events.
+                ['mousedown', 'pointerdown', 'dblclick'].forEach((type) =>
+                    badge.addEventListener(type, (event) => event.stopPropagation()));
+            }
+            badge.onclick = (event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                this._unfoldedTips = this._unfoldedTips || new Set();
+                this._unfoldedTips.add(this._getNodeId(node));
+                this._applySequenceFilters({ updateDisplay: true });
+                this.callbacks.onFoldChange?.();
+            };
+            const text = `+ ${count} identical`;
+            if (badge.textContent !== text) badge.textContent = text;
+            // Last in the label, after a type or dirty-read badge added this pass.
+            if (label.lastElementChild !== badge) label.appendChild(badge);
         }
 
         // Alan 5/9/26 - Refresh the rendered SVG after sequence metric filters change.

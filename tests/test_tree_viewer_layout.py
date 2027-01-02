@@ -72,6 +72,14 @@ EVERYTHING = dict(
     trimming_method="trimal_gappy",
     trimming_details={"report_file": "alignment/alignment_trimmed_report.html"},
     import_filter_details={
+        "similar_hits": {
+            "total_hits": 1000, "kept_hits": 100, "min_identity": 99.0,
+            "search_url": "https://mycomap.org/mycoblast/1",
+            "groups": [
+                {"name": "Collybia nuda", "identity": 100.0, "kept": 15, "total": 350, "query_group": True},
+                {"name": "Collybia irina", "identity": 93.9, "kept": 4, "total": 20, "query_group": False},
+            ],
+        },
         "duplicates": {
             "removed_count": 2,
             "removed_records": [{"name": "a", "duplicate_of": "b"}],

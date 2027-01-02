@@ -2115,6 +2115,9 @@ def run_phylo_job(job_params: dict) -> dict:
                     return Retry(max=max_retry_attempts, interval=wait_seconds)
 
                 job_params = prepared["job_params"]
+                if prepared.get("left_out_hits"):
+                    from app.services.common_species_service import save_left_out_hits
+                    save_left_out_hits(job_dir, prepared["left_out_hits"])
                 # The iNaturalist and Mushroom Observer flows assemble their
                 # sequences here, in the worker, so the observation dedup that
                 # prepare_phylo_job_params() runs at submit time saw an empty
