@@ -3195,6 +3195,7 @@ def gather_mycomap_sequences_for_queue(url, include_ncbi=True, include_local=Tru
         "ncbi_count": result['ncbi_count'],
         "local_count": result['local_count'],
         "types_count": types_count,
+        "types_incomplete": bool(types_warning),
         "warnings": [warning for warning in (
             NCBI_NOT_RUN_MESSAGE if ncbi_not_run else None, types_warning) if warning],
         "failed_sources": failed_sources,
@@ -6503,7 +6504,8 @@ def download_mrbayes_files(job_id):
     if tree_dir.exists() and tree_dir.is_dir():
         # Older runs are stored gzipped; the reader gets MrBayes' own files.
         names = {path.name.removesuffix(".gz") for path in tree_dir.glob("mrbayes_input.nex*")}
-        stored = [resolve_artifact(tree_dir / name) for name in sorted(names) if not name.endswith("~")]
+        stored = [resolve_artifact(tree_dir / name) for name in sorted(names)
+                  if not name.endswith(("~", ".tmp"))]
         files = [path for path in stored if path and validate_safe_file_path(path, job_dir)]
     if not files:
         return jsonify({

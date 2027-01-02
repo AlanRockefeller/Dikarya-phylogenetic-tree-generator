@@ -32,6 +32,27 @@ def test_a_deeper_search_with_half_missing_is_not_used(monkeypatch, search, impo
     assert common_species_service.deepen_if_saturated(payload, ITS) is payload
 
 
+def test_a_failed_type_search_keeps_the_types_already_found(monkeypatch):
+    from app.api import routes
+    from app.services import mycomap_org_service as org
+
+    hits = [{"sequence": "ACGT", "name": f"OM{number}", "accession": f"OM{number}.1"} for number in range(50)]
+    mark = {"mycomap_type_status": "holotype", "mycomap_type_material": "holotype of X"}
+    added = {"sequence": "GGGG", "name": "AB1", "accession": "AB1", "hit_source": "types_ncbi", **mark}
+    payload = {"sequences": [{**hits[0], **mark}, hits[1], added], "warnings": []}
+    monkeypatch.setattr(common_species_service.hit_thinning, "is_saturated", lambda _hits: True)
+    monkeypatch.setattr(org, "search_availability", lambda: {"available": True})
+    monkeypatch.setattr(org, "search_from_query", lambda *_args, **_kwargs: {
+        "sequences": hits, "result_url": "u", "result_id": 1})
+    for incomplete in (True, False):
+        found = {"sequences": [dict(hit) for hit in hits], "types_incomplete": incomplete}
+        monkeypatch.setattr(routes, "gather_mycomap_sequences_for_queue", lambda *_args, **_kwargs: (found, None))
+        deeper = common_species_service.deepen_if_saturated(payload, ITS)
+        assert deeper is found
+        assert [hit["name"] for hit in deeper["sequences"] if hit.get("mycomap_type_status") == "holotype"] \
+            == (["OM0", "AB1"] if incomplete else [])
+
+
 def observation(field, value):
     return {"id": 409276317, "ofvs": [{"name": field, "value": value}]}
 

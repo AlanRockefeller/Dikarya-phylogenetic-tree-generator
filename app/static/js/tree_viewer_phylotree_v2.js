@@ -6564,13 +6564,14 @@
         }
 
         // Alan 5/13/26 - Expose rendered, unpruned tip order so the Alignment Viewer can default to tree order.
+        // Alan 1/2/27 - With the folded tips: folding is display only, and the alignment has them too.
         getVisibleTipOrder() {
             if (!this.tree) return [];
             const names = [];
             const seen = new Set();
             this.tree.traverse_and_compute(n => {
                 if (n.children && n.children.length) return;
-                if (n.notshown) return;
+                if (n.notshown && !n.__foldedInto) return;
                 const id = this._getNodeId(n);
                 if (id && !seen.has(id)) {
                     seen.add(id);
@@ -6607,7 +6608,7 @@
             const seen = new Set();
             for (const node of selected) {
                 if (node.children && node.children.length) continue;
-                if (node.notshown) continue;
+                if (node.notshown && !node.__foldedInto) continue;
                 const id = this._getNodeId(node);
                 if (id && !seen.has(id)) {
                     seen.add(id);

@@ -17,13 +17,6 @@ from app.services.mycohome_client import NotDone, Result
 from app.workers import queue as queue_module
 
 
-@pytest.fixture(autouse=True)
-def switched_off(monkeypatch):
-    """Whatever this computer's own settings are."""
-    monkeypatch.setattr(Config, "MYCOHOME_TREES", "off")
-    monkeypatch.setattr(Config, "MYCOHOME_LANE", False)
-
-
 @pytest.fixture
 def config(tmp_path):
     values = {name: getattr(Config, name) for name in dir(Config) if name.isupper()}
@@ -364,8 +357,9 @@ def raxml_here(monkeypatch):
     """What this server ran itself: "moose" and "tree"."""
     ran = []
 
-    def moose(fasta, params, config, logger, job_id):
+    def moose(fasta, params, config, logger, job_id, used):
         ran.append("moose")
+        assert used > 0  # what the network spent on it comes out of its time limit
         return "HKY+FO", fasta
 
     def tree(cmd, **_kwargs):

@@ -126,6 +126,23 @@ def _left_out_record(hit):
     }
 
 
+def _keep_loaded_types(deeper, sequences):
+    """Give a deeper import whose type search failed the types among ``sequences``."""
+    def record(hit):
+        return (str(hit.get("accession") or "").split(".", 1)[0].upper()
+                or str(hit.get("mycomap_sequence_id") or hit.get("name") or ""))
+
+    here = {record(hit): hit for hit in deeper["sequences"]}
+    for hit in sequences:
+        if not hit.get("mycomap_type_status"):
+            continue
+        if record(hit) not in here:
+            deeper["sequences"].append(hit)
+        else:
+            for key in ("mycomap_type_status", "mycomap_type_material"):
+                here[record(hit)].setdefault(key, hit.get(key))
+
+
 def deepen_if_saturated(payload, query, *, keep_observation="", include_types=True,
                         progress=None):
     """The import to build from: ``payload``, or a deeper one in its place.
@@ -183,6 +200,9 @@ def deepen_if_saturated(payload, query, *, keep_observation="", include_types=Tr
             progress, "The deeper search did not finish; using the hits already found.",
             icon="skipped")
         return payload
+
+    if deeper.get("types_incomplete"):
+        _keep_loaded_types(deeper, sequences)
 
     query_group = next((row for row in selection.groups if row["query_group"]), None)
     details = {

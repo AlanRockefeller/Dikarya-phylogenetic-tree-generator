@@ -916,10 +916,11 @@ def _run_moose(
     params: Any, # ResolvedRaxmlParams
     config: Config,
     task_logger,
-    job_id: str
+    job_id: str,
+    used: float = 0,
 ) -> Tuple[Optional[str], Path]:
     """
-    Run MOOSE model selection.
+    Run MOOSE model selection. ``used``: the seconds the network spent on it.
     Returns (best_model, alignment_path_to_use).
     Returns ``None`` for the model when MOOSE cannot provide a usable
     selection, so the caller keeps the model the user configured. The original
@@ -966,7 +967,7 @@ def _run_moose(
     # and a wedged run here holds the single worker exactly as a wedged tree
     # search does -- before a tree has even been started.
     rc, stdout, stderr = run_command(
-        cmd, log_file=log_file, timeout=_tool_timeout_seconds(config, "RAxML")
+        cmd, log_file=log_file, timeout=_tool_timeout_seconds(config, "RAxML", used)
     )
     
     if rc != 0:
@@ -1265,7 +1266,8 @@ def _run_raxml(
                 task_logger.info(f"Using MOOSE-selected model: {best_model}")
             else:
                 best_model, _ = _run_moose(
-                    sanitized_fasta, resolved, config, task_logger, job_id
+                    sanitized_fasta, resolved, config, task_logger, job_id,
+                    sum(network_seconds),
                 )
             if best_model:
                 resolved.model = best_model

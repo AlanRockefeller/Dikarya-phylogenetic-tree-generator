@@ -294,6 +294,7 @@ def test_the_mrbayes_download_holds_the_plain_files_however_they_are_stored(clie
     for name, text in contents.items():
         (tree / name).write_text(text)
     (tree / "mrbayes_input.nex.ckp~").write_text("old checkpoint")
+    (tree / "mrbayes_input.nex.run2.t.gz.tmp").write_bytes(b"being compressed")
 
     def download():
         archive = zipfile.ZipFile(io.BytesIO(client.get("/api/job/abcd/download/mrbayes").data))

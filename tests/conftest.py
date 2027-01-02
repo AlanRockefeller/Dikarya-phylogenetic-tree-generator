@@ -51,6 +51,15 @@ def _isolate_ncbi_pacing():
 
 
 @pytest.fixture(autouse=True)
+def _mycohome_network_switched_off(monkeypatch):
+    """Whatever this computer's own settings are; tests that want the network turn it on."""
+    from app.config import Config
+
+    monkeypatch.setattr(Config, "MYCOHOME_TREES", "off")
+    monkeypatch.setattr(Config, "MYCOHOME_LANE", False)
+
+
+@pytest.fixture(autouse=True)
 def _no_mycomap_org_observation_lookup(monkeypatch):
     """The iNat tree flow asks MycoMap.org for an observation's sequences when
     iNaturalist has no DNA field; tests that want an answer patch it themselves.

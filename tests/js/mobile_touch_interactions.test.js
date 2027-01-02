@@ -325,6 +325,13 @@ Object.assign(folding, {
 folding._applySequenceFilters();
 assert.deepStrictEqual(tips.map((tip) => Boolean(tip.notshown)), [false, true, false, false]);
 assert.strictEqual(folding.getFoldableTipCount(), 1);
+// The alignment gets the folded tip as well, but not one that a slider hides.
+Object.assign(folding, {
+    tree: { traverse_and_compute: (visit) => tips.forEach(visit) }, getSelectedNodes: () => tips.slice(0, 2)
+});
+tips[3].notshown = true;
+assert.deepStrictEqual(Array.from(folding.getVisibleTipOrder()), ['A1 Amanita vidua', 'A2 Amanita vidua', 'clone 7']);
+assert.deepStrictEqual(Array.from(folding.getSelectedTipNames()), ['A1 Amanita vidua', 'A2 Amanita vidua']);
 folding.applyFilter('A2');
 assert.deepStrictEqual(tips.map((tip) => Boolean(tip.__search_match)), [true, true, false, false]);
 folding.setFoldIdentical(false);
