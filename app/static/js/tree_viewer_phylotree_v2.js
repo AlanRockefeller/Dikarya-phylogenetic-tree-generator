@@ -3231,14 +3231,20 @@
         }
 
         applyFilter(text) {
-            if (!text) {
+            this._searchText = text || '';
+            this._markSearchMatches();
+            this._updateNodeStylesOnly();
+        }
+
+        // Alan 1/2/27 - Also run when tips are folded or unfolded, which changes the row a match lights up.
+        _markSearchMatches() {
+            const term = (this._searchText || '').toLowerCase();
+            if (!term) {
                 // FAST: Iterate Array
                 for (const n of this.allNodes) { delete n.__search_match; }
-                this._updateNodeStylesOnly();
                 return;
             }
 
-            const term = text.toLowerCase();
             // FAST: Iterate Array
             for (const n of this.allNodes) {
                 const name = n.data.name || "";
@@ -3250,8 +3256,6 @@
             for (const n of this.allNodes) {
                 if (n.__foldedInto && n.__search_match) n.__foldedInto.__search_match = true;
             }
-
-            this._updateNodeStylesOnly();
         }
 
         getNodeIdFromEvent(event) {
@@ -4312,6 +4316,7 @@
             });
             // Alan 12/31/26 - Fold identical tips among those the sliders left on show.
             this._foldIdenticalTips(leaves);
+            this._markSearchMatches();
 
             const stats = this._getSequenceFilterStats(leaves);
             if (updateDisplay) {
@@ -4344,6 +4349,7 @@
                     if (!members.has(tip) || tip.notshown || tip.__typeSpecimen || tip.__dirtyRead
                         || this._getNodeId(tip) === this.focalTipName) continue;
                     const name = this._foldName(tip);
+                    if (!name) continue;  // no species in the label: these may be anything
                     if (!rows.has(name)) rows.set(name, []);
                     rows.get(name).push(tip);
                 }
@@ -5484,8 +5490,9 @@
                 // gestures. In Navigate mode the touch click guard below must not swallow
                 // their D3 callbacks (Prune, Rename, Collapse, and so on) before they bubble
                 // to the menu item. The pointer bookkeeping has the same exemption.
+                // Alan 1/2/27 - So is the "+ 31 identical" badge of a folded row.
                 const target = event.target;
-                if (target?.closest?.('.phylotree-context-menu')) return;
+                if (target?.closest?.('.phylotree-context-menu, .fold-badge')) return;
 
                 // Only intercept Left Click without modifiers (simple select)
                 const isSimpleClick = event.button === 0 && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey;
@@ -5640,7 +5647,7 @@
             // Alan 8/28/26 - The native action menu is inside the tree container, but its taps
             // are controls, not tree gestures. Tracking them used to suppress the compatibility
             // click before phylotree's shared Prune/Copy/Collapse callback could execute.
-            if (event.target?.closest?.('.phylotree-context-menu')) return;
+            if (event.target?.closest?.('.phylotree-context-menu, .fold-badge')) return;
             const node = this._getContextMenuNode(event.target);
             const pointer = {
                 pointerId: event.pointerId,

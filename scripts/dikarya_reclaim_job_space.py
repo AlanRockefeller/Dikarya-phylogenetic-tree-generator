@@ -48,6 +48,7 @@ sys.path.insert(0, str(REPO_ROOT))
 # Reuse the production filter so the retroactive pass and the live pipeline
 # agree exactly on what counts as MAFFT noise.
 from app.services.alignment_service import _keep_mafft_log_line  # noqa: E402
+from app.services.artifact_storage import job_files_lock  # noqa: E402
 from app.services.security_utils import validate_job_id  # noqa: E402
 
 GZIP_LEVEL = 6
@@ -179,16 +180,19 @@ def gzip_in_place(path: Path, apply: bool) -> int:
             raw.flush()
             os.fsync(raw.fileno())
         _keep_mode_and_dates(path, tmp)
-        now = path.stat()
-        if (now.st_ino, now.st_mtime_ns, now.st_size) != (before.st_ino, before.st_mtime_ns, original):
-            tmp.unlink()
-            return 0  # the tree was rebuilt meanwhile; this is its new file
-        os.replace(tmp, target)
+        # <job>/<folder>/<file>. Held from the check to the deletion, so that a
+        # recompute cannot put its new file there in between.
+        with job_files_lock(path.parent.parent):
+            now = path.stat()
+            if (now.st_ino, now.st_mtime_ns, now.st_size) != (before.st_ino, before.st_mtime_ns, original):
+                tmp.unlink()
+                return 0  # the tree was rebuilt meanwhile; this is its new file
+            os.replace(tmp, target)
+            saved = original - target.stat().st_size
+            path.unlink()
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
-    saved = original - target.stat().st_size
-    path.unlink()
     return saved
 
 

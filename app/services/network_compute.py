@@ -126,6 +126,16 @@ def _take_turn(config) -> bool:
     return True
 
 
+def wait_for_turn(config, notice: Optional[Callable[[str], None]] = None) -> None:
+    """Call before a heavy step that is always done here. Does nothing outside the network lane."""
+    told = False
+    while _local_turn is None and _in_network_lane() and not _take_turn(config):
+        if notice and not told:
+            notice("Waiting for a free computer...")
+            told = True
+        time.sleep(RETRY_SECONDS)
+
+
 def _offload(
     app: str,
     params: Optional[Dict[str, Any]],
@@ -140,10 +150,13 @@ def _offload(
     log_file: Optional[Path],
     timeout: Optional[float],
     problems: Optional[List[str]] = None,
+    spent: Optional[List[float]] = None,
 ) -> bool:
     """Run one step. ``params`` is None when the network does not offer these settings.
 
-    The kinds of problem met are added to ``problems``; see worth_another_try."""
+    The kinds of problem met are added to ``problems``; see worth_another_try. The seconds lost on
+    them are added to ``spent``: they come out of the time limit for doing the step here. Waiting
+    for a free computer does not."""
     _release_turn()
     in_lane = _in_network_lane()
     wanted = _enabled(config, job_id)
@@ -155,12 +168,15 @@ def _offload(
     while True:
         if trying:
             left = None if deadline is None else max(1.0, deadline - time.monotonic())
+            tried = time.monotonic()
             outcome = _try(app, params, inputs, wants, place, folder, config, job_id, say, log_file,
                            left)
             if outcome is None:
                 return True
             if problems is not None:
                 problems.append(outcome)
+            if spent is not None:
+                spent.append(time.monotonic() - tried)
             trying = outcome not in _FINAL
         if not in_lane or _take_turn(config):
             return False
@@ -296,7 +312,7 @@ def _mafft_params(cmd: List[str]) -> Optional[Dict[str, Any]]:
 
 @_optional
 def mafft(input_fasta: Path, output_fasta: Path, cmd: List[str], *, config, job_id=None,
-          notice=None, log_file=None, timeout=None) -> bool:
+          notice=None, log_file=None, timeout=None, spent=None) -> bool:
     names: List[str] = []
     lines: List[str] = []
     for line in input_fasta.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -327,7 +343,7 @@ def mafft(input_fasta: Path, output_fasta: Path, cmd: List[str], *, config, job_
 
     return _offload("mafft", _mafft_params(cmd), {"sequences.fasta": data},
                     ["alignment.fasta"], place, output_fasta.parent, config=config, job_id=job_id, notice=notice,
-                    log_file=log_file, timeout=timeout)
+                    log_file=log_file, timeout=timeout, spent=spent)
 
 
 # ---- trees -------------------------------------------------------------------------------------
@@ -336,7 +352,7 @@ def mafft(input_fasta: Path, output_fasta: Path, cmd: List[str], *, config, job_
 @_optional
 def iqtree(fasta: Path, prefix: str, *, model: str, data_type: str, seed: int, bootstrap: int,
            alrt: int, fast: bool, config, job_id=None, notice=None, log_file=None,
-           timeout=None) -> bool:
+           timeout=None, spent=None) -> bool:
     data = fasta.read_bytes()
     count, longest = _shape(data)
     if fast and count * longest < QUICK_TREE_MIN_CELLS and not _in_network_lane():
@@ -369,7 +385,7 @@ def iqtree(fasta: Path, prefix: str, *, model: str, data_type: str, seed: int, b
     return _offload("iqtree", params, {"alignment.fasta": data},
                     ["tree.newick", "report.txt"], place, Path(prefix).parent,
                     config=config, job_id=job_id, notice=notice, log_file=log_file,
-                    timeout=timeout)
+                    timeout=timeout, spent=spent)
 
 
 def _chosen_model(report: str) -> str:
@@ -384,7 +400,7 @@ def _chosen_model(report: str) -> str:
 
 @_optional
 def raxml(fasta: Path, prefix: str, resolved, metrics, *, choose_model=False, problems=None,
-          config, job_id=None, notice=None, log_file=None, timeout=None) -> bool:
+          config, job_id=None, notice=None, log_file=None, timeout=None, spent=None) -> bool:
     """With ``choose_model`` MOOSE runs there too, and its choice is put in ``resolved.model``."""
     starts = re.fullmatch(r"(?:pars\{(\d+)\})?,?(?:rand\{(\d+)\})?", resolved.start_tree_spec or "")
     params: Optional[Dict[str, Any]] = None
@@ -418,14 +434,14 @@ def raxml(fasta: Path, prefix: str, resolved, metrics, *, choose_model=False, pr
 
     return _offload("raxml", params, {"alignment.fasta": fasta.read_bytes()}, names, place,
                     Path(prefix).parent, config=config, job_id=job_id, notice=notice,
-                    log_file=log_file, timeout=timeout, problems=problems)
+                    log_file=log_file, timeout=timeout, problems=problems, spent=spent)
 
 
 @_optional
 def mrbayes(fasta: Path, nexus_input: Path, *, nst, rates: str, equal_frequencies: bool, seed: int,
             generations: int, runs: int, chains: int, sample_every: int, burnin: float,
             stop_below: Optional[float], config, job_id=None, notice=None, log_file=None,
-            timeout=None) -> bool:
+            timeout=None, spent=None) -> bool:
     params: Dict[str, Any] = {
         "generations": generations,
         "substitution_types": str(nst),
@@ -460,4 +476,4 @@ def mrbayes(fasta: Path, nexus_input: Path, *, nst, rates: str, equal_frequencie
 
     return _offload("mrbayes", params, {"alignment.fasta": fasta.read_bytes()}, names, place,
                     nexus_input.parent, config=config, job_id=job_id, notice=notice,
-                    log_file=log_file, timeout=timeout)
+                    log_file=log_file, timeout=timeout, spent=spent)

@@ -421,8 +421,20 @@ def read_newick(source):
     return tree
 
 
+def _tips_in_order(tree) -> list:
+    """``tree.get_terminals()`` without its recursion, which a deep ladder exceeds."""
+    tips, waiting = [], [tree.root]
+    while waiting:
+        clade = waiting.pop()
+        if clade.clades:
+            waiting.extend(reversed(clade.clades))
+        else:
+            tips.append(clade)
+    return tips
+
+
 def _restore_leading_apostrophes(tree, text: str) -> None:
-    terminals = tree.get_terminals()
+    terminals = _tips_in_order(tree)
     spans = _newick_tip_label_spans(text)
     if len(spans) != len(terminals):
         return

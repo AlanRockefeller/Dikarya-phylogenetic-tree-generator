@@ -5737,6 +5737,8 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     // Alan 5/9/26 - Keep sequence metric sliders and labels synced to the loaded tree.
     function syncSequenceFilterUI(stats) {
+        // Alan 1/2/27 - Hiding tips can leave none, or some again, to fold.
+        updateFoldButton();
         const sliderConfig = [
             // Alan 12/10/26 - Coverage sliders now show their minimum directly (0 = no filter,
             // drag right to require more coverage), as BLAST users read coverage; the old inverted

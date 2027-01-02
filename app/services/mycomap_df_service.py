@@ -239,7 +239,7 @@ def full_sequence(df_id: str, title: str, matched: str, length: int) -> str:
 
     A record qualifies when it has the hit's own length and holds the matched
     stretch on either strand. The title settles which row is meant; without a
-    title match the nearby rows are tried and must not disagree. BOLD's records
+    title match, or with two rows of that title, they must not disagree. BOLD's records
     hold alignment gaps, which count in the hit's length and are not returned.
     """
     parsed = DF_ID_RE.fullmatch(str(df_id or "").strip())
@@ -255,6 +255,11 @@ def full_sequence(df_id: str, title: str, matched: str, length: int) -> str:
     decoded = decode(df_id, [title], search_all=True)
     if decoded and decoded["match"] == "title":
         rows = [int(decoded["df_id"].rsplit("-", 1)[1])]
+        if rows == [asked] and row_may_be_one_high(file_id, version_id):
+            # The row before is as likely to be meant, if it has the same title.
+            before = decode(f"df-{file_id}-{version_id}-{asked - 1}")
+            if before and _key(before["header"]) == _key(decoded["header"]):
+                rows.append(asked - 1)
     else:
         rows = [asked + shift for shift in _NEARBY]
     reverse = matched.translate(_COMPLEMENT)[::-1]

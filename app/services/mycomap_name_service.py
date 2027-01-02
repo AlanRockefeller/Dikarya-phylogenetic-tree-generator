@@ -24,7 +24,7 @@ species in GenBank's organism field (name_placeholder()).
 import logging
 import re
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Collection, Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -110,7 +110,7 @@ def _name_continues(name: str, rest: str) -> bool:
 # voucher or strain, and is kept.
 _PLACEHOLDER_RE = re.compile(
     r"(?P<genus>[A-Z][A-Za-z-]+) sp\.?(?: \(in: [^)]*\))?"
-    r"(?:(?P<code> ['\"]?(?:\d{1,2} )?[A-Z][A-Za-z]{0,5}-(?:19|20)\d\d[a-z]{0,2}['\"]?"
+    r"(?:(?P<code> (?:\d{1,2} )?[A-Z][A-Za-z]{0,5}-(?:19|20)\d\d[a-z]{0,2}"
     r"| (?:19|20)\d\d[a-z]| T\d{5,6}-\d{1,3})| \d{1,2})?(?![\w.:/-])")
 _SPECIES_RE = re.compile(
     r"[A-Z][a-z-]+ ([a-z][a-z-]+)(?: (?:var|subsp|f)\. [a-z][a-z-]+)?")
@@ -140,27 +140,47 @@ def name_placeholder(header: str, token: str, species: Any) -> Optional[str]:
     return cap_fasta_header(f"{token} {species}{rest}") or None
 
 
+def _plain_words(text: str) -> List[str]:
+    return [word.strip(",;()").casefold() for word in text.split()]
+
+
+def _letters_and_digits(text: Any) -> str:
+    return re.sub(r"[\W_]", "", str(text or "")).casefold()
+
+
 def _is_genbanks_placeholder(header: str, token: str, card: Optional[Dict[str, Any]]) -> bool:
     """True when the label's "Genus sp." is GenBank's wording, not the user's.
 
     GenBank's own code says so by itself, even where the title has been updated
     since (MycoMap.com's copies still read "Amanita sp. GM-2022a"). Without one,
-    the genus and what follows have to come from the record: in "KF727364
-    Cortinarius sp. Blue One" the name is the user's own.
+    what follows has to be the record's voucher, the words of its title, or its
+    place and nothing else: in "KF727364 Cortinarius sp. Blue One" the name is
+    the user's own, also when the record is from the Blue Mountains.
     """
     match = _PLACEHOLDER_RE.match(header[len(token):].lstrip())
     if not match:
         return False
     if match.group("code"):
         return True
-    title = _clean((card or {}).get("definition"))
-    following = match.string[match.end():].split()
+    card = card or {}
+    title = _clean(card.get("definition"))
+    rest = match.string[match.end():]
+    following = _plain_words(rest)[:2]
     if not following:
         titled = _PLACEHOLDER_RE.match(title)
         return bool(titled) and titled.group(0) == match.group(0)
-    record = " ".join([title] + [str((card or {}).get(key) or "") for key in ("voucher", "place")])
-    return all(word.strip(",;()").casefold() in record.casefold()
-               for word in (match.group("genus"), following[0]))
+    voucher = _letters_and_digits(card.get("voucher"))
+    if len(voucher) > 2 and _letters_and_digits(rest).startswith(voucher):
+        return True
+    titled = _plain_words(title)
+    if match.group("genus").casefold() not in titled:
+        return False
+    if any(titled[start:start + len(following)] == following for start in range(len(titled))):
+        return True
+    # Dikarya writes a place as "Pike Co. MS US", so its short words are not in the record.
+    place = re.findall(r"[^\W\d_]{3,}", str(card.get("place") or "").casefold())
+    named = re.findall(r"[^\W\d_]{3,}", rest.casefold())
+    return bool(named) and not re.search(r"\d", rest) and set(named) <= set(place)
 
 
 def leading_accession(header: str, metadata: Optional[Dict[str, Any]] = None) -> Tuple[str, str]:
@@ -234,7 +254,7 @@ def _card_organism(card: Optional[Dict[str, Any]]) -> str:
 
 
 def genbank_organisms(accessions: List[str], curated: Dict[str, str],
-                      deadline: float) -> Dict[str, str]:
+                      deadline: float, now_species: Collection[str] = ()) -> Dict[str, str]:
     """GenBank's organism per bare accession, from the card cache, then NCBI.
 
     The tip-record cache already holds one card per GenBank record the viewer
@@ -242,6 +262,9 @@ def genbank_organisms(accessions: List[str], curated: Dict[str, str],
     here, so a cached card of any age answers without a request. What NCBI is
     asked about is written back as a card, so the next job -- and this tree's
     own record cards -- find it there.
+
+    The exception is ``now_species``: records MycoMap.org has a species for. A
+    card that still says "Genus sp." is from before GenBank had one.
     """
     from app.services import tip_record_service
     from app.services.genbank_location_service import fetch_annotation_records
@@ -254,7 +277,7 @@ def genbank_organisms(accessions: List[str], curated: Dict[str, str],
         except Exception:
             card, fresh = None, False
         organism = _card_organism(card)
-        if organism:
+        if organism and (accession not in now_species or _is_species(organism)):
             organisms[accession] = organism
         elif not (card is not None and fresh and card.get("status") == "not_found"):
             missing.append(accession)
@@ -357,7 +380,7 @@ def apply_mycomap_names(fasta_text: str, sequence_metadata: Any = None) -> Dict[
     wanted = [accession for accession in accessions
               if accession in curated or accession in placeholders]
     organisms = genbank_organisms(
-        wanted, curated, time.monotonic() + GENBANK_NAME_BUDGET_SECONDS)
+        wanted, curated, time.monotonic() + GENBANK_NAME_BUDGET_SECONDS, placeholders)
     unread = [accession for accession in wanted if accession not in organisms]
     result["unread"] = unread
     if unread:

@@ -81,3 +81,27 @@ def test_scanner_fallback_expires_and_bounds_memory(monkeypatch):
     for key in ('a', 'b', 'c'):
         fallback.count(key, True)
     assert len(fallback.entries) == 2
+
+
+@pytest.mark.parametrize('started, queued, shown', [([], 0, False), (['a'], 0, True), ([], 2, True)])
+def test_a_lane_that_was_switched_off_is_shown_until_it_is_empty(started, queued, shown):
+    from app.monitoring.services import get_active_jobs
+    app = Flask(__name__)
+    app.config['MYCOHOME_LANE'] = False
+
+    def queue(name, connection):
+        busy = name == 'phylo_network'
+        found = Mock(count=queued if busy else 0)
+        found.get_jobs.return_value = []
+        found.fetch_job.return_value = None
+        found.failed_job_registry.get_job_ids.return_value = []
+        return found
+
+    def registry(name, connection):
+        return Mock(**{'get_job_ids.return_value': started if name == 'phylo_network' else []})
+
+    with app.app_context(), patch('app.workers.queue.get_redis_connection'), \
+            patch('rq.Worker.all', return_value=[]), patch('rq.Queue', side_effect=queue), \
+            patch('rq.registry.StartedJobRegistry', side_effect=registry):
+        names = [row['name'] for row in get_active_jobs()['queues']]
+    assert 'phylo_high' in names and ('phylo_network' in names) is shown

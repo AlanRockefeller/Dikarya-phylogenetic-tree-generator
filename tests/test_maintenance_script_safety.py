@@ -98,6 +98,31 @@ def test_a_file_rebuilt_while_it_is_compressed_is_left_alone(reclaim, tmp_path, 
     assert [item.name for item in tmp_path.iterdir()] == ["alignment_raw.fasta"]
 
 
+def test_a_recompute_cannot_install_a_file_that_is_then_deleted(reclaim, tmp_path, monkeypatch):
+    """Between the check and the deletion the job's lock is held, which installing needs too."""
+    import fcntl
+    import os
+
+    path = tmp_path / "job" / "tree" / "mrbayes_input.nex.run1.t"
+    path.parent.mkdir(parents=True)
+    path.write_text("tree\n" * 5000)
+    replace, tried = os.replace, []
+
+    def while_installing(source, target):
+        other = os.open(tmp_path / "job", os.O_RDONLY)
+        try:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            tried.append(target)
+        finally:
+            os.close(other)
+        replace(source, target)
+
+    monkeypatch.setattr(reclaim.os, "replace", while_installing)
+    assert reclaim.gzip_in_place(path, apply=True) > 0
+    assert len(tried) == 1 and not path.exists()
+
+
 def test_builder_files_are_compressed_with_their_dates_and_the_reports_stay_plain(reclaim, tmp_path):
     tree = tmp_path / "tree"
     tree.mkdir()

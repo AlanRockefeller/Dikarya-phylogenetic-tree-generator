@@ -6517,7 +6517,8 @@ def download_mrbayes_files(job_id):
             name = path.name.removesuffix(".gz")
             info = ZipInfo.from_file(path, arcname=name)
             info.compress_type = ZIP_DEFLATED
-            with open_artifact(tree_dir / name, "rb") as source, zip_file.open(info, "w") as target:
+            # info holds the stored file's size, which for a gzipped one says nothing of its own.
+            with open_artifact(tree_dir / name, "rb") as source, zip_file.open(info, "w", force_zip64=True) as target:
                 copyfileobj(source, target, 1024 * 1024)
         name_map = _mrbayes_name_map_text(job_dir)
         if name_map:

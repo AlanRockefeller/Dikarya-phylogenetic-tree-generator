@@ -159,13 +159,16 @@ def deepen_if_saturated(payload, query, *, keep_observation="", include_types=Tr
         reason = ""
         if result.get("pending_sources"):
             reason = "ncbi_pending"
+        elif result.get("failed_sources"):
+            reason = "source_failed"
         elif len(result.get("sequences") or []) < max(DEEP_MIN_TIPS, 0.7 * len(selection.kept)):
             reason = "too_few_sequences"
         if not reason:
             from app.api.routes import gather_mycomap_sequences_for_queue
             deeper, error = gather_mycomap_sequences_for_queue(
                 result["result_url"], include_types=include_types, prefetched_org_result=result)
-            if error is not None or len(deeper.get("sequences") or []) < DEEP_MIN_TIPS:
+            if (error is not None or deeper.get("failed_sources")
+                    or len(deeper.get("sequences") or []) < DEEP_MIN_TIPS):
                 reason = "import_failed"
     except (OrgResultError, TimeoutError, ValueError) as exc:
         reason = f"{type(exc).__name__}: {exc}"

@@ -1933,7 +1933,7 @@ def _store_lookup(name: str, value: str, ttl_seconds: int) -> None:
         logger.info("iNat lookup cache write failed for %s: %s", name, exc)
 
 
-def get_observation_field_id_by_name(field_name: str) -> int:
+def get_observation_field_id_by_name(field_name: str, deadline: Optional[float] = None) -> int:
     """Look up an iNaturalist observation field's numeric ID by name.
 
     Uses the v1 autocomplete endpoint (the bare /v1/observation_fields
@@ -1945,7 +1945,8 @@ def get_observation_field_id_by_name(field_name: str) -> int:
     if cached and cached.isdigit():
         return int(cached)
     q = urllib.parse.urlencode({'q': field_name})
-    payload = _http_request(f"{INAT_API_BASE}/observation_fields/autocomplete?{q}")
+    payload = _http_request(f"{INAT_API_BASE}/observation_fields/autocomplete?{q}",
+                            **({} if deadline is None else {"deadline": deadline}))
     results = payload.get('results') or []
     target = field_name.strip().lower()
     for r in results:
@@ -1979,8 +1980,9 @@ def set_observation_field_value(observation_id: int, field_name: str, value: str
     requests to iNaturalist for a caller answering a live request.
     """
     from app.services.inaturalist_oauth_service import get_api_jwt
-    jwt = get_api_jwt()
-    obs = observation if observation is not None else fetch_observation(observation_id)
+    within = {} if deadline is None else {"deadline": deadline}
+    jwt = get_api_jwt(**within)
+    obs = observation if observation is not None else fetch_observation(observation_id, **within)
     # A job writes twice (the MycoMap URL, then the tree link). When the first
     # was refused because of the observer's account setting, the second would
     # be too; skip it for as long as the observation still reports the setting
@@ -1996,7 +1998,7 @@ def set_observation_field_value(observation_id: int, field_name: str, value: str
     field_id = (
         int(existing.get('observation_field', {}).get('id'))
         if existing and existing.get('observation_field', {}).get('id')
-        else get_observation_field_id_by_name(field_name)
+        else get_observation_field_id_by_name(field_name, **within)
     )
     body = {
         "observation_field_value": {
@@ -2018,8 +2020,7 @@ def set_observation_field_value(observation_id: int, field_name: str, value: str
         url = f"{INAT_API_BASE}/observation_field_values"
         method = 'POST'
     try:
-        return _http_request(url, method=method, body=body, bearer=jwt,
-                             **({} if deadline is None else {"deadline": deadline})) or {}
+        return _http_request(url, method=method, body=body, bearer=jwt, **within) or {}
     except InatTreeError as exc:
         # Remembered only under a setting other than "anyone", so a refusal
         # iNaturalist's own data does not explain is always tried again.
@@ -3026,14 +3027,25 @@ def _build_fasta_text(sequences: List[Dict[str, Any]]) -> str:
 
 
 def _deep_search_query(observation: Dict[str, Any], observation_id: int,
-                       sequences: List[Dict[str, Any]]) -> str:
-    """The observation's own sequence: its barcode, else its record among the hits."""
+                       sequences: List[Dict[str, Any]], barcode_is_query: bool) -> str:
+    """The observation's own sequence of the gene that was searched, or "".
+
+    A saved search need not be of the barcode: it can be of another gene, and a
+    deeper search of the barcode would then fill the tree with the wrong one. Its
+    hits hold the observation's own record of that gene when MycoMap has it.
+    """
     from app.services.fasta_utils import clean_dna_sequence
-    barcode = clean_dna_sequence(observation_barcode_value(observation) or "")
-    if barcode:
+    barcode = clean_dna_sequence(observation_barcode_value(observation) or "") or ""
+    if barcode and barcode_is_query:
         return barcode
-    return next((str(sequence.get("sequence") or "") for sequence in sequences
-                 if _name_has_observation_id(str(sequence.get("name") or ""), observation_id)), "")
+    own = next((str(sequence.get("sequence") or "") for sequence in sequences
+                if _name_has_observation_id(str(sequence.get("name") or ""), observation_id)), "")
+    if own:
+        return own
+    # Without one, only a search whose hits are ITS as well can be the barcode's.
+    hits_are_its = any(sequence_has_its_landmark(str(sequence.get("sequence") or ""))
+                       for sequence in sequences[:10])
+    return barcode if hits_are_its and observation_barcode_is_its(observation) else ""
 
 
 def _build_sequence_metadata(sequences: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -4610,6 +4622,12 @@ def prepare_inat_tree_job(observation_id: int, *, include_ncbi: bool = True,
             status=422,
         )
 
+    # The barcode is this search's own query when the observation had no
+    # search saved, or the search in use is the one created from the barcode.
+    created_url = str((mycomap_rerun_details or {}).get("created_mycomap_url") or "").strip()
+    barcode_is_query = (not field_mycomap_url
+                        or bool(created_url and created_url == mycomap_url))
+
     # Alan 12/31/26 - A common species can fill both hit lists (job nvs8); then
     # search deeper and take a few tips of each group of near-identical hits.
     # A user who chose how many hits to add gets exactly those.
@@ -4619,18 +4637,14 @@ def prepare_inat_tree_job(observation_id: int, *, include_ncbi: bool = True,
     if include_ncbi and include_local and hit_limits_are_default(
             mycomap_local_limit, mycomap_ncbi_limit):
         payload = deepen_if_saturated(
-            payload, _deep_search_query(observation, observation_id, sequences),
+            payload,
+            _deep_search_query(observation, observation_id, sequences, barcode_is_query),
             keep_observation=f"inat:{int(observation_id)}",
             include_types=include_types, progress=progress,
         )
         sequences = payload["sequences"]
 
     # Ensure an observation's own ITS barcode is represented in the tree.
-    # The barcode is this search's own query when the observation had no
-    # search saved, or the search in use is the one created from the barcode.
-    created_url = str((mycomap_rerun_details or {}).get("created_mycomap_url") or "").strip()
-    barcode_is_query = (not field_mycomap_url
-                        or bool(created_url and created_url == mycomap_url))
     added_inat_its, matched_inat_its_tip = _maybe_add_inat_its_sequence(
         observation, observation_id, sequences, barcode_is_query=barcode_is_query,
     )

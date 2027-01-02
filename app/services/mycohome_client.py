@@ -19,6 +19,8 @@ import http.client
 import json
 import os
 import re
+import socket
+import threading
 import time
 import uuid
 import zlib
@@ -144,6 +146,15 @@ class _Line:
         self._kind = _Https if secure else _Http
         self._host, self._port, self._authorization = host, port, authorization
         self._connection: http.client.HTTPConnection | None = None
+        self._socket: socket.socket | None = None
+        self._stopped = threading.Event()
+
+    def stop(self) -> None:
+        """From another thread: what this line is doing fails at once and is not tried again."""
+        self._stopped.set()
+        if used := self._socket:
+            with contextlib.suppress(OSError):  # not connected any more
+                used.shutdown(socket.SHUT_RDWR)
 
     def _send(
         self, method: str, path: str, body: bytes | None, timeout: float, headers: dict[str, str]
@@ -159,6 +170,9 @@ class _Line:
                 connection.sock.settimeout(timeout)
             try:
                 connection.request(method, path, body=body, headers=headers)
+                self._socket = connection.sock
+                if self._stopped.is_set():
+                    raise ConnectionAbortedError("stopped")
                 return connection.getresponse()
             except (OSError, http.client.HTTPException) as problem:
                 self.close()
@@ -210,9 +224,8 @@ class _Line:
                 _Unreachable, TimeoutError, ConnectionError, http.client.HTTPException, zlib.error,
             ) as why:  # fmt: skip
                 self.close()
-                if attempt == 3:
+                if attempt == 3 or self._stopped.wait(attempt):
                     raise _Unreachable(str(why), hung=False) from None
-                time.sleep(attempt)
         raise AssertionError
 
     def close(self) -> None:
@@ -450,8 +463,10 @@ class Network:
             raise NotDone("failed", "the coordinator sent an unsafe file name")
         folder = f"/v1/jobs/{job_id}/attempts/{int(won['number'])}/outputs"
 
+        lines = {name: self._line() for name in wanted}
+
         def fetch(name: str) -> str:
-            line = self._line()
+            line = lines[name]
             try:
                 return line.download(f"{folder}/{name}", into / f"{name}.part")
             finally:
@@ -464,7 +479,11 @@ class Network:
                 if found != wanted[name]:
                     raise NotDone("failed", f"{name} was damaged on the way")
         except BaseException:
-            pool.shutdown(cancel_futures=True)
+            # Such as the caller's time limit, which must not wait for a stalled download.
+            pool.shutdown(wait=False, cancel_futures=True)
+            for line in lines.values():
+                line.stop()
+            pool.shutdown()
             for name in wanted:
                 (into / f"{name}.part").unlink(missing_ok=True)
             raise

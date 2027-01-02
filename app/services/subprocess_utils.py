@@ -226,17 +226,19 @@ def configured_tool_time_limit_hours(config, tool: str) -> float:
     return resolve_time_limit_hours(getattr(config, attr, default), default)
 
 
-def configured_tool_timeout_seconds(config, tool: str) -> int:
-    return int(configured_tool_time_limit_hours(config, tool) * 3600)
+def configured_tool_timeout_seconds(config, tool: str, used: float = 0) -> int:
+    """The tool's time limit, less the seconds the network spent on the same step."""
+    seconds = int(configured_tool_time_limit_hours(config, tool) * 3600)
+    return max(1, math.ceil(seconds - used)) if used else seconds
 
 
-def configured_tool_limits(config, tool: str, threads: int = 1) -> dict:
+def configured_tool_limits(config, tool: str, threads: int = 1, used: float = 0) -> dict:
     """Keyword args for the streaming runner's wall and CPU limits.
 
     RLIMIT_CPU accumulates CPU across threads, so a multithreaded tool needs its
     advertised wall budget multiplied by the actual thread count plus headroom.
     """
-    seconds = configured_tool_timeout_seconds(config, tool)
+    seconds = configured_tool_timeout_seconds(config, tool, used)
     return {
         "timeout": seconds,
         "cpu_limit_seconds": int(seconds * max(1, int(threads or 1)) * 1.2),

@@ -16,7 +16,7 @@ import re
 import shutil
 import time
 from pathlib import Path
-from typing import Optional, Set
+from typing import List, Optional, Set
 
 from app.config import Config
 from app.models import AlignmentParams
@@ -272,6 +272,9 @@ def run_alignment(
                 fix_orientation=fix_orientation,
             )
         else:
+            from app.services import network_compute
+            network_compute.wait_for_turn(
+                config, _make_log_callback(job_id, "align", "stderr") if job_id else None)
             # Every other aligner is direction-blind, so the correction has to
             # happen before it sees the sequences.
             if fix_orientation:
@@ -1111,10 +1114,12 @@ def _run_mafft(
     try:
         from app.services import network_compute
 
+        network_seconds: List[float] = []
         if network_compute.mafft(
             mafft_input, output_fasta, cmd, config=config, job_id=job_id,
             notice=_make_log_callback(job_id, "align", "stderr") if job_id else None,
             log_file=log_file, timeout=configured_tool_timeout_seconds(config, "MAFFT"),
+            spent=network_seconds,
         ):
             elapsed_seconds = time.monotonic() - started_at
             outcome = "success"
@@ -1126,7 +1131,7 @@ def _run_mafft(
                 stderr_path=log_file,
                 on_stderr_line=_make_log_callback(job_id, "align", "stderr"),
                 stderr_file_filter=_keep_mafft_log_line,
-                **configured_tool_limits(config, "MAFFT", threads),
+                **configured_tool_limits(config, "MAFFT", threads, used=sum(network_seconds)),
             )
             mafft_finished_at = time.monotonic()
 
@@ -1146,7 +1151,8 @@ def _run_mafft(
             # aligned FASTA into alignment.log a second time (92 existing logs were
             # inflated this way, some over 1 MB).
             returncode, stdout, stderr = run_command(
-                cmd, timeout=configured_tool_timeout_seconds(config, "MAFFT")
+                cmd, timeout=configured_tool_timeout_seconds(
+                    config, "MAFFT", used=sum(network_seconds))
             )
             mafft_finished_at = time.monotonic()
 

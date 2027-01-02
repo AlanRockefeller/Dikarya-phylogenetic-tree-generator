@@ -522,13 +522,14 @@ def publish_metric(job_id: str, step: str, key: str, value: Any) -> None:
 # Job State Events
 # -----------------------------------------------------------------------------
 
-def publish_job_running(job_id: str) -> None:
-    """Publish job_state:running event."""
+def publish_job_running(job_id: str, resumed: bool = False) -> None:
+    """Publish job_state:running event. ``resumed``: a job that put itself off goes on."""
     from app.services import tool_progress
 
     logger.info("event=job.running Job entered running state")
     # What an earlier run of this job (a retry, a recompute) had got to.
-    tool_progress.forget(job_id)
+    if not resumed:
+        tool_progress.forget(job_id)
     publish_event(job_id, {
         "type": EVENT_JOB_STATE,
         "status": "running",

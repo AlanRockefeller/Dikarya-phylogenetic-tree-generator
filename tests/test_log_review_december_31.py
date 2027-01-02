@@ -285,7 +285,7 @@ def test_the_api_refuses_none_for_sequences_of_different_lengths():
 
 # -- MrBayes files stored gzipped ---------------------------------------------
 
-def test_the_mrbayes_download_holds_the_plain_files_however_they_are_stored(client, tmp_path):
+def test_the_mrbayes_download_holds_the_plain_files_however_they_are_stored(client, tmp_path, monkeypatch):
     from app.services.artifact_storage import compress_artifact
     tree = tmp_path / "abcd" / "tree"
     tree.mkdir(parents=True)
@@ -302,4 +302,7 @@ def test_the_mrbayes_download_holds_the_plain_files_however_they_are_stored(clie
     assert download() == contents
     compress_artifact(tree / "mrbayes_input.nex.run1.t")
     assert not (tree / "mrbayes_input.nex.run1.t").exists()
+    assert download() == contents
+    # A file can outgrow the size that needs ZIP64 when its stored, compressed form does not.
+    monkeypatch.setattr(zipfile, "ZIP64_LIMIT", 10_000)
     assert download() == contents

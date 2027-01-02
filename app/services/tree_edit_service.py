@@ -20,6 +20,7 @@ from app.services.artifact_storage import (
     discard_artifact,
     discard_gzipped_form,
     gz_path,
+    job_files_lock,
     open_artifact,
     write_json_atomic,
 )
@@ -3140,7 +3141,8 @@ def _recompute_tree_staged(
     # Read before installation moves the staged file: this is the only copy of
     # the tree as the builder rooted it, which the "original" rooting mode needs.
     builder_newick = Path(tree_pruned_newick).read_text().strip()
-    _install_recompute_outputs(job_dir, output_dir)
+    with job_files_lock(job_dir):
+        _install_recompute_outputs(job_dir, output_dir)
 
     # A recompute that asked for a NEW outgroup must root on it, not have the
     # builder's outgroup root overwritten by the viewer's older rooting choice.

@@ -1555,6 +1555,7 @@ def _defer_for_inat_rate_limit(job, job_id: str, exc: Exception) -> Optional[Ret
         "detail": detail,
     })
     job.meta["current_step"] = STEP_INPUT
+    job.meta["deferred"] = True
     job.save_meta()
     db_job = Job.query.get(job_id)
     if db_job:
@@ -1696,7 +1697,10 @@ def run_phylo_job(job_params: dict) -> dict:
                 db.session.commit()
             
             # Initialize job meta for SSE
+            resumed = False
             if job:
+                # Set only by a deferral, whose Activity Feed this run goes on with.
+                resumed = bool(job.meta.pop("deferred", False))
                 job.meta["steps"] = get_initial_steps_meta()
                 job.meta["current_step"] = None
                 job.meta["current_tool"] = None
@@ -1753,7 +1757,7 @@ def run_phylo_job(job_params: dict) -> dict:
                 job.save_meta()
             
             # Publish job running
-            publish_job_running(job_id)
+            publish_job_running(job_id, resumed=resumed)
             # Same text and key as the line job_status.js rebuilds from
             # started_at, so a reload does not show the start twice.
             publish_overview(job_id, "Job started", key="job:started")
@@ -2092,6 +2096,7 @@ def run_phylo_job(job_params: dict) -> dict:
                             "detail": waiting_message,
                         })
                         job.meta["current_step"] = STEP_INPUT
+                        job.meta["deferred"] = True
                         job.save_meta()
 
                     for warning in refresh_warnings:

@@ -133,3 +133,26 @@ def test_a_hit_that_does_not_prove_its_record_stays_as_it_is(sequences):
 
 def test_no_sequence_table_is_not_an_error(table):
     assert df.full_sequence("df-47-72-0", NEW[0], FULL[20:90], len(FULL)) == ""
+
+
+def test_two_rows_with_one_title_must_agree(tmp_path, monkeypatch):
+    """An old search may have meant the row before, and the title does not tell them apart."""
+    source = tmp_path / "twins"
+    source.mkdir()
+    (source / "datasets.tsv").write_text(
+        "file_id\tversion_id\tdataset\toriginal_filename\tuploaded\tstatus\tids_in_index\tcoverage\n"
+        "47\t58\tx\ta\t2023-05-20 20:11:26\tcurrent\t2\tcomplete\n")
+    (source / "df_index.tsv").write_text(
+        "df_id\tfile_id\tversion_id\trow\theader\tcurrent_df_id\n" + "".join(
+            f"df-47-58-{row}\t47\t58\t{row}\tSame name CA\t\n" for row in (0, 1)))
+    monkeypatch.setattr(Config, "MYCOMAP_DF_TABLE", tmp_path / "df.sqlite")
+    other = FULL[:100] + "TTTT" + FULL[104:]
+    for first, expected in ((other, ""), (FULL, FULL)):
+        (source / "current.fasta").write_text(
+            f">df-47-58-0 Same name CA\n{first}\n>df-47-58-1 Same name CA\n{FULL}\n")
+        (source / "versions").mkdir(exist_ok=True)
+        df.build_table(source, Config.MYCOMAP_DF_TABLE)
+        df.build_sequence_table(source, df.sequence_table_path())
+        for cached in (df._block, df._version, df._sequence_numbers, df._sequence_block):
+            cached.cache_clear()
+        assert df.full_sequence("df-47-58-1", "Same name CA", FULL[:70], len(FULL)) == expected

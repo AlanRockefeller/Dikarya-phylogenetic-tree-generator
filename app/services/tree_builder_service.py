@@ -485,12 +485,12 @@ def _tool_time_limit_hours(config: Config, tool: str) -> float:
     return configured_tool_time_limit_hours(config, tool)
 
 
-def _tool_timeout_seconds(config: Config, tool: str) -> int:
-    return configured_tool_timeout_seconds(config, tool)
+def _tool_timeout_seconds(config: Config, tool: str, used: float = 0) -> int:
+    return configured_tool_timeout_seconds(config, tool, used)
 
 
-def _tool_limits(config: Config, tool: str, threads: int) -> Dict[str, Any]:
-    return configured_tool_limits(config, tool, threads)
+def _tool_limits(config: Config, tool: str, threads: int, used: float = 0) -> Dict[str, Any]:
+    return configured_tool_limits(config, tool, threads, used)
 
 
 def _resolve_seed(params: TreeBuilderParams) -> int:
@@ -1241,12 +1241,14 @@ def _run_raxml(
             raise RuntimeError("The requested outgroup rooting requires Biopython.")
 
     network_problems: list[str] = []
+    network_seconds: list[float] = []
 
     def build_on_network(**kwargs) -> bool:
         return network_compute.raxml(
             sanitized_fasta, prefix, resolved, RAXML_BOOTSTRAP_METRICS, config=config,
             job_id=job_id, notice=_make_log_callback(job_id, "tree", "stdout"), log_file=log_file,
-            timeout=_tool_timeout_seconds(config, "RAxML"), **kwargs,
+            timeout=_tool_timeout_seconds(config, "RAxML", sum(network_seconds)),
+            spent=network_seconds, **kwargs,
         )
 
     # 5. Handle MOOSE
@@ -1317,7 +1319,7 @@ def _run_raxml(
             stdout_tee_path=log_file,
             on_stdout_line=_make_log_callback(job_id, "tree", "stdout"),
             on_stderr_line=_make_log_callback(job_id, "tree", "stderr"),
-            **_tool_limits(config, "RAxML", threads),
+            **_tool_limits(config, "RAxML", threads, sum(network_seconds)),
         )
 
         if exit_code != 0:
@@ -1327,7 +1329,8 @@ def _run_raxml(
             )
     else:
         returncode, stdout, stderr = run_command(
-            cmd, log_file=log_file, timeout=_tool_timeout_seconds(config, "RAxML")
+            cmd, log_file=log_file,
+            timeout=_tool_timeout_seconds(config, "RAxML", sum(network_seconds)),
         )
         if returncode != 0:
             raise RuntimeError(tool_failure_message("RAxML", returncode))
@@ -1538,12 +1541,13 @@ def _run_iqtree(
 
     from app.services import network_compute
 
+    network_seconds: list[float] = []
     if network_compute.iqtree(
         sanitized_fasta, prefix, model=_validate_iqtree_model(params.model),
         data_type=_detect_alignment_type(alignment_fasta), seed=seed, bootstrap=bootstrap,
         alrt=alrt, fast=fast, config=config, job_id=job_id,
         notice=_make_log_callback(job_id, "tree", "stdout"), log_file=log_file,
-        timeout=_tool_timeout_seconds(config, "IQ-TREE"),
+        timeout=_tool_timeout_seconds(config, "IQ-TREE"), spent=network_seconds,
     ):
         pass  # The files are where IQ-TREE would have put them.
     elif job_id:
@@ -1557,7 +1561,7 @@ def _run_iqtree(
             stdout_tee_path=log_file,  # as for RAxML-NG
             on_stdout_line=_make_log_callback(job_id, "tree", "stdout"),  # IQ-TREE writes progress to stdout
             on_stderr_line=_make_log_callback(job_id, "tree", "stderr"),
-            **_tool_limits(config, "IQ-TREE", threads),
+            **_tool_limits(config, "IQ-TREE", threads, sum(network_seconds)),
         )
 
         if exit_code != 0:
@@ -1566,7 +1570,8 @@ def _run_iqtree(
                     "IQ-TREE", exit_code, _tool_time_limit_hours(config, "IQ-TREE")))
     else:
         returncode, stdout, stderr = run_command(
-            cmd, log_file=log_file, timeout=_tool_timeout_seconds(config, "IQ-TREE")
+            cmd, log_file=log_file,
+            timeout=_tool_timeout_seconds(config, "IQ-TREE", sum(network_seconds)),
         )
 
         if returncode != 0:
@@ -1914,6 +1919,9 @@ def _run_mrbayes_modelfinder(
     timeout = max(1, min(_tool_timeout_seconds(config, "IQ-TREE"), MRBAYES_MODELFINDER_MAX_SECONDS,
                          _tool_timeout_seconds(config, "MrBayes") // 2))
     stats: Dict[str, Any] = {}
+    from app.services import network_compute
+
+    network_compute.wait_for_turn(config, _make_log_callback(job_id, "tree", "stdout"))
     started = time.monotonic()
     try:
         if job_id:
@@ -2410,13 +2418,16 @@ def _run_mrbayes(
         # the network leaves none, so it is never continued: it ends with a convergence warning.
         from app.services import network_compute
 
-        if not resume and network_compute.mrbayes(
+        network_seconds: list[float] = []
+        built = not resume and network_compute.mrbayes(
             sanitized_fasta, nexus_input, nst=nst, rates=rates, equal_frequencies=equal_freqs,
             seed=seed, generations=ngen, runs=nruns, chains=nchains, sample_every=samplefreq,
             burnin=float(burnin_value), stop_below=stopval if stop_early else None,
             config=config, job_id=job_id, notice=_make_log_callback(job_id, "tree", "stdout"),
-            log_file=log_file, timeout=remaining,
-        ):
+            log_file=log_file, timeout=remaining, spent=network_seconds,
+        )
+        remaining = max(1, int(remaining - sum(network_seconds)))
+        if built:
             exit_code, stdout = 0, ""
             stats = {}
         elif job_id:

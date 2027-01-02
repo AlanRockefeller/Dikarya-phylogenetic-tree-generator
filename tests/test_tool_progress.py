@@ -250,6 +250,9 @@ def test_a_reloaded_page_gets_the_status_and_messages(server):
     # The same key as the live line, so the page shows it once.
     live = [event.get("key", "") for event in server.sent if event["type"] == "overview"]
     assert live == ["", "tree:model"]
+    # A job that waited for MycoMap goes on with the same feed; a new run starts an empty one.
+    events.publish_job_running("abcd", resumed=True)
+    assert len(tool_progress.feed("abcd")) == 2
     events.publish_job_running("abcd")
     assert tool_progress.latest("abcd") == {} and tool_progress.feed("abcd") == []
 

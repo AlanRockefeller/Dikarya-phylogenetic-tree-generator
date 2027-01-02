@@ -17,6 +17,13 @@ from app.services.mycohome_client import NotDone, Result
 from app.workers import queue as queue_module
 
 
+@pytest.fixture(autouse=True)
+def switched_off(monkeypatch):
+    """Whatever this computer's own settings are."""
+    monkeypatch.setattr(Config, "MYCOHOME_TREES", "off")
+    monkeypatch.setattr(Config, "MYCOHOME_LANE", False)
+
+
 @pytest.fixture
 def config(tmp_path):
     values = {name: getattr(Config, name) for name in dir(Config) if name.isupper()}
@@ -143,7 +150,6 @@ def test_every_mafft_command_dikarya_builds_is_understood(tmp_path, config, netw
 def test_off_means_untouched(tmp_path, config, network):
     config.MYCOHOME_TREES = "off"
     assert not mafft(tmp_path, config)[0]
-    assert Config.MYCOHOME_TREES == "off" and not Config.MYCOHOME_LANE
     assert not network.calls and not (tmp_path / "workers").exists()
 
 
@@ -483,3 +489,107 @@ def test_a_whole_iqtree_step_without_running_iqtree(tmp_path, config, network):
             TreeBuilderParams(method="iqtree", model="GTR+G"), config, logging.getLogger("test"),
         )
     assert "name" in (tmp_path / "tree" / "tree_original.newick").read_text()
+
+
+# ---- what is left for this server
+
+
+def test_time_lost_on_the_network_comes_out_of_the_limit_here(tmp_path, config, network):
+    config.MAFFT_TIME_LIMIT_HOURS = 1
+    clock = SimpleNamespace(now=1000.0)
+    network.answers = [NotDone("lost", "gone")]
+    limits = {}
+
+    def run_here(cmd, **kwargs):
+        limits.update(kwargs)
+        return 1, "", ""
+
+    def lost_after_half_an_hour(self, *_args, **_kwargs):
+        clock.now += 1800
+        raise NotDone("lost", "gone")
+
+    with patch.object(network_compute.Network, "run", lost_after_half_an_hour), \
+            patch.object(network_compute.time, "monotonic", lambda: clock.now), \
+            patch.object(alignment_service, "run_command", run_here), \
+            pytest.raises(RuntimeError):
+        alignment_service.run_alignment(
+            big_fasta(tmp_path / "in.fasta"), tmp_path / "out.fasta",
+            AlignmentParams(method="mafft"), config, logging.getLogger("test"))
+    assert limits["timeout"] == 1800
+    assert subprocess_utils.configured_tool_limits(config, "MAFFT", 1, used=0)["timeout"] == 3600
+    assert subprocess_utils.configured_tool_limits(config, "MAFFT", 1, used=9999)["timeout"] == 1
+
+
+def test_a_step_that_is_always_done_here_takes_its_turn_too(tmp_path, config, monkeypatch):
+    network_compute.wait_for_turn(config)
+    assert network_compute._local_turn is None  # only the lane has turns
+    monkeypatch.setattr(network_compute, "_in_network_lane", lambda: True)
+    monkeypatch.setattr(network_compute, "RETRY_SECONDS", 0.01)
+    network_compute.wait_for_turn(config)
+    turn = network_compute._local_turn
+    network_compute.wait_for_turn(config)  # it has it already
+    assert network_compute._local_turn is turn is not None
+
+    network_compute._local_turn = None  # as if another process held it
+    lines = []
+    with patch.object(network_compute.time, "sleep", side_effect=lambda _s: turn.close()):
+        network_compute.wait_for_turn(config, lines.append)
+    assert lines == ["Waiting for a free computer..."] and network_compute._local_turn
+    network_compute._release_turn()
+
+
+@pytest.mark.parametrize("method, runner", [("muscle", "_run_muscle"), ("clustalo", "_run_clustalo")])
+def test_other_aligners_wait_for_their_turn(tmp_path, config, network, in_lane, monkeypatch, method,
+                                            runner):
+    def run(_source, target, *_args):
+        assert network_compute._local_turn is not None
+        target.write_text(">a\nA\n")
+
+    monkeypatch.setattr(alignment_service, runner, run)
+    alignment_service.run_alignment(
+        big_fasta(tmp_path / "in.fasta", count=3), tmp_path / "out.fasta",
+        AlignmentParams(method=method, fix_orientation=False), config, logging.getLogger("test"))
+
+
+# ---- the client
+
+
+def test_an_interrupted_download_does_not_wait_for_a_stalled_one(tmp_path):
+    """The job's time limit, raised while a file stands still."""
+    import socket
+    import threading
+    import time as clock
+
+    from app.services import mycohome_client
+
+    server = socket.create_server(("127.0.0.1", 0))
+    held = []
+
+    def serve():
+        while True:
+            try:
+                line, _ = server.accept()
+            except OSError:
+                return
+            line.recv(4096)
+            line.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nsome")
+            held.append(line)
+
+    threading.Thread(target=serve, daemon=True).start()
+    client = mycohome_client.Network(f"http://127.0.0.1:{server.getsockname()[1]}", tmp_path / "t")
+    client._authorization = "Bearer x"
+    job = {"attempts": [{"won": True, "number": 1, "node": "com", "run_ms": 1,
+                         "outputs": [{"name": "a.txt", "sha256": "0"}, {"name": "b.txt", "sha256": "0"}]}]}
+
+    class Pool(mycohome_client.ThreadPoolExecutor):
+        def map(self, *args, **kwargs):
+            super().map(*args, **kwargs)
+            while len(held) < 2:
+                clock.sleep(0.01)
+            raise JobTimeoutException("time")
+
+    began = clock.monotonic()
+    with patch.object(mycohome_client, "ThreadPoolExecutor", Pool), pytest.raises(JobTimeoutException):
+        client._fetch("job", job, tmp_path)
+    assert clock.monotonic() - began < 5 and not list(tmp_path.iterdir())
+    server.close()

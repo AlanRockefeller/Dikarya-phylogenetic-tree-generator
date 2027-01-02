@@ -1964,7 +1964,6 @@ def fetch_results(result_id, *, include_ncbi=True, include_local=True,
     """
     # Imported here: mycomap_service imports this module lazily as well.
     from app.services.mycomap_df_service import full_sequence
-    from app.services.mycomap_name_service import name_placeholder
     from app.services.mycomap_service import describe_ncbi_hit
 
     deadline = time.monotonic() + time_budget if time_budget is not None else None
@@ -2074,10 +2073,6 @@ def fetch_results(result_id, *, include_ncbi=True, include_local=True,
                 if curated_label:
                     name, taxon = curated_label, curated
                 curated_row = curated_rows.get(accession.upper().split(".")[0]) or {}
-                species = "" if curated else curated_row.get("scientificName")
-                named = name_placeholder(name, accession, species)
-                if named:
-                    name, taxon = named, species
                 curated_location = _location(curated_row)
                 # Alan 12/23/26 - A US or Canadian row whose "state" is no
                 # state or province ("The Adirondack Park") is left blank, so
@@ -2431,7 +2426,6 @@ def fetch_type_hits(result_id, *, existing_sequences=None,
     """
     from app.services import type_hit_selection as selection
     from app.services import type_specimen_service as type_specimens
-    from app.services.mycomap_name_service import name_placeholder
     from app.services.mycomap_service import describe_ncbi_hit
     from app.services.sequence_dedup_service import record_accession
 
@@ -2660,9 +2654,6 @@ def fetch_type_hits(result_id, *, existing_sequences=None,
             curated_label = apply_curated_genbank_name(name, item_id, curated)
             if curated_label:
                 name, taxon = curated_label, curated
-            named = None if curated else name_placeholder(name, item_id, def_info["sp"])
-            if named:
-                name, taxon = named, def_info["sp"]
             curated_location = _location(curated_rows.get(bare) or {})
             if curated_location and curated_location.casefold() not in name.casefold():
                 name = f"{name} {curated_location}"

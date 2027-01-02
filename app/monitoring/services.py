@@ -966,10 +966,12 @@ def get_active_jobs(max_queued=25):
     for queue_name in PHYLO_QUEUES:
         try:
             queue = Queue(queue_name, connection=conn)
-            if queue_name == QUEUE_NETWORK and not current_app.config.get("MYCOHOME_LANE"):
-                continue
             registry = StartedJobRegistry(name=queue_name, connection=conn)
             started_ids = registry.get_job_ids()
+            # Switched off, the lane still finishes the jobs it has.
+            if (queue_name == QUEUE_NETWORK and not current_app.config.get("MYCOHOME_LANE")
+                    and not started_ids and not queue.count):
+                continue
             queued_jobs = queue.get_jobs(0, max_queued)
             serving = [w.name for w in workers if queue_name in
                        {q.name for q in getattr(w, "queues", [])}]

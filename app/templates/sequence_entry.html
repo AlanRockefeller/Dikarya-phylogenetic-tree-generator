@@ -4542,9 +4542,18 @@
         if (result.status === 'error') throw expectedError(result.error || 'MycoMap BLAST failed');
 
         const added = addSequences(result.sequences);
-        const warnings = Array.isArray(result.warnings) ? result.warnings : [];
+        // The tree built from these hits names the search they came from.
+        lastMycomapBlastUrl = resultUrl;
+        const warnings = Array.isArray(result.warnings) ? [...result.warnings] : [];
+        const genbankPending = (result.pending_sources || []).includes('ncbi');
+        if (genbankPending) {
+            warnings.push('MycoMap has not finished its GenBank search yet, so those hits are not in the queue. ' +
+                'Run MycoMap BLAST again in a few minutes to add them.');
+        }
         return {
-            message: [`MycoMap BLAST complete! Added ${added} new sequences to queue.`, ...warnings].join(' '),
+            message: [genbankPending
+                ? `Added ${added} new sequences from MycoMap's own database to queue.`
+                : `MycoMap BLAST complete! Added ${added} new sequences to queue.`, ...warnings].join(' '),
             level: warnings.length ? 'warning' : 'success'
         };
     }

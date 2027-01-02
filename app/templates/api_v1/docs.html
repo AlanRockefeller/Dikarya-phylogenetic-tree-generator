@@ -351,9 +351,13 @@
                     when sending FASTA text in JSON &mdash; <code class="font-mono">"fasta"</code> is reserved for file-upload flows and is not supported on this endpoint.
                 </p>
                 <p class="text-xs text-gray-600 dark:text-gray-300 mb-2">
-                    Already aligned? Leave <code class="font-mono bg-gray-100 dark:bg-journal-dark text-journal-dark dark:text-journal-cream px-1 rounded">alignment_method</code> out,
-                    or send <code class="font-mono bg-gray-100 dark:bg-journal-dark text-journal-dark dark:text-journal-cream px-1 rounded">"none"</code>, and the sequences are used as they are.
-                    They must all be the same length, gaps included.
+                    Already aligned? Send <code class="font-mono bg-gray-100 dark:bg-journal-dark text-journal-dark dark:text-journal-cream px-1 rounded">"alignment_method": "none"</code>,
+                    and the sequences are not aligned again. They must all be the same length, gaps included.
+                    With <code class="font-mono bg-gray-100 dark:bg-journal-dark text-journal-dark dark:text-journal-cream px-1 rounded">alignment_method</code> left out, this is chosen for you
+                    only when at least one sequence has a gap.
+                    Trimming still applies: to keep every column, also send
+                    <code class="font-mono bg-gray-100 dark:bg-journal-dark text-journal-dark dark:text-journal-cream px-1 rounded">"trimming_method": "none"</code> and
+                    <code class="font-mono bg-gray-100 dark:bg-journal-dark text-journal-dark dark:text-journal-cream px-1 rounded">"trim_terminal_overhangs": false</code>.
                 </p>
                 <pre class="bg-gray-100 dark:bg-journal-dark text-journal-dark dark:text-journal-cream text-xs p-3 rounded overflow-x-auto"><code>TOKEN="dikarya_..."
 
