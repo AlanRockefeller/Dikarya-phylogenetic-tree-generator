@@ -51,6 +51,15 @@ def _isolate_ncbi_pacing():
 
 
 @pytest.fixture(autouse=True)
+def _mycohome_network_switched_off(monkeypatch):
+    """Whatever this computer's own settings are; tests that want the network turn it on."""
+    from app.config import Config
+
+    monkeypatch.setattr(Config, "MYCOHOME_TREES", "off")
+    monkeypatch.setattr(Config, "MYCOHOME_LANE", False)
+
+
+@pytest.fixture(autouse=True)
 def _no_mycomap_org_observation_lookup(monkeypatch):
     """The iNat tree flow asks MycoMap.org for an observation's sequences when
     iNaturalist has no DNA field; tests that want an answer patch it themselves.
@@ -214,6 +223,9 @@ def _no_mycomap_org_types_blast(monkeypatch):
     """
     from app.services import mycomap_org_service
 
+    monkeypatch.setattr(mycomap_org_service, "_real_start_types_search",
+                        mycomap_org_service.start_types_search, raising=False)
+    monkeypatch.setattr(mycomap_org_service, "start_types_search", lambda *args, **kwargs: None)
     monkeypatch.setattr(mycomap_org_service, "_real_fetch_type_hits",
                         mycomap_org_service.fetch_type_hits, raising=False)
     monkeypatch.setattr(
@@ -232,13 +244,13 @@ def _no_mycomap_curation_from_genbank_fetches():
 
     fetch_fasta_for_accessions() asks MycoMap.org for curated names; tests mock
     NCBI and would otherwise make that call for real. A test of the override
-    monkeypatches blast_service._mycomap_curated_names itself.
+    monkeypatches blast_service._mycomap_row_names itself.
     """
     from app.services import blast_service
 
-    original = blast_service._mycomap_curated_names
-    blast_service._mycomap_curated_names = lambda accessions: {}
+    original = blast_service._mycomap_row_names
+    blast_service._mycomap_row_names = lambda accessions: ({}, {})
     try:
         yield
     finally:
-        blast_service._mycomap_curated_names = original
+        blast_service._mycomap_row_names = original

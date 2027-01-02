@@ -1053,8 +1053,16 @@ def is_genbank_accession(text: str) -> bool:
     if not GENBANK_ACCESSION_RE.match(cleaned):
         return False
     parts = _large_scale_parts(cleaned)
-    if parts and parts[0] in _NON_INSDC_LARGE_SCALE_PREFIXES:
-        return False
+    if parts:
+        if parts[0] in _NON_INSDC_LARGE_SCALE_PREFIXES:
+            return False
+        # Alan 12/31/26 - One user's sample ids are "DM" and 12 hex digits, and
+        # some come out as four letters and ten digits ("DMbf1420634136"): NCBI
+        # refused every lookup they were in. No accession mixes cases like that;
+        # "Aynk01000855" is only a phone's capital letter.
+        letters = cleaned[:len(parts[0])]
+        if not (letters.isupper() or letters.islower() or letters.istitle()):
+            return False
     return True
 
 

@@ -272,13 +272,13 @@ def exchange_code_for_token(code: str) -> Dict[str, Any]:
     return tokens
 
 
-def _http_get_json(url: str, bearer: str) -> Dict[str, Any]:
+def _http_get_json(url: str, bearer: str, timeout: float = REQUEST_TIMEOUT) -> Dict[str, Any]:
     req = urllib.request.Request(url, method='GET')
     req.add_header('Authorization', f'Bearer {bearer}')
     req.add_header('Accept', 'application/json')
     req.add_header('User-Agent', USER_AGENT)
     try:
-        with diagnostic_urlopen(req, timeout=REQUEST_TIMEOUT) as resp:
+        with diagnostic_urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode('utf-8'))
     except urllib.error.HTTPError as e:
         _log_upstream_error('GET', url, e)
@@ -288,19 +288,19 @@ def _http_get_json(url: str, bearer: str) -> Dict[str, Any]:
         raise InatAuthError("iNaturalist could not be reached.")
 
 
-def mint_api_jwt(access_token: str) -> str:
+def mint_api_jwt(access_token: str, timeout: float = REQUEST_TIMEOUT) -> str:
     """Trade an OAuth access token for a short-lived API JWT via
     /users/api_token. Raises InatAuthError (HTTP 401 when the grant was
     revoked)."""
-    payload = _http_get_json(INAT_JWT_URL, bearer=access_token)
+    payload = _http_get_json(INAT_JWT_URL, bearer=access_token, timeout=timeout)
     new_jwt = payload.get('api_token') or payload.get('access_token')
     if not new_jwt:
         raise InatAuthError("iNaturalist did not return an API token.")
     return new_jwt
 
 
-def get_api_jwt() -> str:
-    """Return a fresh iNaturalist API JWT, refreshing if needed.
+def get_api_jwt(deadline: Optional[float] = None) -> str:
+    """Return a fresh iNaturalist API JWT, refreshing if needed, by ``deadline`` (monotonic).
 
     The /users/api_token endpoint accepts a Bearer OAuth access token and
     returns a short-lived JWT that must be used for write operations on
@@ -317,7 +317,10 @@ def get_api_jwt() -> str:
     created = tokens.get('jwt_created_at') or 0
     if jwt and (time.time() - created) < JWT_TTL_SECONDS:
         return jwt
-    new_jwt = mint_api_jwt(access_token)
+    left = REQUEST_TIMEOUT if deadline is None else deadline - time.monotonic()
+    if left <= 0:
+        raise InatAuthError("iNaturalist did not answer in time.")
+    new_jwt = mint_api_jwt(access_token, timeout=min(REQUEST_TIMEOUT, left))
     tokens['jwt'] = new_jwt
     tokens['jwt_created_at'] = int(time.time())
     save_tokens(tokens)

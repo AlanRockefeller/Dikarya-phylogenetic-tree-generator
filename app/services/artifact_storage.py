@@ -14,6 +14,8 @@ compression leaves a readable plain file plus a redundant `.gz`, never a
 half-written archive.
 """
 
+import contextlib
+import fcntl
 import gzip
 import io
 import logging
@@ -186,6 +188,19 @@ def compress_artifact(
         except OSError:
             pass
         return None
+
+
+@contextlib.contextmanager
+def job_files_lock(job_dir: PathLike):
+    """Held while finished files take the place of a job's own, by a recompute or by
+    scripts/dikarya_reclaim_job_space.py, so neither deletes what the other just put there.
+    The lock is on the directory itself and ends with the process that holds it."""
+    directory = os.open(job_dir, os.O_RDONLY)
+    try:
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(directory)
 
 
 def discard_gzipped_form(path: PathLike) -> int:

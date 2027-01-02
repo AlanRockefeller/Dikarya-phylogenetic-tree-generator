@@ -42,17 +42,32 @@
             <input type="text" readonly value="{{ new_secret }}"
                    id="new-token-secret"
                    class="flex-1 px-3 py-2 font-mono text-sm rounded-lg border border-gray-300 dark:border-journal-dark bg-white dark:bg-journal-dark text-journal-dark dark:text-gray-100 select-all">
-            <button type="button" onclick="copyNewToken()"
+            <button type="button" onclick="copyNewToken(this)"
                     class="bg-journal-gold hover:bg-journal-gold-light text-journal-dark px-4 py-2 rounded-lg font-semibold text-sm flex items-center">
                 <i class="fas fa-copy mr-2"></i>Copy
             </button>
         </div>
+        <p id="new-token-copy-note" role="status" class="hidden mt-2 text-sm font-semibold text-red-700 dark:text-red-300">
+            Your browser did not allow copying. The token above is selected: copy it by hand before you leave this page.
+        </p>
         <script>
-            function copyNewToken() {
+            // Alan 12/31/26 - The browser can refuse, and this token is shown only once,
+            // so say "Copied" only when it was.
+            async function copyNewToken(button) {
                 const el = document.getElementById('new-token-secret');
+                el.focus();
                 el.select();
-                navigator.clipboard.writeText(el.value);
-                event.target.closest('button').innerHTML = '<i class="fas fa-check mr-2"></i>Copied';
+                let copied = false;
+                try {
+                    await navigator.clipboard.writeText(el.value);
+                    copied = true;
+                } catch (_) {
+                    try { copied = document.execCommand('copy'); } catch (_) { /* stays false */ }
+                }
+                button.innerHTML = copied
+                    ? '<i class="fas fa-check mr-2"></i>Copied'
+                    : '<i class="fas fa-triangle-exclamation mr-2"></i>Not copied';
+                document.getElementById('new-token-copy-note').classList.toggle('hidden', copied);
             }
         </script>
     </div>

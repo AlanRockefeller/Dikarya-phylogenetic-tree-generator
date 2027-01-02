@@ -1349,10 +1349,10 @@ def summarize_tree(
     of the summary itself because a 2000-tip roster would swamp the prompt; the
     caller uses them to line the alignment up with the tree.
     """
-    from Bio import Phylo
+    from app.services.tree_io import read_newick
 
     with open_artifact(newick_path, "rt") as handle:
-        tree = Phylo.read(handle, "newick")
+        tree = read_newick(handle)
 
     terminals = tree.get_terminals()
     internals = tree.get_nonterminals()

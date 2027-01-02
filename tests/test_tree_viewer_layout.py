@@ -72,6 +72,14 @@ EVERYTHING = dict(
     trimming_method="trimal_gappy",
     trimming_details={"report_file": "alignment/alignment_trimmed_report.html"},
     import_filter_details={
+        "similar_hits": {
+            "total_hits": 1000, "kept_hits": 100, "min_identity": 99.0,
+            "search_url": "https://mycomap.org/mycoblast/1",
+            "groups": [
+                {"name": "Collybia nuda", "identity": 100.0, "kept": 15, "total": 350, "query_group": True},
+                {"name": "Collybia irina", "identity": 93.9, "kept": 4, "total": 20, "query_group": False},
+            ],
+        },
         "duplicates": {
             "removed_count": 2,
             "removed_records": [{"name": "a", "duplicate_of": "b"}],
@@ -215,13 +223,17 @@ class TreeViewerLayoutTests(unittest.TestCase):
         self.assertNotIn("btn-claude-review", self.minimal_ids)
 
     def test_title_actions_hide_with_the_desktop_controls_on_touch(self):
+        # Share and Analyze stay in the header on a phone; the rest wait for
+        # "Show all advanced controls".
         css = CSS.read_text(encoding="utf-8")
         coarse = css.split("@media (pointer: coarse) {", 1)[1]
-        self.assertRegex(coarse, r"#tree-title-actions\s*\{\s*display:\s*none;")
+        self.assertRegex(coarse, r"#tree-title-actions\s*\{\s*display:\s*flex;")
         self.assertRegex(
             coarse,
-            r"body\.mobile-show-desktop-controls #tree-title-actions\s*\{\s*display:\s*flex;",
+            r"body:not\(\.mobile-show-desktop-controls\) #tree-title-actions > "
+            r":not\(#btn-claude-review\):not\(#btn-comment-image\)\s*\{\s*display:\s*none;",
         )
+        self.assertIn("tree-title-actions", self.minimal_ids["btn-comment-image"].ancestors)
 
     def test_rooting_notice_is_a_chip_under_the_title(self):
         chip = self.full_ids["notice-rooting"]

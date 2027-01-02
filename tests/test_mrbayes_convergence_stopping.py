@@ -1,7 +1,7 @@
 """Regression coverage for MrBayes convergence-based early stopping.
 
 The 50,000-generation default was demonstrated inadequate on a real Dikarya
-analysis (min ESS ~10, max PSRF ~1.10). New jobs now run up to 1,000,000
+analysis (min ESS ~10, max PSRF ~1.10). New jobs now run up to 20,000,000
 generations and let MrBayes stop as soon as its independent runs agree on split
 frequencies -- without that stop rule being mistaken for "this analysis
 converged", and without rewriting what older jobs ran.
@@ -35,9 +35,9 @@ def _undecorated(fn):
         fn = fn.__wrapped__
     return fn
 
-def test_new_mrbayes_jobs_default_to_one_million_max_generations():
-    assert Config.DEFAULT_MCMC_GENERATIONS == 1_000_000
-    assert TreeBuilderParams(method="mrbayes").mcmc_generations == 1_000_000
+def test_new_mrbayes_jobs_default_to_twenty_million_max_generations():
+    assert Config.DEFAULT_MCMC_GENERATIONS == 20_000_000
+    assert TreeBuilderParams(method="mrbayes").mcmc_generations == 20_000_000
 
 
 def test_new_mrbayes_jobs_default_to_convergence_based_early_stopping():
@@ -121,6 +121,17 @@ def test_stop_rule_emitted_with_two_runs(tmp_path):
     assert metadata["mcmc_stop_early_requested"] is True
     assert metadata["mcmc_stopval"] == 0.01
     assert metadata["mcmc_max_generations"] == 1_000_000
+
+
+def test_default_ceiling_samples_an_early_stop_as_densely_as_the_old_one(tmp_path):
+    # A small tree stops near 400,000 generations whatever the ceiling is; a
+    # sampling interval sized from 20M would leave it under the ESS threshold.
+    default = _mcmc_line(_run_mrbayes(tmp_path / "a", mcmc_generations=20_000_000)[0])
+    old = _mcmc_line(_run_mrbayes(tmp_path / "b", mcmc_generations=1_000_000)[0])
+
+    for option in ("samplefreq=500 ", "printfreq=10000 ", "checkfreq=1000 "):
+        assert option in default
+        assert option in old
 
 
 def test_thread_budget_is_set_before_the_seed(tmp_path):
@@ -234,7 +245,7 @@ def test_web_submission_defaults_mcmc_stop_early_on():
     params = _submit({"input_type": "sequence", "tree_method": "mrbayes"})
 
     assert params["mcmc_stop_early"] is True
-    assert params["mcmc_generations"] == 1_000_000
+    assert params["mcmc_generations"] == 20_000_000
     assert params["mcmc_nruns"] == 2
     assert params["mcmc_nchains"] == 4
 
@@ -285,7 +296,7 @@ def test_api_v1_defaults_and_propagates_mcmc_stop_early():
         "tree_method": "mrbayes",
     })
     assert captured["mcmc_stop_early"] is True
-    assert captured["mcmc_generations"] == 1_000_000
+    assert captured["mcmc_generations"] == 20_000_000
 
     captured, _ = _submit_v1({
         "input_type": "pasted_sequence",
@@ -363,6 +374,18 @@ def test_recompute_of_a_legacy_job_does_not_invent_early_stopping():
     assert params.mcmc_stop_early is False
     # An explicitly stored generation count survives untouched.
     assert params.mcmc_generations == 50000
+
+
+def test_recompute_without_a_stop_rule_never_defaults_to_the_full_ceiling():
+    from app.services.tree_edit_service import build_recompute_job_params
+
+    def generations(**stored):
+        stored = {"tree_method": "mrbayes", **stored}
+        return build_recompute_job_params(stored).tree_builder_params.mcmc_generations
+
+    assert generations() == Config.DEFAULT_MCMC_GENERATIONS_FIXED_RUN
+    assert generations(mcmc_stop_early=True, mcmc_nruns=1) == Config.DEFAULT_MCMC_GENERATIONS_FIXED_RUN
+    assert generations(mcmc_stop_early=True, mcmc_nruns=2) == Config.DEFAULT_MCMC_GENERATIONS
 
 
 def test_job_params_endpoint_reports_legacy_mrbayes_jobs_as_not_stopping_early(tmp_path):

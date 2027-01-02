@@ -120,6 +120,18 @@ def prealigned_input_error(params):
     return found[0] if found else None
 
 
+def is_alignment(text) -> bool:
+    """True for FASTA that is already aligned: 2+ records of one length, with gaps.
+
+    Equal length alone does not count: reads of one amplicon are often all the
+    same length, and those still have to be aligned.
+    """
+    from app.services.fasta_utils import parse_fasta_records
+    sequences = [sequence for _header, sequence in parse_fasta_records(text or "")]
+    return (len(sequences) > 1 and len({len(sequence) for sequence in sequences}) == 1
+            and any("-" in sequence for sequence in sequences))
+
+
 def submitted_tree_count_error(params, submitted_count=None):
     """Validate known, prepared FASTA counts; leave future imports to the worker.
 
@@ -455,13 +467,18 @@ def quick_tree_length_error(data, sequence_text,
 # and every run with a ceiling below its tier ended unconverged (3twe, 27 seqs
 # at 100k; tr9b, 133 seqs, and inn2, 106 seqs, at 1M). Above 150 sequences one
 # of three runs (95vb, 204 seqs) had not converged after 20 million.
+# Alan 12/31/26 - Recounted on 35 jobs after the default ceiling rose to 20M.
+# Generations the converged runs needed:
+#   <= 55 sequences  0.4-1.05 million, but 9.2 million for one of 34 sequences
+#                    (inkv), and rt1q (26) had not converged at 1M
+#   56+ sequences    0.85-15.5 million (15 of 16 with a 20M ceiling converged)
+# One of the four runs above 150 sequences (95vb) had not converged after 20M.
 # Each tier is (largest sequence count, recommended ceiling, what past runs of
 # that size needed). sequence_entry.html mirrors this table as
 # MB_GENERATION_GUIDE; tests/test_mrbayes_submission_warnings.py keeps them equal.
 MRBAYES_GENERATION_GUIDE = (
-    (40, 1_000_000, "0.4 to 0.9 million"),
-    (55, 5_000_000, "3 to 4 million"),
-    (None, 20_000_000, "5 to 15 million"),
+    (55, 10_000_000, "0.4 to 9 million"),
+    (None, 20_000_000, "0.9 to 15.5 million"),
 )
 MRBAYES_LARGE_SEQUENCE_COUNT = 150
 
@@ -501,14 +518,14 @@ def mrbayes_submission_warnings(sequence_count, generations, nruns=2, stop_early
         warnings.append(
             f"MrBayes is set to {generations:,} generations for {count} sequences. "
             f"Past Dikarya runs of this size needed about {typical} generations to "
-            f"converge, and shorter runs ended unconverged. Consider "
+            f"converge, so this one may end unconverged. Consider "
             + (f"a maximum of at least {recommended:,}. It stops early once the runs "
                "agree, so a higher maximum costs nothing when it is not needed."
                if ceiling else f"at least {recommended:,}.")
         )
     if count > MRBAYES_LARGE_SEQUENCE_COUNT:
         warnings.append(
-            f"MrBayes with {count} sequences can take many hours, and one of three "
+            f"MrBayes with {count} sequences can take many hours, and one of four "
             "past Dikarya runs this large had not converged after 20 million "
             "generations. RAxML-NG or IQ-TREE give a supported tree for this many "
             "sequences much faster."

@@ -81,6 +81,8 @@ document.addEventListener('DOMContentLoaded', async () => {
     // previous one. Without this, an earlier timed message (e.g. "...completed.")
     // hides a later sticky message when its old timeout fires.
     let statusHideTimer = null;
+    // Alan 12/26/26 - Touch devices show the status in the one-line strip under the mobile toolbar.
+    const isTouchViewer = () => Boolean(window.matchMedia?.('(pointer: coarse)')?.matches);
     function showStatus(msg, type, timeout = 0) {
         if (!statusMsg) return;
         if (statusHideTimer) { clearTimeout(statusHideTimer); statusHideTimer = null; }
@@ -97,7 +99,15 @@ document.addEventListener('DOMContentLoaded', async () => {
         // opaque now that the message floats over the tree instead of sitting on a card.
         statusMsg.dataset.statusType = colorMap[type] ? type : 'info';
         statusMsg.textContent = msg;
-        statusMsg.classList.remove('hidden');
+        statusMsg.classList.remove('hidden', 'is-truncated', 'is-expanded');
+        // Alan 12/26/26 - On a phone a long message covered the tree. It is now cut to one line
+        // in the strip (see tree_viewer.css) and a tap opens it. Errors open in full, because
+        // they time out and must be readable without a tap.
+        statusMsg.classList.toggle('is-timed', timeout > 0);
+        if (isTouchViewer()) {
+            if (type === 'danger') statusMsg.classList.add('is-expanded');
+            else if (statusMsg.scrollWidth > statusMsg.clientWidth) statusMsg.classList.add('is-truncated');
+        }
         if (timeout > 0) statusHideTimer = setTimeout(() => statusMsg.classList.add('hidden'), timeout);
     }
 
@@ -105,6 +115,12 @@ document.addEventListener('DOMContentLoaded', async () => {
     // dismisses it; otherwise a sticky message would cover those tips until the next one.
     statusMsg?.addEventListener('click', () => {
         if (statusHideTimer) { clearTimeout(statusHideTimer); statusHideTimer = null; }
+        // Alan 12/26/26 - First tap on a cut-off message opens it; the next one dismisses it.
+        if (statusMsg.classList.contains('is-truncated')) {
+            statusMsg.classList.remove('is-truncated');
+            statusMsg.classList.add('is-expanded');
+            return;
+        }
         statusMsg.classList.add('hidden');
     });
 
@@ -3173,15 +3189,27 @@ document.addEventListener('DOMContentLoaded', async () => {
         return info.warnings.filter(Boolean).map(String).join(' ');
     }
 
+    // Alan 12/26/26 - The Auto root prompt, worded for the controls this visitor has. Empty in
+    // view-only mode: someone following a shared link cannot set a sequence of interest.
+    // VIEW_ONLY uses the same owner test as the server's edit check (check_job_access).
+    function sequenceOfInterestPrompt() {
+        if (window.VIEW_ONLY) return '';
+        if (isTouchViewer()) {
+            return "Auto root needs your sequence of interest. Tap Select, tap the sequence, "
+                + "then open More and tap \"Set Sequence of Interest\".";
+        }
+        return "Auto root needs to know which sequence you care about. "
+            + "Click the sequence of interest, then press \"Set Sequence of Interest\".";
+    }
+
     function rootingFinalStatus(mode, result) {
         needsSequenceOfInterest = !!(result && result.needs_sequence_of_interest);
         const info = (result && result.rooting_info) || {};
         if (needsSequenceOfInterest) {
-            return {
-                msg: "Click the sequence you care about, then press \"Set Sequence of Interest\"; Auto root will then choose a useful display root from the other high-quality hits.",
-                type: "warning",
-                timeout: 0
-            };
+            // Alan 12/30/26 - Both places that raise this prompt go through
+            // sequenceOfInterestPrompt(), so nobody without edit access is ever shown it.
+            const soiPrompt = sequenceOfInterestPrompt();
+            return soiPrompt ? { msg: soiPrompt, type: "warning", timeout: 0 } : null;
         }
         if (info.chosen_by === 'midpoint_fallback') {
             return { msg: `Auto root fell back to midpoint (${info.reason || 'no_acceptable_candidates'}).`, type: "warning", timeout: 6000 };
@@ -3286,6 +3314,8 @@ document.addEventListener('DOMContentLoaded', async () => {
             },
             // Alan 8/24/26 - A collapse/expand is a viewer-only change, so it never touches the
             // server; it only claims the single Undo slot and reports what it folded.
+            // Alan 12/31/26 - One "+ N identical" group was opened; refresh the counts.
+            onFoldChange: () => updateButtons(),
             onCollapseChange: (change) => {
                 updateButtons();
                 if (!change || !change.count) return;
@@ -3333,6 +3363,9 @@ document.addEventListener('DOMContentLoaded', async () => {
             supportCollapseThreshold: null,
             // Alan 10/20/26 - Long-branch breaks ship checked; honour the box if a cached page differs.
             breakLongBranches: getEl('cb-break-long-branches') ? getEl('cb-break-long-branches').checked : true,
+            // Alan 12/31/26 - Fold identical tips starts off; it folds a tip only with its namesakes.
+            foldIdentical: false,
+            speciesNameOf: extractSpeciesName,
             layout: 'linear',
             alignTips: false,
             // grab initial DOM values
@@ -3471,11 +3504,9 @@ document.addEventListener('DOMContentLoaded', async () => {
                 const loadedMode = (loadedTreeState.root_mode || '').toLowerCase();
                 const loadedInfo = loadedTreeState.rooting_info || {};
                 if (needsSequenceOfInterest && loadedMode === 'auto') {
-                    showStatus(
-                        "Auto root needs to know which sequence you care about. " +
-                        "Click the sequence of interest, then press \"Set Sequence of Interest\".",
-                        "warning"
-                    );
+                    // Alan 12/26/26 - Only prompt people who can act on it, not view-only visitors.
+                    const soiPrompt = sequenceOfInterestPrompt();
+                    if (soiPrompt) showStatus(soiPrompt, "warning");
                 // Alan 5/31/26 - On initial page load (not post-action reloads), tell the user
                 // which sequence auto root chose as the outgroup when the tree opens already auto-rooted.
                 } else if (!opts.fromAction && loadedMode === 'auto' && (loadedInfo.chosen_by === 'auto' || loadedInfo.chosen_by === 'most_divergent_hit') && loadedInfo.chosen_root_target) {
@@ -3851,6 +3882,13 @@ document.addEventListener('DOMContentLoaded', async () => {
         const showSupport = getEl('cb-show-support');
         const mobileShowSupport = getEl('mobile-show-support');
         if (showSupport && mobileShowSupport) mobileShowSupport.checked = showSupport.checked;
+        // Alan 12/26/26 - The sheet had no Set Sequence of Interest, so phones could not answer
+        // the Auto root prompt. It shows and enables exactly when the toolbar button does.
+        const mobileSetSoi = getEl('btn-mobile-set-soi');
+        if (mobileSetSoi && btnSetSoi) {
+            mobileSetSoi.classList.toggle('hidden', btnSetSoi.classList.contains('hidden'));
+            mobileSetSoi.disabled = btnSetSoi.disabled;
+        }
         document.querySelectorAll('[data-mobile-value-for]').forEach((output) => {
             // A number input (font sizes) or a text readout (tip label gap).
             const source = getEl(output.dataset.mobileValueFor);
@@ -5004,6 +5042,18 @@ document.addEventListener('DOMContentLoaded', async () => {
             rerenderForCollapse();
         });
 
+        // Alan 12/31/26 - Fold identical tips. Display only, like Collapse; not saved.
+        getEl('btn-fold-identical')?.addEventListener('click', () => {
+            if (!viewer) return;
+            const on = !viewer.options.foldIdentical;
+            const count = viewer.getFoldableTipCount();
+            viewer.setFoldIdentical(on);
+            updateButtons();
+            showStatus(on
+                ? `Folded ${count} identical sequence${count === 1 ? '' : 's'}. Click a "+ N identical" label to open one group.`
+                : 'Showing every sequence again.', "info", 4000);
+        });
+
         // SVG Save
         getEl('btn-save-svg')?.addEventListener('click', (e) => {
             e.preventDefault();
@@ -5275,6 +5325,33 @@ document.addEventListener('DOMContentLoaded', async () => {
             }
         });
 
+        // Alan 12/31/26 - Rebuild with every hit a deep search left out (common_species_service).
+        const btnRebuildSimilar = getEl('btn-rebuild-with-similar-hits');
+        if (btnRebuildSimilar) btnRebuildSimilar.addEventListener('click', async () => {
+            if (!confirm(
+                `Start a new job with all ${btnRebuildSimilar.dataset.total} hits?\n\n` +
+                "A tree this large takes much longer to build. This tree is left unchanged."
+            )) return;
+            btnRebuildSimilar.disabled = true;
+            try {
+                const csrf = document.querySelector('meta[name="csrf-token"]')?.getAttribute('content');
+                const headers = { 'Content-Type': 'application/json' };
+                if (csrf) headers['X-CSRFToken'] = csrf;
+                const resp = await fetch(`/api/job/${JOB_ID}/rebuild-with-similar-hits`, {
+                    method: 'POST',
+                    credentials: 'same-origin',
+                    headers
+                });
+                const data = await resp.json().catch(() => ({}));
+                if (!resp.ok) throw new Error(data.error || "Could not start the rebuild.");
+                showStatus(`Queued a new tree with ${data.restored_count} more sequences. Opening it now...`, "success", 0);
+                setTimeout(() => { window.location.href = data.status_url || `/job/${data.job_id}`; }, 1200);
+            } catch (error) {
+                showStatus(error.message || "Could not start the rebuild.", "danger", 5000);
+                btnRebuildSimilar.disabled = false;
+            }
+        });
+
         // Alan 5/13/26 - Open the full-screen Alignment Viewer for selected/visible tree tips.
         if (btnAlignmentViewer) btnAlignmentViewer.addEventListener('click', () => {
             if (!viewer || typeof viewer.getVisibleTipOrder !== 'function') {
@@ -5495,12 +5572,30 @@ document.addEventListener('DOMContentLoaded', async () => {
         // removeRerootCapture is now top-level
     }
 
+    // Alan 12/31/26 - Fold identical is available only when the tree has identical tips. In
+    // view-only mode too: it changes nothing but this browser's drawing.
+    function updateFoldButton() {
+        const btnFold = getEl('btn-fold-identical');
+        if (btnFold) {
+            const foldable = viewer ? viewer.getFoldableTipCount() : 0;
+            const folded = Boolean(viewer?.options?.foldIdentical);
+            btnFold.disabled = foldable === 0;
+            btnFold.setAttribute('aria-pressed', folded ? 'true' : 'false');
+            btnFold.title = foldable === 0
+                ? 'No two sequences of the same species are identical in this tree'
+                : folded ? 'Show every sequence again'
+                    : `Show one row for each set of identical sequences of a species, hiding ${foldable}. Display only; the tree and downloads are unchanged.`;
+        }
+    }
+
     function updateButtons() {
         // Alan 8/24/26 - Refreshed before the viewer guard and before every early
         // return below, so the Undo button is correct in view-only mode, while an
         // action is in flight, and before a tree has finished loading.
         updateUndoButton();
         if (!viewer) return;
+        // Alan 12/31/26 - Before the view-only return below, for the same reason.
+        updateFoldButton();
         if (annotationMembershipPicker) {
             annotationMembershipPicker.confirmSelectedGroup = false;
             updateAnnotationMembershipPicker();
@@ -5642,6 +5737,8 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     // Alan 5/9/26 - Keep sequence metric sliders and labels synced to the loaded tree.
     function syncSequenceFilterUI(stats) {
+        // Alan 1/2/27 - Hiding tips can leave none, or some again, to fold.
+        updateFoldButton();
         const sliderConfig = [
             // Alan 12/10/26 - Coverage sliders now show their minimum directly (0 = no filter,
             // drag right to require more coverage), as BLAST users read coverage; the old inverted

@@ -657,10 +657,9 @@ def type_labeled_tree_text(job_dir: Path, newick_path: Path, fmt: str = "newick"
     tree_io renderer as the plain NEXUS download. Nothing is written back to
     the job directory.
     """
-    from Bio import Phylo
-
     from app.services.tree_io import (
         job_tree_is_rooted,
+        read_newick,
         read_tree_state_readonly,
         relabel_newick_text,
         tree_to_nexus_text,
@@ -676,7 +675,7 @@ def type_labeled_tree_text(job_dir: Path, newick_path: Path, fmt: str = "newick"
             if labelled is None:
                 logger.warning("event=type_specimens.relabel_unmatched path=%s", newick_path)
             return labelled if labelled != original else None
-        tree = Phylo.read(str(newick_path), "newick")
+        tree = read_newick(newick_path)
         if not label_tree_with_type_status(tree, job_types):
             return None
         # Same [&R]/[&U] rule as the plain NEXUS download: the viewer's state

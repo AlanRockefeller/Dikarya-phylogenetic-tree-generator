@@ -235,6 +235,21 @@ def _current_context():
     return context
 
 
+def in_current_log_context(fn):
+    """``fn`` for another thread, logging under this thread's request, user and job."""
+    context = {key: value for key, value in _current_context().items()
+               if value not in (None, "", _UNSET)}
+
+    @functools.wraps(fn)
+    def wrapped(*args, **kwargs):
+        token = _BACKGROUND.set(context)
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            _BACKGROUND.reset(token)
+    return wrapped
+
+
 def install_record_factory():
     global _FACTORY_INSTALLED
     if _FACTORY_INSTALLED:
@@ -288,6 +303,18 @@ class ContextFormatter(logging.Formatter):
         suffix = "[" + " ".join(f"{key}={value}" for key, value in useful) + "]"
         first, separator, rest = base.partition("\n")
         return f"{first} {suffix}{separator}{rest}"
+
+
+_KEY_DETAILS_RE = re.compile(r",? ?\b(?:api_)?key_(?:source|env|len|sha256)=\S*")
+
+
+def without_key_details(text: str) -> str:
+    """``text`` without what a log line says about an API key (setting, length, hash).
+
+    That helps the site owner in worker.log. A job's own log can be opened by
+    anyone who has the job's link, so it must not be there.
+    """
+    return _KEY_DETAILS_RE.sub("", text)
 
 
 class JobContextFilter(logging.Filter):

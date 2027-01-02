@@ -12,7 +12,7 @@ wrong elapsed time for the step.
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from app.workers import events
 
@@ -24,6 +24,9 @@ class _FakeRedis:
         self.published = []
         self.fail = fail
         self._lock = threading.Lock()
+
+    def pipeline(self, transaction=True):
+        return MagicMock()  # keeps the feed for a reloaded page
 
     def publish(self, channel, message):
         if self.fail:

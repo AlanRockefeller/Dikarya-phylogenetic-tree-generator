@@ -28,8 +28,16 @@ A third Biopython default is corrected here for the same reason as the first:
    keeps the distinction by omitting the ``:length`` token entirely for such a
    clade, which is what Newick uses to mean "unspecified".
 
-`write_tree_file` is the entry point for both formats; it is re-exported from
-``tree_edit_service`` under the name the rest of the codebase already uses.
+And one in its parser:
+
+4. ``Phylo.read()`` drops the apostrophe a quoted tip name starts with, so
+   ``'Cudoniella2' PNW03`` was read, edited and saved as ``Cudoniella2' PNW03``
+   and no longer matched the page, the alignment or the FASTA. `read_newick`
+   puts it back.
+
+`write_tree_file` is the entry point for writing both formats; it is re-exported
+from ``tree_edit_service`` under the name the rest of the codebase already uses.
+`read_newick` is the one for reading a Newick file.
 """
 
 import logging
@@ -389,6 +397,53 @@ def _unquote_newick_label(token: str) -> str:
     return token
 
 
+def read_newick(source):
+    """``Phylo.read(source, "newick")`` with the tip names the text really holds.
+
+    ``source`` is a path or an open text handle, and errors are Biopython's own.
+
+    Alan 12/31/26 - Every Newick file must be read through here. A quote inside
+    a quoted name is doubled, so ``'Cudoniella2' PNW03`` is written
+    ``'''Cudoniella2'' PNW03'``. Biopython reads that as a run of quoted pieces,
+    of which the first is empty, and the next piece then *replaces* the still
+    empty name instead of extending it: the leading apostrophe was lost, the
+    server knew the tip by another name than the page did, and every edit of it
+    was refused.
+    """
+    if hasattr(source, "read"):
+        text = source.read()
+    else:
+        with open(source, encoding="utf-8") as handle:
+            text = handle.read()
+    tree = Phylo.read(StringIO(text), "newick")
+    if "'''" in text:
+        _restore_leading_apostrophes(tree, text)
+    return tree
+
+
+def _tips_in_order(tree) -> list:
+    """``tree.get_terminals()`` without its recursion, which a deep ladder exceeds."""
+    tips, waiting = [], [tree.root]
+    while waiting:
+        clade = waiting.pop()
+        if clade.clades:
+            waiting.extend(reversed(clade.clades))
+        else:
+            tips.append(clade)
+    return tips
+
+
+def _restore_leading_apostrophes(tree, text: str) -> None:
+    terminals = _tips_in_order(tree)
+    spans = _newick_tip_label_spans(text)
+    if len(spans) != len(terminals):
+        return
+    for (start, end), tip in zip(spans, terminals):
+        written = _unquote_newick_label(text[start:end])
+        if written.startswith("'") and written.lstrip("'") == (tip.name or ""):
+            tip.name = written
+
+
 def relabel_newick_text(text: str, relabel) -> Optional[str]:
     """Rename tips in a Newick string without re-serializing anything else.
 
@@ -402,7 +457,7 @@ def relabel_newick_text(text: str, relabel) -> Optional[str]:
     if not HAS_BIOPYTHON:
         return None
     try:
-        tree = Phylo.read(StringIO(text), "newick")
+        tree = read_newick(StringIO(text))
     except Exception as exc:
         logger.warning("Cannot parse Newick for relabelling: %s", exc)
         return None
@@ -437,7 +492,7 @@ def expand_newick_tips(text: str, expansions: dict) -> Optional[str]:
     if not HAS_BIOPYTHON:
         return None
     try:
-        tree = Phylo.read(StringIO(text), "newick")
+        tree = read_newick(StringIO(text))
     except Exception as exc:
         logger.warning("Cannot parse Newick to add identical tips: %s", exc)
         return None
@@ -840,7 +895,7 @@ def newick_file_to_nexus_text(newick_path, comment: Optional[str] = None,
     if not HAS_BIOPYTHON:
         return None
     try:
-        tree = Phylo.read(str(newick_path), "newick")
+        tree = read_newick(newick_path)
         if callable(rooted):
             rooted = rooted(tree)
         return tree_to_nexus_text(tree, comment=comment, rooted=rooted)

@@ -7,7 +7,8 @@ via Redis PubSub. All events are JSON-encoded and include timestamps.
 Event Types:
 - job_state: Job lifecycle (running, completed, failed)
 - step_start/step_done/step_failed: Pipeline step lifecycle
-- log: Streaming log lines from tools
+- log: Lines from tools, without their counters and tables
+- progress: What the running tool is doing, in one line (services/tool_progress.py)
 - overview: Human-friendly status messages
 - metric: Optional metrics (bootstrap count, alignment stats, etc.)
 
@@ -438,8 +439,9 @@ def publish_overview(job_id: str, message: str, icon: str = STATE_RUNNING,
     }
     if key:
         payload["key"] = key
-    # The feed itself is Redis PubSub only, so once the stream closes there is
-    # no record of what the user was told. Mirroring the line into the job's
+    from app.services import tool_progress
+    tool_progress.keep_message(job_id, message, payload["icon"], key)
+    # That copy, for a reloaded page, goes after two days. Mirroring the line into the job's
     # pipeline.log costs nothing (the root handler installed by
     # _add_job_log_handler picks it up through the job context) and makes the
     # Activity Feed replayable when debugging a finished job.
@@ -520,9 +522,14 @@ def publish_metric(job_id: str, step: str, key: str, value: Any) -> None:
 # Job State Events
 # -----------------------------------------------------------------------------
 
-def publish_job_running(job_id: str) -> None:
-    """Publish job_state:running event."""
+def publish_job_running(job_id: str, resumed: bool = False) -> None:
+    """Publish job_state:running event. ``resumed``: a job that put itself off goes on."""
+    from app.services import tool_progress
+
     logger.info("event=job.running Job entered running state")
+    # What an earlier run of this job (a retry, a recompute) had got to.
+    if not resumed:
+        tool_progress.forget(job_id)
     publish_event(job_id, {
         "type": EVENT_JOB_STATE,
         "status": "running",

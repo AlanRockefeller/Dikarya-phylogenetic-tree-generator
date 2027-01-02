@@ -577,11 +577,20 @@ class Config:
         os.environ.get('CLAUDE_REVIEW_MAX_REFRESHES_PER_REQUESTER', '5'))
     CLAUDE_REVIEW_MAX_REFRESHES_PER_JOB = int(
         os.environ.get('CLAUDE_REVIEW_MAX_REFRESHES_PER_JOB', '3'))
+    # MAFFT and trees on the mycohome network (app/services/network_compute.py): off, admins (only
+    # trees that belong to an administrator) or everyone. Off changes nothing at all.
+    MYCOHOME_TREES = choice_env('MYCOHOME_TREES', 'off', ('off', 'admins', 'everyone'))
+    MYCOHOME_URL = os.environ.get('MYCOHOME_URL', 'http://127.0.0.1:18470')
+    MYCOHOME_TOKEN_FILE = os.environ.get('MYCOHOME_TOKEN_FILE', '/etc/mycohome/dikarya.token')
+    # Send slow jobs to phylo_network, whose workers mostly wait. Only with "everyone", and only
+    # once dikarya-worker-network@ is running: otherwise nobody would serve that queue.
+    MYCOHOME_LANE = bool_env('MYCOHOME_LANE', False)
     WORKER_DIR = Path(os.environ.get('WORKER_DIR') or BASE_DIR / 'var' / 'workers')
     WORKER_EXPECTED_COUNTS = {
         "phylo_high": nonnegative_int_env("EXPECTED_PHYLO_HIGH_WORKERS", 2),
         "phylo_bulk": nonnegative_int_env("EXPECTED_PHYLO_BULK_WORKERS", 1),
         "voucher_sync": nonnegative_int_env("EXPECTED_VOUCHER_SYNC_WORKERS", 1),
+        "phylo_network": nonnegative_int_env("EXPECTED_PHYLO_NETWORK_WORKERS", 0),
     }
     WORKER_HEALTH_STARTUP_GRACE_SECONDS = nonnegative_int_env(
         "WORKER_HEALTH_STARTUP_GRACE_SECONDS", 120
@@ -730,8 +739,10 @@ class Config:
     # independent runs MrBayes stops as soon as the average standard deviation
     # of split frequencies falls below DEFAULT_MCMC_STOPVAL. The old 50,000
     # default was demonstrably too short -- a real Dikarya run finished it with
-    # min ESS ~10 and max PSRF ~1.10.
-    DEFAULT_MCMC_GENERATIONS = int(os.environ.get("DEFAULT_MCMC_GENERATIONS", "1000000"))
+    # min ESS ~10 and max PSRF ~1.10. Alan 12/31/26 - raised from 1,000,000:
+    # 15 of 16 past jobs with more than 55 sequences converged under a 20M
+    # maximum, 14 of them after passing 1M, and neither one capped at 1M did.
+    DEFAULT_MCMC_GENERATIONS = int(os.environ.get("DEFAULT_MCMC_GENERATIONS", "20000000"))
     # The ceiling above is only safe because the stop rule is expected to cut the
     # run short, and the stop rule needs two independent runs. A user who picks
     # mcmc_nruns=1 gets no stop rule, so the ceiling becomes a promise to run the

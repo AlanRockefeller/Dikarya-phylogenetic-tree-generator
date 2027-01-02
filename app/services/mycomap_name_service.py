@@ -13,12 +13,18 @@ GenBank's name nor MycoMap's is the user's wording and is left alone. And only
 a name MycoMap.org marks as curated replaces it (curated_row_name() in
 mycomap_org_service): its uncurated rows are a copy of GenBank's organism that
 can be older than GenBank's own.
+
+Alan 1/2/27 - A label can also be behind GenBank itself. A record keeps the title
+it was submitted with after its species is published: OM451554, the holotype of
+Amanita vidua, is still titled "Amanita sp. PA-2022a", and job 0h47 showed that.
+Where no curator has named the record, such a placeholder gives way to the
+species in GenBank's organism field (name_placeholder()).
 """
 
 import logging
 import re
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Collection, Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -99,6 +105,84 @@ def _name_continues(name: str, rest: str) -> bool:
     return bool(following) and following.group(1) not in _NOT_EPITHETS
 
 
+# "Amanita sp.", with the code GenBank gives an unpublished species ("PA-2022a",
+# "21 MH-2017", "T74333-1") or a bare number. Anything else after "sp." is a
+# voucher or strain, and is kept.
+_PLACEHOLDER_RE = re.compile(
+    r"(?P<genus>[A-Z][A-Za-z-]+) sp\.?(?: \(in: [^)]*\))?"
+    r"(?:(?P<code> (?:\d{1,2} )?[A-Z][A-Za-z]{0,5}-(?:19|20)\d\d[a-z]{0,2}"
+    r"| (?:19|20)\d\d[a-z]| T\d{5,6}-\d{1,3})| \d{1,2})?(?![\w.:/-])")
+_SPECIES_RE = re.compile(
+    r"[A-Z][a-z-]+ ([a-z][a-z-]+)(?: (?:var|subsp|f)\. [a-z][a-z-]+)?")
+
+
+def _is_species(name: str) -> bool:
+    match = _SPECIES_RE.fullmatch(name)
+    return bool(match) and match.group(1) not in _NOT_EPITHETS
+
+
+def name_placeholder(header: str, token: str, species: Any) -> Optional[str]:
+    """``header`` with the "Genus sp." after ``token`` replaced by ``species``, or None.
+
+    None as well when ``species`` is not a species name, and when a quoted name
+    follows ("Infundibulicybe sp. 'gibba-PNW02'"): somebody chose that one.
+    """
+    species = _clean(species)
+    body = header[len(token):].lstrip()
+    match = _PLACEHOLDER_RE.match(body)
+    if not match or not _is_species(species):
+        return None
+    rest = body[match.end():]
+    if rest.lstrip()[:1] in tuple(_QUOTES):
+        return None
+    from app.services.security_utils import cap_fasta_header
+
+    return cap_fasta_header(f"{token} {species}{rest}") or None
+
+
+def _plain_words(text: str) -> List[str]:
+    return [word.strip(",;()").casefold() for word in text.split()]
+
+
+def _letters_and_digits(text: Any) -> str:
+    return re.sub(r"[\W_]", "", str(text or "")).casefold()
+
+
+def _is_genbanks_placeholder(header: str, token: str, card: Optional[Dict[str, Any]]) -> bool:
+    """True when the label's "Genus sp." is GenBank's wording, not the user's.
+
+    GenBank's own code says so by itself, even where the title has been updated
+    since (MycoMap.com's copies still read "Amanita sp. GM-2022a"). Without one,
+    what follows has to be the record's voucher, the words of its title, or its
+    place and nothing else: in "KF727364 Cortinarius sp. Blue One" the name is
+    the user's own, also when the record is from the Blue Mountains.
+    """
+    match = _PLACEHOLDER_RE.match(header[len(token):].lstrip())
+    if not match:
+        return False
+    if match.group("code"):
+        return True
+    card = card or {}
+    title = _clean(card.get("definition"))
+    rest = match.string[match.end():]
+    following = _plain_words(rest)[:2]
+    if not following:
+        titled = _PLACEHOLDER_RE.match(title)
+        return bool(titled) and titled.group(0) == match.group(0)
+    voucher = _letters_and_digits(card.get("voucher"))
+    if len(voucher) > 2 and _letters_and_digits(rest).startswith(voucher):
+        return True
+    titled = _plain_words(title)
+    if match.group("genus").casefold() not in titled:
+        return False
+    if any(titled[start:start + len(following)] == following for start in range(len(titled))):
+        return True
+    # Dikarya writes a place as "Pike Co. MS US", so its short words are not in the record.
+    place = re.findall(r"[^\W\d_]{3,}", str(card.get("place") or "").casefold())
+    named = re.findall(r"[^\W\d_]{3,}", rest.casefold())
+    return bool(named) and not re.search(r"\d", rest) and set(named) <= set(place)
+
+
 def leading_accession(header: str, metadata: Optional[Dict[str, Any]] = None) -> Tuple[str, str]:
     """``(first token, bare accession)`` when the header starts with a GenBank accession.
 
@@ -170,7 +254,7 @@ def _card_organism(card: Optional[Dict[str, Any]]) -> str:
 
 
 def genbank_organisms(accessions: List[str], curated: Dict[str, str],
-                      deadline: float) -> Dict[str, str]:
+                      deadline: float, now_species: Collection[str] = ()) -> Dict[str, str]:
     """GenBank's organism per bare accession, from the card cache, then NCBI.
 
     The tip-record cache already holds one card per GenBank record the viewer
@@ -178,6 +262,9 @@ def genbank_organisms(accessions: List[str], curated: Dict[str, str],
     here, so a cached card of any age answers without a request. What NCBI is
     asked about is written back as a card, so the next job -- and this tree's
     own record cards -- find it there.
+
+    The exception is ``now_species``: records MycoMap.org has a species for. A
+    card that still says "Genus sp." is from before GenBank had one.
     """
     from app.services import tip_record_service
     from app.services.genbank_location_service import fetch_annotation_records
@@ -190,14 +277,23 @@ def genbank_organisms(accessions: List[str], curated: Dict[str, str],
         except Exception:
             card, fresh = None, False
         organism = _card_organism(card)
-        if organism:
+        if organism and (accession not in now_species or _is_species(organism)):
             organisms[accession] = organism
         elif not (card is not None and fresh and card.get("status") == "not_found"):
             missing.append(accession)
     if not missing:
         return organisms
-    for _batch, records in fetch_annotation_records(missing, deadline=deadline):
-        for record in (records or {}).values():
+    for batch, records in fetch_annotation_records(missing, deadline=deadline):
+        if records is None:
+            continue
+        returned = {str(key).upper().split(".", 1)[0] for key in records}
+        for accession in batch:
+            if accession not in returned:
+                # NCBI has no such record: remember it, so the next tree with
+                # this label does not ask again today.
+                tip_record_service.cache_write(
+                    tip_record_service._not_found_card(f"gb:{accession}"))
+        for record in records.values():
             bare = str(record.get("accession") or "").upper().split(".", 1)[0]
             organism = _clean(record.get("organism"))
             if not bare or not organism or bare in organisms:
@@ -216,16 +312,18 @@ def apply_mycomap_names(fasta_text: str, sequence_metadata: Any = None) -> Dict[
     """Check every GenBank-accession header of ``fasta_text`` against MycoMap.org.
 
     Returns ``{"text", "header_map", "new_headers", "records", "renamed",
-    "checked", "answered", "unread"}``. ``header_map`` has one ``(before,
+    "species_named", "checked", "answered", "unread"}``. ``header_map`` has one ``(before,
     after)`` pair per header and ``new_headers`` only the changed ones;
     ``records`` lists each tip whose label now reads MycoMap's name where
     GenBank's differs (``renamed_here`` says this call changed it). ``answered``
     is False when MycoMap.org gave no curated name at all -- an outage and "none
     of these is curated" look the same from here, and neither changes a tip.
     ``unread`` are accessions MycoMap named whose GenBank record could not be
-    read. A lookup that fails leaves the text unchanged.
+    read. ``species_named`` counts the placeholders ("Amanita sp. PA-2022a") that
+    gave way to GenBank's own species name. A lookup that fails leaves the text
+    unchanged.
     """
-    from app.services import blast_service
+    from app.services import blast_service, tip_record_service
     from app.services.sequence_dedup_service import _header_key, _metadata_lookup
 
     text = str(fasta_text or "")
@@ -233,7 +331,7 @@ def apply_mycomap_names(fasta_text: str, sequence_metadata: Any = None) -> Dict[
     headers = [line[1:].strip() for line in lines if line.startswith(">")]
     result: Dict[str, Any] = {
         "text": text, "header_map": [(header, header) for header in headers],
-        "records": [], "renamed": 0, "checked": 0, "answered": False,
+        "records": [], "renamed": 0, "species_named": 0, "checked": 0, "answered": False,
         "new_headers": {}, "unread": [],
     }
 
@@ -260,22 +358,29 @@ def apply_mycomap_names(fasta_text: str, sequence_metadata: Any = None) -> Dict[
     result["checked"] = len(accessions)
 
     # One positional argument: tests/conftest.py replaces this with a stub.
-    curated = {
-        str(key).upper().split(".", 1)[0]: _clean(name)
-        for key, name in (blast_service._mycomap_curated_names(accessions) or {}).items()
-        if _clean(name)
+    curated, uncurated = (
+        {str(key).upper().split(".", 1)[0]: _clean(name)
+         for key, name in names.items() if _clean(name)}
+        for names in blast_service._mycomap_row_names(accessions)
+    )
+    # MycoMap.org's copy of GenBank's organism says which placeholders GenBank has
+    # a species for by now, so only those records are looked up.
+    placeholders = {
+        bare for header, token, bare in tips
+        if bare not in curated and name_placeholder(header, token, uncurated.get(bare))
     }
-    if not curated:
+    if not curated and not placeholders:
         # No curated name among them, or MycoMap.org did not answer (it logs
         # that itself). Either way there is nothing to compare.
         logger.info("event=mycomap_names.applied checked=%s with_mycomap_name=0 "
                     "differing=0 renamed=0", len(accessions))
         return result
-    result["answered"] = True
+    result["answered"] = bool(curated)
 
-    wanted = [accession for accession in accessions if accession in curated]
+    wanted = [accession for accession in accessions
+              if accession in curated or accession in placeholders]
     organisms = genbank_organisms(
-        wanted, curated, time.monotonic() + GENBANK_NAME_BUDGET_SECONDS)
+        wanted, curated, time.monotonic() + GENBANK_NAME_BUDGET_SECONDS, placeholders)
     unread = [accession for accession in wanted if accession not in organisms]
     result["unread"] = unread
     if unread:
@@ -292,6 +397,14 @@ def apply_mycomap_names(fasta_text: str, sequence_metadata: Any = None) -> Dict[
     for header, token, bare in tips:
         genbank_name = organisms.get(bare)
         mycomap_name = curated.get(bare)
+        if bare in placeholders:
+            card, _fresh = tip_record_service.cache_read(f"gb:{bare}")
+            if genbank_name and _is_genbanks_placeholder(header, token, card):
+                named = name_placeholder(header, token, genbank_name)
+                if named:
+                    new_headers[header] = named
+                    result["species_named"] += 1
+            continue
         if not genbank_name or not mycomap_name:
             continue
         new_header, carries = relabel(header, token, genbank_name, mycomap_name)
@@ -311,11 +424,13 @@ def apply_mycomap_names(fasta_text: str, sequence_metadata: Any = None) -> Dict[
     if new_headers:
         result["text"] = rename_headers_in_fasta(text, new_headers)
         result["header_map"] = [(header, new_headers.get(header, header)) for header in headers]
-        result["renamed"] = len(new_headers)
+        result["renamed"] = len(new_headers) - result["species_named"]
         result["new_headers"] = new_headers
     logger.info(
-        "event=mycomap_names.applied checked=%s with_mycomap_name=%s differing=%s renamed=%s",
-        len(accessions), len(wanted), len(result["records"]), result["renamed"],
+        "event=mycomap_names.applied checked=%s with_mycomap_name=%s differing=%s renamed=%s "
+        "species_named=%s",
+        len(accessions), len(wanted) - len(placeholders), len(result["records"]),
+        result["renamed"], result["species_named"],
     )
     return result
 

@@ -140,9 +140,9 @@ def _tips_under(node: _Node) -> List[_Node]:
 
 def parse_newick(text: str) -> _Node:
     """Parse Newick with Biopython (quoting, '' escapes) into a light iterative model."""
-    from Bio import Phylo
+    from app.services.tree_io import read_newick
 
-    tree = Phylo.read(io.StringIO(text), "newick")
+    tree = read_newick(io.StringIO(text))
     root = _Node(None, None)
     stack = [(tree.root, root)]
     while stack:

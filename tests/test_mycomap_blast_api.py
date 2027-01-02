@@ -61,6 +61,7 @@ def test_search_reuses_import_filters_and_preserves_metrics(client, monkeypatch)
     })
     assert response.status_code == 200
     data = response.get_json()
+    assert callable(seen.pop("on_progress"))
     assert seen == {"query": "ACGT" * 15, "min_identity": 95,
                     "max_sequences": 100, "time_budget": 200}
     assert data["mycomap_blast_url"] == "https://mycomap.org/mycoblast/123"
@@ -70,6 +71,57 @@ def test_search_reuses_import_filters_and_preserves_metrics(client, monkeypatch)
     assert data["sequences"][0]["mycomap_sequence_id"] == "1234"
     assert "_org_metric" not in data["sequences"][0]
     assert data["import_filter_details"]["mycomap"]["counts"]["contaminant"] == 1
+
+
+def test_ncbi_hit_limit_is_passed_on_only_when_sent(client, monkeypatch):
+    seen = []
+    monkeypatch.setattr(org, "search_from_query",
+                        lambda query, **kwargs: seen.append(kwargs) or search_result())
+    base = {"query": "ACGT" * 15, "max_sequences": 50}
+    assert client.post("/api/mycomap/blast", json=base).status_code == 200
+    assert "ncbi_max_sequences" not in seen[-1]
+    assert client.post("/api/mycomap/blast",
+                       json=dict(base, ncbi_max_sequences=9999)).status_code == 200
+    assert (seen[-1]["max_sequences"], seen[-1]["ncbi_max_sequences"]) == (50, 500)
+    assert client.post("/api/mycomap/blast",
+                       json=dict(base, ncbi_max_sequences="many")).status_code == 400
+
+
+@pytest.mark.parametrize("ofvs, status", [
+    ([{"name": "DNA Barcode ITS", "value": "ACGT" * 40}], "added"),
+    ([{"name": "DNA Barcode ITS", "value": "ACGT" * 40},
+      {"name": "Mycomap BLAST Results", "value": "https://mycomap.org/mycoblast/9"}], "exists"),
+    ([{"name": "DNA Barcode ITS", "value": "TTGA" * 40}], "skipped"),
+])
+def test_search_links_its_result_only_from_its_own_unlinked_observation(
+        client, monkeypatch, ofvs, status):
+    from app.services import inaturalist_tree_service as inat
+    writes = []
+    monkeypatch.setattr(org, "search_from_query", lambda *a, **k: search_result())
+    monkeypatch.setattr(inat, "fetch_observation", lambda *a, **k: {"id": 5, "ofvs": ofvs})
+    monkeypatch.setattr(inat, "set_observation_field_value",
+                        lambda *args, **kwargs: writes.append(args))
+    body = {"query": "ACGT" * 40, "inat_observation_id": "5"}
+    response = client.post("/api/mycomap/blast", json=body)
+    assert response.get_json()["inat_field"]["status"] == status
+    assert writes == ([(5, "Mycomap BLAST Results", "https://mycomap.org/mycoblast/123")]
+                      if status == "added" else [])
+
+
+def test_a_refused_inaturalist_link_does_not_cost_the_search(client, monkeypatch):
+    from app.services import inaturalist_tree_service as inat
+    monkeypatch.setattr(org, "search_from_query", lambda *a, **k: search_result())
+
+    def refuse(*args, **kwargs):
+        raise inat.InatTreeError("The owner does not accept fields.")
+
+    monkeypatch.setattr(inat, "fetch_observation", refuse)
+    data = client.post("/api/mycomap/blast", json={
+        "query": "ACGT" * 40, "inat_observation_id": "5"}).get_json()
+    assert data["status"] == "success"
+    assert data["inat_field"] == {"status": "failed", "message": "The owner does not accept fields."}
+    assert client.post("/api/mycomap/blast", json={
+        "query": "ACGT" * 40, "inat_observation_id": "../5"}).status_code == 400
 
 
 def test_completed_search_with_no_hits_is_success(client, monkeypatch):

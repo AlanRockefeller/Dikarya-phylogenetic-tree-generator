@@ -274,6 +274,34 @@ test('MycoMap search still running NCBI queues local hits now and NCBI hits when
     assert.equal(h.run('blastRunning'), false);
 });
 
+test('an observation without a saved MycoMap BLAST is searched with its own sequence', async () => {
+    const local = { name: 'MycoMap#1 local hit', sequence: DNA, hit_source: 'local' };
+    const h = harness(() => response({ sequences: [local], mycomap_blast_url: 'https://mycomap.org/mycoblast/743893' }));
+    h.run('var expectedError = message => Object.assign(new Error(message), { expected: true });');
+    const search = `runObservationMycomapBlast({ resultUrl: null, sequence: '${DNA}', rebuildNcbi: false,
+        mycomapHits: 50, genbankHits: 100, includeTypes: true })`;
+    const outcome = await h.run(search);
+    assert.equal(h.calls[0].url, '/api/mycomap/blast');
+    assert.deepEqual(h.calls[0].body, { query: DNA, min_identity: 90, max_sequences: 50,
+        ncbi_max_sequences: 100, include_types: true });
+    assert.equal(outcome.level, 'success');
+    assert.equal(h.queue[0].blast_label, 'MycoMap BLAST');
+    assert.equal(h.run('blastRunning'), false);
+    h.run('blastRunning = true');
+    await assert.rejects(h.run(search), /Another BLAST search is running/);
+    assert.equal(h.calls.length, 1);
+});
+
+test('the Searching button names the place in MycoMap\'s GenBank queue', () => {
+    const h = harness();
+    const label = progress => h.run(`mycomapSearchLabel(${JSON.stringify(progress)})`);
+    assert.equal(label({ local_done: false, ncbi_running: true, queue_position: 4 }), 'Searching MycoMap...');
+    assert.equal(label({ local_done: true, ncbi_running: true, queue_position: 4 }), 'GenBank queue: #4');
+    assert.equal(label({ local_done: true, ncbi_running: true, queue_position: 0 }), 'GenBank queue: next');
+    assert.equal(label({ local_done: true, ncbi_running: true, queue_position: null }), 'Searching GenBank...');
+    assert.equal(label({ local_done: true, ncbi_running: false, queue_position: null }), 'Loading hits...');
+});
+
 test('a flattened or block-split single-line FASTA is not one BLAST query', () => {
     const h = harness();
     const query = value => h.run(`pasteBlastQuery(${JSON.stringify(value)}, 'blast')`);

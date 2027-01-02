@@ -3138,6 +3138,29 @@ def _looks_unfinished(status: Optional[str]) -> bool:
     return str(status or "").strip().lower().replace("-", "_") in _UNFINISHED_BLAST_STATUSES
 
 
+# Shown wherever an import or tree goes ahead without that half. Quotes the
+# wording both MycoMap panels' checkboxes share.
+NCBI_NOT_RUN_MESSAGE = (
+    "MycoMap never ran a GenBank search for this BLAST, so it has only MycoMap's own hits. "
+    "To get GenBank hits too, use it again with \"search GenBank again\" ticked."
+)
+
+
+def ncbi_search_not_run(queue_status: Optional[dict]) -> bool:
+    """True when MycoMap says this BLAST has no NCBI half at all.
+
+    Alan 12/31/26 - "disabled" is MycoMap's word for a search saved without an
+    NCBI half: no request id, no results file, and an export that answers HTTP
+    500 every time. It was read as "finished", so the export was tried hourly
+    (jobs kdp9 and f8mr, 95 failures). Nothing arrives until someone reruns the
+    search with NCBI, which changes the status.
+    """
+    queue_status = queue_status or {}
+    return (queue_status.get("source") == "api"
+            and queue_status.get("queue_position") is None
+            and str(queue_status.get("status") or "").strip().lower() == "disabled")
+
+
 def get_mycomap_ncbi_queue_status(mycomap_url: Optional[str] = None, *,
                                   blast_id: Optional[str] = None) -> dict:
     """
@@ -3502,11 +3525,14 @@ def fetch_mycomap_fasta(
         result['errors'].append("At least one result type must be selected")
         return result
 
-    # One deadline shared by both fetches, so a slow NCBI half cannot spend the
-    # local half's time as well.
+    # One deadline shared by both fetches, which run side by side.
     deadline = None if time_budget is None else time.monotonic() + time_budget
 
     fasta_parts = []
+    local_call = None
+    if include_ncbi and include_local:
+        from app.services.parallel_calls import ParallelCall
+        local_call = ParallelCall(_fetch_fasta, blast_id, 'localFasta', deadline)
 
     # Fetch NCBI results
     if include_ncbi:
@@ -3524,7 +3550,9 @@ def fetch_mycomap_fasta(
     # Fetch local/MycoBLAST results
     if include_local:
         logger.info(f"Fetching local FASTA for blast_id: {blast_id}")
-        local_bytes, local_error = _fetch_fasta(blast_id, 'localFasta', deadline)
+        local_bytes, local_error = (
+            local_call.result() if local_call else _fetch_fasta(blast_id, 'localFasta', deadline)
+        )
         if local_error:
             result['errors'].append(local_error)
             result['failed_sources'].append('local')

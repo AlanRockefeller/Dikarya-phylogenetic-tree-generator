@@ -129,7 +129,8 @@
                 <p class="mt-4 text-sm text-gray-600 dark:text-gray-300">
                     The same box also accepts an iNaturalist username, user URL, project name, or project URL. Those
                     inputs preview the eligible observations and can create bulk tree jobs; they do not change the
-                    simple single-observation workflow above.
+                    simple single-observation workflow above. To start from another tree, enter its Dikarya link or
+                    ID there: Submit adds that tree's sequences to your list, with its renames and without its pruned tips.
                 </p>
             </section>
 
@@ -307,13 +308,16 @@
                         </p>
                     </div>
                     <div>
-                        <h3 class="dk-h3 text-journal-dark dark:text-journal-gold-light">Commenting on an observation with the tree</h3>
+                        <h3 class="dk-h3 text-journal-dark dark:text-journal-gold-light">Sharing a tree</h3>
                         <p class="mt-2 leading-relaxed">
-                            Right-click a tip that is an iNaturalist or Mushroom Observer observation and choose
-                            <strong>Copy iNat comment</strong> (or <strong>Copy MO comment</strong>), or use
-                            <strong>Download &rarr; Comment on iNaturalist / MO</strong> for the highlighted sequence.
-                            You get a picture of the tree around that sequence, linked to the tree, as text to paste
-                            into a comment: Markdown for iNaturalist, Textile for Mushroom Observer. The picture shows
+                            Click a sequence's name and press <strong>Share</strong>, or right-click it and choose
+                            <strong>Share tree around this</strong>. (An underlined record number opens that record
+                            instead. On a phone, tap <strong>Select</strong> first.) You get a picture of the tree centered on that
+                            sequence. With nothing selected, the picture is centered on the sequence of interest, or
+                            shows one sequence per clade if there is none. Choose <strong>iNaturalist</strong> or
+                            <strong>Mushroom Observer</strong> for text to paste into a comment, or
+                            <strong>Link</strong> for the tree's address. <strong>Save picture</strong> downloads the
+                            picture to post anywhere else. The picture shows
                             the tree as it was when you copied it, so later edits do not change what the comment shows;
                             the link always opens the current tree. You paste the comment yourself; the only comment Dikarya posts is the one a one-click Mushroom Observer tree adds to its own observation, which now carries the same picture.
                         </p>
@@ -654,8 +658,10 @@
                         <p class="mt-2 text-sm leading-relaxed">
                             Use an observation ID or URL for one collection. A username, user URL, project name, or
                             project URL previews eligible observations and can queue bulk tree jobs. A single observation
-                            can also be sent to <strong>NCBI BLAST</strong> or <strong>Mycomap BLAST</strong> before you add
-                            results to the queue.
+                            can also be sent to <strong>NCBI BLAST</strong>, which searches GenBank only, or
+                            <strong>MycoMap BLAST</strong>, which searches MycoMap's own database and GenBank and links its
+                            results from the observation if it has no Mycomap BLAST Results yet. Either one
+                            puts the related sequences in the queue so you can look them over first.
                         </p>
                     </div>
                     <div>
@@ -669,8 +675,8 @@
                     <div>
                         <h3 class="dk-h3 text-journal-dark dark:text-journal-gold-light">Mycomap BLAST results</h3>
                         <p class="mt-2 text-sm leading-relaxed">
-                            Paste a Mycomap BLAST Results URL. Choose NCBI Results, Local Results, or both, and optionally
-                            remove duplicates or filter conflicting local FASTA records. You can fetch sequences into the
+                            Paste a Mycomap BLAST Results URL. Choose GenBank Results, MycoMap Results, or both, and optionally
+                            remove duplicates or filter conflicting MycoMap FASTA records. You can fetch sequences into the
                             queue or run a <strong>One-Click Tree</strong> directly.
                         </p>
                     </div>
@@ -678,7 +684,7 @@
                         <h3 class="dk-h3 text-journal-dark dark:text-journal-gold-light">NCBI BLAST and MycoMap BLAST</h3>
                         <p class="mt-2 text-sm leading-relaxed">
                             Choose <strong>NCBI BLAST</strong> to search GenBank or <strong>MycoMap BLAST</strong>
-                            to search MycoMap.org's local fungal sequence database. Enter one DNA sequence, FASTA
+                            to search MycoMap's own fungal sequence database and GenBank together. Enter one DNA sequence, FASTA
                             record, or GenBank accession, then set the minimum identity and maximum results.
                             Matching sequences are added to the queue. MycoMap accepts sequence queries of
                             50–20,000 bases. Both searches are also available beside a single sequence in Paste.
@@ -742,7 +748,9 @@ ACGTACGTACGT...</code></pre>
                     <li><strong>Newick as plain text</strong>, the current tree at its own address,
                         <code>https://dikarya.us/job/&lt;id&gt;/tree.newick</code>, shown in the browser rather than downloaded.
                         Give that link to ChatGPT, Claude or a script when you want it to read the tree itself: the tree page
-                        draws the tree with JavaScript, which those tools do not run.</li>
+                        draws the tree with JavaScript, which those tools do not run. Until the tree is finished, that
+                        address answers &ldquo;still being built&rdquo; (HTTP 409 with <code>Retry-After</code>), so a
+                        script can wait for it.</li>
                     <li><strong>NEXUS Tree</strong>, using the edited/pruned NEXUS tree when one exists.</li>
                     <li><strong>Processed Input FASTA</strong>, the processed unaligned sequence set used to build the tree, and
                         <strong>Edited FASTA</strong>, that same sequence set with your pruning and tip

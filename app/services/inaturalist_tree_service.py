@@ -181,13 +181,14 @@ def _reserve_inat_slot(interval: float = RATE_LIMIT_DELAY,
 
 
 def _in_bulk_job() -> bool:
-    """True when running inside an RQ job taken from the bulk queue."""
+    """True when running inside an RQ job taken from one of the slow queues."""
+    from app.workers.queue import SLOW_QUEUES
     try:
         from rq import get_current_job
         job = get_current_job()
     except Exception:
         return False
-    return bool(job and getattr(job, "origin", None) == "phylo_bulk")
+    return bool(job and getattr(job, "origin", None) in SLOW_QUEUES)
 
 
 # Alan 9/23/26 - Once iNaturalist starts refusing us, pacing alone does not
@@ -961,9 +962,11 @@ def _http_request(url: str, *, method: str = "GET", body: Optional[Dict[str, Any
 
 
 def fetch_observation(observation_id: int, *, max_attempts: Optional[int] = None,
-                     timeout: Optional[float] = None) -> Dict[str, Any]:
+                     timeout: Optional[float] = None,
+                     deadline: Optional[float] = None) -> Dict[str, Any]:
     url = f"{INAT_API_BASE}/observations/{int(observation_id)}"
-    payload = _http_request(url, max_attempts=max_attempts, timeout=timeout)
+    payload = _http_request(url, max_attempts=max_attempts, timeout=timeout,
+                            **({} if deadline is None else {"deadline": deadline}))
     results = (payload or {}).get('results') or []
     if not results:
         record_api_failure(url, reason="observation_not_found", status=200,
@@ -1340,8 +1343,9 @@ def resolve_inaturalist_user_or_project(parsed: Dict[str, Any],
                 "message": (
                     f"No iNaturalist user, project or species was found for "
                     f"'{parsed.get('raw') or value}'. This box takes an observation ID "
-                    "or URL, a username or a project. To start from a species, open "
-                    "its page on iNaturalist and paste that page's URL here."
+                    "or URL, a username, a project, or a Dikarya tree's link or ID. To "
+                    "start from a species, open its page on iNaturalist and paste that "
+                    "page's URL here."
                 ),
             }
     return {
@@ -1698,6 +1702,12 @@ def preview_inaturalist_tree_input(raw_input: str,
                                    resolved_type: Optional[str] = None,
                                    user=None,
                                    ) -> Dict[str, Any]:
+    from app.services.tree_import_service import (
+        describe_tree, find_tree, linked_tree_reference, tree_preview,
+    )
+    linked_tree = linked_tree_reference(raw_input)
+    if linked_tree:
+        return tree_preview(find_tree(linked_tree))
     parsed = parse_inaturalist_tree_input(raw_input)
     if parsed.get("type") == "single_observation":
         observation_id = int(parsed["observation_id"])
@@ -1799,7 +1809,25 @@ def preview_inaturalist_tree_input(raw_input: str,
             "message": message,
         }
 
-    resolved = resolve_inaturalist_user_or_project(parsed, preferred_type=resolved_type)
+    # A bare word can be a Dikarya tree's id or custom URL as well as an
+    # iNaturalist username, a project or a genus; then the page offers the tree
+    # beside the other answer.
+    tree = None
+    plain_word = parsed.get("type") == "plain_candidate" and not resolved_type
+    if plain_word:
+        tree = find_tree(parsed.get("raw"))
+    try:
+        resolved = resolve_inaturalist_user_or_project(parsed, preferred_type=resolved_type)
+    except InatTreeError:
+        if tree is None:
+            raise
+        resolved = {"type": "not_found"}
+    if tree is not None and resolved.get("type") == "not_found" and not resolved.get("taxon_hint"):
+        return tree_preview(tree)
+    also_tree, tree_note = {}, ""
+    if tree is not None and tree["sequence_count"] and not tree["building"]:
+        also_tree = {"dikarya_tree": tree}
+        tree_note = f" There is also a Dikarya tree with that name. {describe_tree(tree)}."
     if resolved.get("type") == "not_found":
         # This is an HTTP-200 preview outcome, so the ordinary failed-request
         # logger cannot see it. Record the bounded original input so an operator
@@ -1816,9 +1844,11 @@ def preview_inaturalist_tree_input(raw_input: str,
             (resolved.get("taxon_hint") or {}).get("id") or "none",
             logged_input,
         )
-        return {"status": "success", **resolved}
-    if resolved.get("type") == "ambiguous":
-        return {"status": "success", **resolved}
+        if plain_word and tree is None and not TAXON_NAME_RE.match(str(raw_input).strip()):
+            resolved["message"] += " No Dikarya tree has that ID or name either."
+    if resolved.get("type") in ("not_found", "ambiguous"):
+        return {"status": "success", **resolved, **also_tree,
+                "message": f"{resolved.get('message') or ''}{tree_note}"}
     scope = resolved["scope"]
     counts = count_tree_eligible_observations(scope)
     message = _message_for_scope_counts(scope, counts)
@@ -1835,8 +1865,10 @@ def preview_inaturalist_tree_input(raw_input: str,
         )
     if login_required:
         message = f"{message} {anonymous_batch_limit_message(eligible)}"
+    message += tree_note
     return {
         "status": "success",
+        **also_tree,
         "type": scope["type"],
         "scope_value": scope.get("value"),
         "display_name": scope.get("display_name"),
@@ -1901,7 +1933,7 @@ def _store_lookup(name: str, value: str, ttl_seconds: int) -> None:
         logger.info("iNat lookup cache write failed for %s: %s", name, exc)
 
 
-def get_observation_field_id_by_name(field_name: str) -> int:
+def get_observation_field_id_by_name(field_name: str, deadline: Optional[float] = None) -> int:
     """Look up an iNaturalist observation field's numeric ID by name.
 
     Uses the v1 autocomplete endpoint (the bare /v1/observation_fields
@@ -1913,7 +1945,8 @@ def get_observation_field_id_by_name(field_name: str) -> int:
     if cached and cached.isdigit():
         return int(cached)
     q = urllib.parse.urlencode({'q': field_name})
-    payload = _http_request(f"{INAT_API_BASE}/observation_fields/autocomplete?{q}")
+    payload = _http_request(f"{INAT_API_BASE}/observation_fields/autocomplete?{q}",
+                            **({} if deadline is None else {"deadline": deadline}))
     results = payload.get('results') or []
     target = field_name.strip().lower()
     for r in results:
@@ -1935,16 +1968,21 @@ def get_observation_field_id_by_name(field_name: str) -> int:
 # Writing back to iNaturalist (uses the site-wide OAuth/JWT token)
 # ---------------------------------------------------------------------------
 
-def set_observation_field_value(observation_id: int, field_name: str, value: str) -> Dict[str, Any]:
+def set_observation_field_value(observation_id: int, field_name: str, value: str, *,
+                                observation: Optional[Dict[str, Any]] = None,
+                                deadline: Optional[float] = None) -> Dict[str, Any]:
     """Create or update an observation_field_value for the given observation.
 
     Uses the site-wide JWT (NOT the requesting user's account). If a value
     for ``field_name`` already exists on the observation, that OFV is
-    updated in place rather than creating a duplicate.
+    updated in place rather than creating a duplicate. ``observation`` is a
+    copy the caller fetched a moment ago; ``deadline`` (monotonic) bounds the
+    requests to iNaturalist for a caller answering a live request.
     """
     from app.services.inaturalist_oauth_service import get_api_jwt
-    jwt = get_api_jwt()
-    obs = fetch_observation(observation_id)
+    within = {} if deadline is None else {"deadline": deadline}
+    jwt = get_api_jwt(**within)
+    obs = observation if observation is not None else fetch_observation(observation_id, **within)
     # A job writes twice (the MycoMap URL, then the tree link). When the first
     # was refused because of the observer's account setting, the second would
     # be too; skip it for as long as the observation still reports the setting
@@ -1960,7 +1998,7 @@ def set_observation_field_value(observation_id: int, field_name: str, value: str
     field_id = (
         int(existing.get('observation_field', {}).get('id'))
         if existing and existing.get('observation_field', {}).get('id')
-        else get_observation_field_id_by_name(field_name)
+        else get_observation_field_id_by_name(field_name, **within)
     )
     body = {
         "observation_field_value": {
@@ -1982,13 +2020,50 @@ def set_observation_field_value(observation_id: int, field_name: str, value: str
         url = f"{INAT_API_BASE}/observation_field_values"
         method = 'POST'
     try:
-        return _http_request(url, method=method, body=body, bearer=jwt) or {}
+        return _http_request(url, method=method, body=body, bearer=jwt, **within) or {}
     except InatTreeError as exc:
         # Remembered only under a setting other than "anyone", so a refusal
         # iNaturalist's own data does not explain is always tried again.
         if exc.failure_code == INAT_FIELDS_REFUSED_CODE and fields_by not in ("", "anyone"):
             _store_lookup(refused_key, fields_by, FIELDS_REFUSED_CACHE_SECONDS)
         raise
+
+
+def add_mycomap_blast_field_if_missing(observation_id: int, sequence: str, mycomap_url: str,
+                                       *, time_budget: float = 25.0) -> Dict[str, Any]:
+    """Link a finished MycoMap BLAST from the observation it was run for.
+
+    Alan 12/30/26 - One-Click Tree already did this; the Tree Builder's MycoMap
+    BLAST button now does too. Writes only when the observation has no Mycomap
+    BLAST Results value and its own barcode is the sequence that was searched,
+    so a request naming some other observation cannot put a link on it. Returns
+    ``{"status": "added" | "exists" | "skipped" | "failed", "message": str}``
+    and never raises: the search is worth having without the link.
+    """
+    from app.services.fasta_utils import clean_dna_sequence
+    from app.services.log_context import log_degradation
+
+    deadline = time.monotonic() + time_budget
+    try:
+        observation = fetch_observation(observation_id, max_attempts=1, deadline=deadline)
+        if _has_nonempty_field(observation, MYCOMAP_BLAST_FIELD_NAME):
+            return {"status": "exists", "message": ""}
+        barcode = clean_dna_sequence(observation_barcode_value(observation) or "") or ""
+        if not barcode or barcode.upper() != (clean_dna_sequence(sequence or "") or "").upper():
+            logger.info("event=inat_mycomap_field.skipped observation=%s reason=sequence_differs",
+                        int(observation_id))
+            return {"status": "skipped", "message": ""}
+        set_observation_field_value(observation_id, MYCOMAP_BLAST_FIELD_NAME, mycomap_url,
+                                    observation=observation, deadline=deadline)
+    except Exception as exc:
+        # Only an InatTreeError's text is written for the user.
+        message = str(exc) if isinstance(exc, InatTreeError) else "iNaturalist could not be updated."
+        log_degradation(logger, "inat_mycomap_field_not_added", str(exc) or type(exc).__name__,
+                        observation=int(observation_id), url=mycomap_url)
+        return {"status": "failed", "message": message}
+    logger.info("event=inat_mycomap_field.added observation=%s url=%s",
+                int(observation_id), mycomap_url)
+    return {"status": "added", "message": ""}
 
 
 # ---------------------------------------------------------------------------
@@ -2951,6 +3026,28 @@ def _build_fasta_text(sequences: List[Dict[str, Any]]) -> str:
     return ''.join(parts)
 
 
+def _deep_search_query(observation: Dict[str, Any], observation_id: int,
+                       sequences: List[Dict[str, Any]], barcode_is_query: bool) -> str:
+    """The observation's own sequence of the gene that was searched, or "".
+
+    A saved search need not be of the barcode: it can be of another gene, and a
+    deeper search of the barcode would then fill the tree with the wrong one. Its
+    hits hold the observation's own record of that gene when MycoMap has it.
+    """
+    from app.services.fasta_utils import clean_dna_sequence
+    barcode = clean_dna_sequence(observation_barcode_value(observation) or "") or ""
+    if barcode and barcode_is_query:
+        return barcode
+    own = next((str(sequence.get("sequence") or "") for sequence in sequences
+                if _name_has_observation_id(str(sequence.get("name") or ""), observation_id)), "")
+    if own:
+        return own
+    # Without one, only a search whose hits are ITS as well can be the barcode's.
+    hits_are_its = any(sequence_has_its_landmark(str(sequence.get("sequence") or ""))
+                       for sequence in sequences[:10])
+    return barcode if hits_are_its and observation_barcode_is_its(observation) else ""
+
+
 def _build_sequence_metadata(sequences: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Preserve MycoMap header provenance separately from rendered tip labels."""
     metadata = []
@@ -3792,6 +3889,8 @@ def reconcile_delayed_ncbi_results(job_id: str) -> Dict[str, Any]:
         _looks_unfinished,
         get_mycomap_ncbi_queue_status,
         get_mycomap_ncbi_result_count,
+        NCBI_NOT_RUN_MESSAGE,
+        ncbi_search_not_run,
         resolve_mycomap_result_reference,
         record_mycomap_queue_position,
         validate_mycomap_url,
@@ -3863,6 +3962,20 @@ def reconcile_delayed_ncbi_results(job_id: str) -> Dict[str, Any]:
                 mycomap_url, blast_id=blast_id
             )
             queue_position = queue_status["queue_position"]
+            if ncbi_search_not_run(queue_status):
+                # A final answer, not a failed download: stop checking.
+                rerun_details["ncbi_status"] = "not_run"
+                rerun_details["ncbi_fallback_local_only"] = False
+                rerun_details.pop("ncbi_download_failed", None)
+                rerun_details.pop("ncbi_queue_position", None)
+                metrics["mycomap_blast_rerun"] = rerun_details
+                metrics["mycomap_refresh_warnings"] = list(dict.fromkeys(
+                    _without_transient_ncbi_warnings(metrics.get("mycomap_refresh_warnings"))
+                    + [NCBI_NOT_RUN_MESSAGE]))
+                db_job.metrics = metrics
+                db.session.commit()
+                logger.info("event=mycomap.ncbi_not_run blast_id=%s", blast_id)
+                return {"status": "not_run"}
             search_pending = queue_position is not None or (
                 queue_status["source"] == "api"
                 and _looks_unfinished(queue_status["status"])
@@ -4509,12 +4622,29 @@ def prepare_inat_tree_job(observation_id: int, *, include_ncbi: bool = True,
             status=422,
         )
 
-    # Ensure an observation's own ITS barcode is represented in the tree.
     # The barcode is this search's own query when the observation had no
     # search saved, or the search in use is the one created from the barcode.
     created_url = str((mycomap_rerun_details or {}).get("created_mycomap_url") or "").strip()
     barcode_is_query = (not field_mycomap_url
                         or bool(created_url and created_url == mycomap_url))
+
+    # Alan 12/31/26 - A common species can fill both hit lists (job nvs8); then
+    # search deeper and take a few tips of each group of near-identical hits.
+    # A user who chose how many hits to add gets exactly those.
+    from app.services.common_species_service import (
+        LEFT_OUT_KEY, deepen_if_saturated, hit_limits_are_default,
+    )
+    if include_ncbi and include_local and hit_limits_are_default(
+            mycomap_local_limit, mycomap_ncbi_limit):
+        payload = deepen_if_saturated(
+            payload,
+            _deep_search_query(observation, observation_id, sequences, barcode_is_query),
+            keep_observation=f"inat:{int(observation_id)}",
+            include_types=include_types, progress=progress,
+        )
+        sequences = payload["sequences"]
+
+    # Ensure an observation's own ITS barcode is represented in the tree.
     added_inat_its, matched_inat_its_tip = _maybe_add_inat_its_sequence(
         observation, observation_id, sequences, barcode_is_query=barcode_is_query,
     )
@@ -4588,6 +4718,7 @@ def prepare_inat_tree_job(observation_id: int, *, include_ncbi: bool = True,
         "metrics": metrics,
         "mycomap_blast_url": mycomap_url,
         "inat_added_its_sequence": bool(added_inat_its),
+        LEFT_OUT_KEY: (payload or {}).get(LEFT_OUT_KEY) or [],
     }
 
 

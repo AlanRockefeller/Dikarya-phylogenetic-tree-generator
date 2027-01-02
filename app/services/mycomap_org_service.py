@@ -57,6 +57,11 @@ TYPES_WAIT_SECONDS = 30
 # search still running at the deadline would otherwise use all of it, and a
 # type without its sequence cannot be added.
 TYPES_RECORD_RESERVE_SECONDS = 8
+# Alan 12/31/26 - A types search is ready 3.5-6 s after it is asked for, while
+# every "not yet" answer asks for 5 s, so waiting that long landed at 5 or 10 s.
+# Ask every second at first; a server that asks for longer is always obeyed.
+TYPES_FAST_POLL_SECONDS = 10
+TYPES_USUAL_RETRY_AFTER = 5
 TYPES_PAUSE_KEY = "dikarya:mycomap-org:aux-blast-paused"
 TYPES_KEY_REFUSED_KEY = "dikarya:mycomap-org:aux-blast-key-refused"
 _TYPE_DEF_TAG_RE = re.compile(r"\s*\|(sp|type)=([^|]*)", re.I)
@@ -689,18 +694,20 @@ def _search_bounds(min_identity, max_sequences):
     return identity, max(1, min(500, limit))
 
 
-def _filter_search_hits(result, identity, limit):
+def _filter_search_hits(result, identity, limit, ncbi_limit=None):
     """Apply the cutoff, then the hit limit to each source separately.
 
     The limit is per source, as the MycoMap link import's own NCBI and local
     limits are: NCBI hits come first in ``sequences``, so one shared limit
-    would have let them crowd out every local hit.
+    would have let them crowd out every local hit. ``ncbi_limit`` gives NCBI a
+    limit of its own; without it both sources use ``limit``.
     """
     kept = {"ncbi": [], "local": []}
+    limits = {"ncbi": limit if ncbi_limit is None else ncbi_limit, "local": limit}
     for hit in result.get("sequences", []):
         source = "ncbi" if hit.get("hit_source") == "ncbi" else "local"
         if (hit.get("identity") is not None and hit["identity"] >= identity
-                and len(kept[source]) < limit):
+                and len(kept[source]) < limits[source]):
             kept[source].append(hit)
     result["sequences"] = kept["ncbi"] + kept["local"]
     result["ncbi_count"] = len(kept["ncbi"])
@@ -709,7 +716,8 @@ def _filter_search_hits(result, identity, limit):
 
 
 def search_from_query(query, *, min_identity=90.0, max_sequences=50,
-                      time_budget=SEARCH_REQUEST_BUDGET_SECONDS, include_ncbi=True):
+                      time_budget=SEARCH_REQUEST_BUDGET_SECONDS, include_ncbi=True,
+                      ncbi_max_sequences=None, on_progress=None, select_hits=None):
     """Search MycoMap.org (its local database and NCBI) and return import-ready hits.
 
     ``submit`` creates a BLAST search, not a persistent sequence record. The
@@ -720,9 +728,23 @@ def search_from_query(query, *, min_identity=90.0, max_sequences=50,
     The local half is required. The NCBI half is waited for up to
     SEARCH_NCBI_WAIT_SECONDS; if it is still running then, the result carries
     ``pending_sources == ["ncbi"]`` and the local hits alone.
+
+    ``max_sequences`` limits each source; ``ncbi_max_sequences``, when given,
+    is the NCBI limit instead. MycoMap.org takes one limit for the whole
+    search, so it is asked for the larger and each source is trimmed here.
+
+    ``on_progress(dict)`` is called whenever what the search is waiting for
+    changes: ``local_done``, ``ncbi_running`` and ``queue_position`` (its place
+    in MycoMap's queue for NCBI searches, or None when it is not queued).
+
+    ``select_hits`` is passed to fetch_results(), to load only some of the hits.
     """
     query_type, normalized_query = _search_query(query)
     identity, limit = _search_bounds(min_identity, max_sequences)
+    ncbi_limit = limit
+    if ncbi_max_sequences is not None:
+        ncbi_limit = _search_bounds(min_identity, ncbi_max_sequences)[1]
+    submit_limit = max(limit, ncbi_limit) if include_ncbi else limit
     try:
         budget = float(time_budget)
     except (TypeError, ValueError):
@@ -741,7 +763,7 @@ def search_from_query(query, *, min_identity=90.0, max_sequences=50,
         submitted = json.loads(_read(
             "submit", method="POST", authenticated=True, deadline=deadline,
             body={"type": query_type, "input": normalized_query,
-                  "limit": rerun_max_hits(limit), "localOnly": not include_ncbi},
+                  "limit": rerun_max_hits(submit_limit), "localOnly": not include_ncbi},
         ))
     except (ValueError, UnicodeDecodeError) as exc:
         raise OrgResultError("MycoMap.org returned an invalid search response.") from exc
@@ -749,12 +771,13 @@ def search_from_query(query, *, min_identity=90.0, max_sequences=50,
     if not re.fullmatch(r"[1-9]\d{0,11}", result_id):
         raise OrgResultError("MycoMap.org did not return a valid BLAST search ID.")
     logger.info("event=mycomap_org.search_submitted result_id=%s query_type=%s "
-                "max_hits=%s min_identity=%s ncbi=%s", result_id, query_type, limit,
-                identity, include_ncbi)
+                "max_hits=%s ncbi_max_hits=%s min_identity=%s ncbi=%s", result_id, query_type,
+                limit, ncbi_limit, identity, include_ncbi)
     submitted_at = time.monotonic()
     # Alan 12/3/26 - Stop waiting for NCBI in time to fetch what it published.
     ncbi_wait_until = min(submitted_at + SEARCH_NCBI_WAIT_SECONDS,
                           deadline - SEARCH_FETCH_RESERVE_SECONDS)
+    reported = None
 
     while True:
         remaining()
@@ -784,6 +807,14 @@ def search_from_query(query, *, min_identity=90.0, max_sequences=50,
                 raise OrgResultError("MycoMap.org finished the search without publishing BLAST results.")
         ncbi = record.get("ncbi") if isinstance(record.get("ncbi"), dict) else {}
         ncbi_running = include_ncbi and str(ncbi.get("status") or "").lower() in _SEARCH_RUNNING_STATES
+        if on_progress:
+            progress = {
+                "local_done": local_done, "ncbi_running": ncbi_running,
+                "queue_position": _queue_position(ncbi) if ncbi_running else None,
+            }
+            if progress != reported:
+                reported = progress
+                on_progress(progress)
         if local_done and (not ncbi_running or time.monotonic() >= ncbi_wait_until):
             break
         pause = min(SEARCH_POLL_INTERVAL_SECONDS, remaining())
@@ -792,8 +823,10 @@ def search_from_query(query, *, min_identity=90.0, max_sequences=50,
             pause = min(pause, max(0.0, ncbi_wait_until - time.monotonic()))
         time.sleep(pause)
 
+    # select_hits is passed only when given, so a plain search calls as it always did.
     result = fetch_results(result_id, include_ncbi=include_ncbi, include_local=True,
-                           time_budget=remaining())
+                           time_budget=remaining(),
+                           **({"select_hits": select_hits} if select_hits else {}))
     # No deadline check here: fetch_results() is itself bounded by that
     # budget, and when the NCBI downloads spent the last of it the local hits
     # it already loaded must come back with NCBI in failed_sources, not be
@@ -802,7 +835,7 @@ def search_from_query(query, *, min_identity=90.0, max_sequences=50,
         result.get("pending_sources") or [])
     if local_failed or (result.get("errors") and not include_ncbi):
         raise OrgResultError("MycoMap.org could not load the completed local BLAST results.")
-    _filter_search_hits(result, identity, limit)
+    _filter_search_hits(result, identity, limit, ncbi_limit)
     if "ncbi" in (result.get("pending_sources") or []):
         logger.info("event=mycomap_org.search_ncbi_pending result_id=%s waited_seconds=%.0f "
                     "queue_position=%s", result_id, time.monotonic() - submitted_at,
@@ -833,6 +866,12 @@ def ncbi_search_results(result_id, *, min_identity=90.0, max_sequences=50,
     return result
 
 
+def _queue_position(source_status):
+    """A source's place in MycoMap's NCBI queue as a non-negative int, or None."""
+    from app.services.mycomap_service import _coerce_queue_position
+    return _coerce_queue_position((source_status or {}).get("queue_position"))
+
+
 def rerun_pending(details):
     """Check requested rerun sources against the saved pre-rerun XML dates.
 
@@ -850,6 +889,8 @@ def rerun_pending(details):
     for source in sources:
         current = record.get(source) or {}
         state = current.get("status")
+        if source == "ncbi":
+            details["org_ncbi_queue_position"] = _queue_position(current)
         if state in {"queued", "pending", "running", "processing"}:
             states[source] = "running"
             pending = True
@@ -1110,6 +1151,10 @@ def _parse_xml(data, source):
             "query_cover": _percent(abs(_number(hsp.findtext("Hsp_query-to")) - _number(hsp.findtext("Hsp_query-from"))) + 1, query_length),
             "subject_cover": _percent(abs(hit_to - hit_from) + 1, subject_length),
             "source": source,
+            # The alignment itself, for comparing hits with each other (hit_thinning).
+            "query_aligned": (hsp.findtext("Hsp_qseq") or "").upper(),
+            "subject_aligned": (hsp.findtext("Hsp_hseq") or "").upper(),
+            "query_length": query_length,
             "query_from": int(query_from),
             "query_to": int(query_to),
             "query_sequence": re.sub(
@@ -1373,14 +1418,22 @@ def curated_row_name(row):
     return " ".join(str(row.get("scientificName") or "").split())
 
 
-def _curated_genbank_names(accessions, *, deadline=None):
-    """MycoMap's curated name for each GenBank accession, keyed by bare accession."""
-    names = {}
+def _genbank_row_names(accessions, *, deadline=None):
+    """``(curated, uncurated)`` names by bare accession.
+
+    The second is MycoMap.org's copy of GenBank's organism, for the records no
+    curator has named. It can be out of date, so it never replaces a name by
+    itself; mycomap_name_service uses it to pick the records worth asking GenBank
+    about.
+    """
+    curated, uncurated = {}, {}
     for accession, row in curated_genbank_rows(accessions, deadline=deadline).items():
         name = curated_row_name(row)
         if name:
-            names[accession] = name
-    return names
+            curated[accession] = name
+        elif row.get("curated") is False and row.get("scientificName"):
+            uncurated[accession] = " ".join(str(row["scientificName"]).split())
+    return curated, uncurated
 
 
 # The organism at the start of a GenBank label: a genus (or "uncultured X"),
@@ -1903,9 +1956,14 @@ def hand_rename_warning(observations):
 
 
 def fetch_results(result_id, *, include_ncbi=True, include_local=True,
-                  time_budget=None):
-    """Return normalized hits and source state for the shared import pipeline."""
+                  time_budget=None, select_hits=None):
+    """Return normalized hits and source state for the shared import pipeline.
+
+    ``select_hits(hits_by_source, deadline)`` may cut the parsed hits down before
+    names and full GenBank records are fetched for them.
+    """
     # Imported here: mycomap_service imports this module lazily as well.
+    from app.services.mycomap_df_service import full_sequence
     from app.services.mycomap_service import describe_ncbi_hit
 
     deadline = time.monotonic() + time_budget if time_budget is not None else None
@@ -1917,6 +1975,14 @@ def fetch_results(result_id, *, include_ncbi=True, include_local=True,
               # record was unusable). Deliberately not in "errors", which
               # search_from_query() treats as a failed local search.
               "local_fragment_count": 0}
+    selected = {}
+    if select_hits:
+        for source, wanted in (("local", include_local), ("ncbi", include_ncbi)):
+            if wanted and (record.get(source) or {}).get("has_results"):
+                selected[source] = _parse_xml(
+                    _read(f"{result_id}/{source}", limit=MAX_XML_BYTES, deadline=deadline),
+                    source)
+        selected = select_hits(selected, deadline)
     # Local first: its hits are what a search must return, and the NCBI half
     # (XML, full GenBank records, curation) must not spend the budget they
     # need. The output keeps NCBI hits first, as before.
@@ -1935,9 +2001,12 @@ def fetch_results(result_id, *, include_ncbi=True, include_local=True,
                 result["errors"].append(f"{source} BLAST failed on MycoMap.org")
             continue
         try:
-            data = _read(f"{result_id}/{source}", limit=MAX_XML_BYTES,
-                         deadline=deadline)
-            hits = _parse_xml(data, source)
+            if source in selected:
+                hits = selected[source]
+            else:
+                data = _read(f"{result_id}/{source}", limit=MAX_XML_BYTES,
+                             deadline=deadline)
+                hits = _parse_xml(data, source)
         except OrgResultError as exc:
             result["failed_sources"].append(source)
             result["errors"].append(str(exc))
@@ -2041,6 +2110,12 @@ def fetch_results(result_id, *, include_ncbi=True, include_local=True,
                 # A malformed stored sequence falls back to the BLAST
                 # subject text, exactly as a missing one does.
                 stored = _normalize_record_bases(item.get("sequence"))
+                if not stored and hit.get("subject_length") and (
+                        len(hit["sequence"] or "") < hit["subject_length"]):
+                    # Alan 12/31/26 - A record of one of MycoMap's datasets
+                    # (df-<file>-<version>-<row>); its API does not serve them.
+                    stored = full_sequence(hit["id"], hit["description"], hit["sequence"],
+                                           int(hit["subject_length"]))
                 sequence = stored or hit["sequence"]
                 is_fragment = bool(
                     not stored and hit.get("subject_length")
@@ -2145,8 +2220,9 @@ def _read_aux_blast(result_id, database="types", *, deadline=None, timeout=15):
     result_id = str(result_id or "").strip()
     if not re.fullmatch(r"[1-9]\d{0,11}", result_id) or database not in _AUX_BLAST_DATABASES:
         return None, {"reason": "invalid_request"}
+    started = time.monotonic()
     if deadline is None:
-        deadline = time.monotonic() + TYPES_WAIT_SECONDS
+        deadline = started + TYPES_WAIT_SECONDS
 
     key = (os.environ.get("MYCOMAP_ORG_API_KEY") or "").strip()
     send_key = bool(key) and not aux_blast_paused_for() and not _aux_blast_key_refused()
@@ -2185,6 +2261,9 @@ def _read_aux_blast(result_id, database="types", *, deadline=None, timeout=15):
                             result_id, database,
                         )
                         return None, {"reason": "pending_timeout"}
+                    if (delay <= TYPES_USUAL_RETRY_AFTER
+                            and time.monotonic() - started < TYPES_FAST_POLL_SECONDS):
+                        delay = 1
                     time.sleep(min(delay, left))
                     continue
 
@@ -2317,10 +2396,19 @@ def _annotate_existing_type_seq(seq, type_status, type_raw):
         seq["mycomap_type_material"] = type_raw
 
 
+def start_types_search(result_id, *, time_budget=TYPES_WAIT_SECONDS):
+    """Start reading a BLAST's type hits now, for a later ``fetch_type_hits(search=...)``."""
+    from app.services.parallel_calls import ParallelCall
+    budget = max(0.0, float(time_budget))
+    reserve = min(TYPES_RECORD_RESERVE_SECONDS, budget / 3)
+    return ParallelCall(_read_aux_blast, result_id, "types",
+                        deadline=time.monotonic() + budget - reserve)
+
+
 def fetch_type_hits(result_id, *, existing_sequences=None,
                     min_identity=TYPES_MIN_IDENTITY, max_hits=TYPES_MAX_HITS,
                     time_budget=TYPES_WAIT_SECONDS, deadline=None,
-                    search_min_identity=None):
+                    search_min_identity=None, search=None):
     """Fetch matching type-specimen hits from ``GET /api/mycoblast/<id>/types``.
 
     Best-effort: returns an empty ``sequences`` list rather than raising when
@@ -2334,6 +2422,7 @@ def fetch_type_hits(result_id, *, existing_sequences=None,
     hits, one record per specimen, none that match over 5.8S alone.
     ``search_min_identity`` is the user's own Min Identity, when the search had
     one; it matters only when there are too few ordinary hits to go by.
+    ``search`` is a ``start_types_search()`` already under way for this BLAST.
     """
     from app.services import type_hit_selection as selection
     from app.services import type_specimen_service as type_specimens
@@ -2367,7 +2456,13 @@ def fetch_type_hits(result_id, *, existing_sequences=None,
         effective_deadline = deadline if deadline is not None else now + TYPES_WAIT_SECONDS
 
     reserve = min(TYPES_RECORD_RESERVE_SECONDS, max(0.0, effective_deadline - now) / 3)
-    xml_bytes, meta = _read_aux_blast(result_id, "types", deadline=effective_deadline - reserve)
+    if search is None:
+        xml_bytes, meta = _read_aux_blast(result_id, "types", deadline=effective_deadline - reserve)
+    else:
+        try:
+            xml_bytes, meta = search.result(max(0.0, effective_deadline - reserve - now))
+        except TimeoutError:
+            xml_bytes, meta = None, {"reason": "timeout"}
     if not xml_bytes:
         return {**empty, "reason": meta.get("reason") or "unavailable"}
     try:

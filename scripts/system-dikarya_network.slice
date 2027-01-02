@@ -1,0 +1,7 @@
+# Shared limits of all dikarya-worker-network@ instances. See scripts/MYCOHOME_NETWORK.md.
+
+[Slice]
+CPUWeight=20
+IOWeight=50
+MemoryHigh=4G
+MemoryMax=5G

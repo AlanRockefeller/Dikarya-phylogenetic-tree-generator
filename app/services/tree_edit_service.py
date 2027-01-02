@@ -20,6 +20,7 @@ from app.services.artifact_storage import (
     discard_artifact,
     discard_gzipped_form,
     gz_path,
+    job_files_lock,
     open_artifact,
     write_json_atomic,
 )
@@ -29,7 +30,7 @@ from app.services.subprocess_utils import run_command
 
 # Try to import BioPython
 try:
-    from Bio import Phylo, AlignIO, SeqIO
+    from Bio import AlignIO, SeqIO
     from io import StringIO
     HAS_BIOPYTHON = True
 except ImportError:
@@ -90,6 +91,7 @@ from app.services.tree_io import (  # noqa: E402,F401
     quote_tree_label,
     label_support_parts,
     merge_support_labels,
+    read_newick,
     reroot_preserving_support,
     root_at_midpoint_preserving_lengths,
     write_nexus_tree,
@@ -504,6 +506,21 @@ def build_recompute_job_params(
     # or MrBayes job that never stored a model runs ModelFinder, not GTR+G.
     default_model = Config.default_tree_model(tree_method)
 
+    mcmc_nruns = _int_param(
+        params_dict.get("mcmc_nruns", Config.DEFAULT_MCMC_NRNS),
+        Config.DEFAULT_MCMC_NRNS,
+    )
+    # params_dict is a stored job (plus whatever the Advanced panel chose to
+    # override), so an absent key means the job predates the setting and ran
+    # without the stop rule. Defaulting to True here would re-run an old
+    # analysis under settings it never had.
+    mcmc_stop_early = _bool_param(params_dict, "mcmc_stop_early", False)
+    # The default maximum is only for a run that can stop itself.
+    default_generations = (
+        Config.DEFAULT_MCMC_GENERATIONS if mcmc_stop_early and mcmc_nruns > 1
+        else Config.DEFAULT_MCMC_GENERATIONS_FIXED_RUN
+    )
+
     tree_params = TreeBuilderParams(
         method=tree_method,
         model=params_dict.get("tree_model") or default_model,
@@ -518,13 +535,10 @@ def build_recompute_job_params(
             if tree_method == "iqtree" else 0
         ),
         mcmc_generations=_int_param(
-            params_dict.get("mcmc_generations", Config.DEFAULT_MCMC_GENERATIONS),
-            Config.DEFAULT_MCMC_GENERATIONS,
+            params_dict.get("mcmc_generations", default_generations),
+            default_generations,
         ),
-        mcmc_nruns=_int_param(
-            params_dict.get("mcmc_nruns", Config.DEFAULT_MCMC_NRNS),
-            Config.DEFAULT_MCMC_NRNS,
-        ),
+        mcmc_nruns=mcmc_nruns,
         mcmc_nchains=_int_param(
             params_dict.get("mcmc_nchains", Config.DEFAULT_MCMC_CHAINS),
             Config.DEFAULT_MCMC_CHAINS,
@@ -533,11 +547,7 @@ def build_recompute_job_params(
             params_dict.get("mcmc_burnin_fraction", Config.DEFAULT_MCMC_BURNIN_FRACTION),
             Config.DEFAULT_MCMC_BURNIN_FRACTION,
         ),
-        # params_dict is a stored job (plus whatever the Advanced panel chose to
-        # override), so an absent key means the job predates the setting and ran
-        # without the stop rule. Defaulting to True here would re-run an old
-        # analysis under settings it never had.
-        mcmc_stop_early=_bool_param(params_dict, "mcmc_stop_early", False),
+        mcmc_stop_early=mcmc_stop_early,
         run_preset=params_dict.get("run_preset", "fast_good"),
         bootstrap_preset=params_dict.get("bootstrap_preset", "standard"),
         bootstrap_cap=params_dict.get("bootstrap_cap"),
@@ -746,7 +756,7 @@ def _read_editable_tree(job_dir: Path, tree_json: Dict, what: str = "edit"):
     prune silently lost. Before 2026-09-23 turning midpoint rooting off did
     exactly that; this also repairs trees that were left in that state.
     """
-    tree = Phylo.read(str(_editable_tree_input_path(job_dir, what)), "newick")
+    tree = read_newick(_editable_tree_input_path(job_dir, what))
     removed = _drop_pruned_tips(tree, tree_json)
     if removed:
         logger.warning(
@@ -862,7 +872,7 @@ def prune_taxa(job_dir: Path, tree_json: Dict, taxa_names: List[str]) -> Dict:
     input_path = _editable_tree_input_path(job_dir, "prune")
 
     try:
-        tree = Phylo.read(str(input_path), "newick")
+        tree = read_newick(input_path)
         
         # We need to prune multiple nodes. 
         targets = {name for name in taxa_names if name}
@@ -1832,7 +1842,7 @@ def undo_midpoint_root(job_dir: Path, tree_json: Dict) -> Dict:
     builder_newick = _builder_rooted_newick(job_dir, tree_json)
 
     try:
-        tree = Phylo.read(StringIO(builder_newick), "newick")
+        tree = read_newick(StringIO(builder_newick))
         _drop_pruned_tips(tree, tree_json)
 
         # Ladderize for consistent display
@@ -1879,11 +1889,8 @@ def undo_midpoint_root(job_dir: Path, tree_json: Dict) -> Dict:
         logger.error(f"Undo midpoint root failed: {e}")
         raise
 
-def extract_pruned_fasta(original_fasta: Path, tree_json: Dict, output_fasta: Path) -> None:
-    """
-    Write a new FASTA file containing only sequences corresponding to non-pruned tips.
-    Use original_name to map FASTA headers.
-    """
+def _unpruned_records(original_fasta: Path, tree_json: Dict) -> List:
+    """The FASTA records whose tips were not pruned (matched by original name)."""
     def clean_label(label) -> Optional[str]:
         if label is None:
             return None
@@ -1911,9 +1918,31 @@ def extract_pruned_fasta(original_fasta: Path, tree_json: Dict, output_fasta: Pa
             }
             if record_labels.isdisjoint(pruned_taxa):
                 sequences.append(record)
-                
+    return sequences
+
+
+def extract_pruned_fasta(original_fasta: Path, tree_json: Dict, output_fasta: Path) -> None:
+    """
+    Write a new FASTA file containing only sequences corresponding to non-pruned tips.
+    Use original_name to map FASTA headers.
+    """
+    sequences = _unpruned_records(original_fasta, tree_json)
     with open(output_fasta, "w") as f:
         SeqIO.write(sequences, f, "fasta")
+
+
+def recompute_prealigned_error(job_dir: Path) -> Optional[str]:
+    """Why a recompute of this job cannot skip alignment, or None when it can."""
+    from app.services.tree_io import read_tree_state_readonly
+    from app.services.tree_parameter_validation import unequal_alignment_lengths
+
+    input_raw = job_dir / "input" / "input_raw.fasta"
+    if not input_raw.is_file():
+        return None
+    records = _unpruned_records(input_raw, read_tree_state_readonly(job_dir))
+    found = unequal_alignment_lengths(
+        (record.description, len(record.seq)) for record in records)
+    return found[0] if found else None
 
 
 def _clean_fasta_label(label) -> Optional[str]:
@@ -3112,7 +3141,8 @@ def _recompute_tree_staged(
     # Read before installation moves the staged file: this is the only copy of
     # the tree as the builder rooted it, which the "original" rooting mode needs.
     builder_newick = Path(tree_pruned_newick).read_text().strip()
-    _install_recompute_outputs(job_dir, output_dir)
+    with job_files_lock(job_dir):
+        _install_recompute_outputs(job_dir, output_dir)
 
     # A recompute that asked for a NEW outgroup must root on it, not have the
     # builder's outgroup root overwritten by the viewer's older rooting choice.
@@ -3513,7 +3543,7 @@ def parse_newick_to_json(path: Path) -> Dict:
         return {"error": "BioPython missing"}
         
     try:
-        tree = Phylo.read(str(path), "newick")
+        tree = read_newick(path)
         return _clade_to_json(tree.root)
     except Exception as e:
         logger.error(f"Failed to parse Newick: {e}")
@@ -3737,7 +3767,7 @@ def initialize_tree(job_dir: Path) -> Path:
         return pruned_path
         
     try:
-        tree = Phylo.read(str(original_path), "newick")
+        tree = read_newick(original_path)
 
         # Save to pruned
         write_tree_file(tree, str(pruned_path), "newick")

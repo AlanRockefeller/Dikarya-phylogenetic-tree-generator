@@ -245,7 +245,7 @@ assert.strictEqual(viewer.mobileTouchState.menuActionListener, null, 'mobile nod
 // Alan 8/28/26 - A touch on a native action item must bypass tree-gesture bookkeeping so
 // phylotree's existing click callback executes for the most recently selected live node.
 const actionTarget = {
-    closest(selector) { return selector === '.phylotree-context-menu' ? contextMenu : null; }
+    closest(selector) { return selector.split(', ').includes('.phylotree-context-menu') ? contextMenu : null; }
 };
 menuTargets.add(actionTarget);
 const actionCalls = [];
@@ -281,6 +281,18 @@ const menuClick = pointer({
 viewer._clickListener(menuClick);
 assert.ok(!menuClick.prevented && !menuClick.stopped,
     'Navigate-mode touch clicks on node actions must reach the native menu callback');
+// Alan 1/2/27 - The "+ 31 identical" badge of a folded row opens it, in either mode, and
+// does not select the tip whose label it is in.
+const foldBadge = { closest(selector) { return selector.split(', ').includes('.fold-badge') ? foldBadge : null; } };
+['navigate', 'select'].forEach((mode) => {
+    viewer.setMobileInteractionMode(mode);
+    const tap = pointer({ pointerId: 31, target: foldBadge, button: 0, sourceCapabilities: { firesTouchEvents: true } });
+    viewer._handleTouchPointerDown(tap);
+    viewer._handleTouchPointerEnd(tap, false);
+    viewer._clickListener(tap);
+    assert.ok(!tap.prevented && !tap.stopped, `a tap on the fold badge reaches it in ${mode} mode`);
+});
+viewer.setMobileInteractionMode('navigate');
 const dismiss = viewer.mobileTouchState.menuDismissListener;
 dismiss({ target: actionTarget });
 assert.strictEqual(contextMenu.style.display, 'block', 'inside pointerdown does not dismiss before action click');
@@ -298,6 +310,36 @@ assert.strictEqual(viewer.mobileTouchState.menuActionListener, null, 'action dis
 
 viewer.mobileTouchState.lastTargetNode = null;
 assert.ok(!viewer.openMobileNodeActions(), 'a stale target cleared by redraw cannot open or invoke actions');
+
+// Alan 1/2/27 - Identical tips are folded by species. Those without one stay, and a search goes
+// on lighting up the row that stands for its match as rows are folded and opened.
+const folding = Object.create(Object.getPrototypeOf(viewer));
+const tips = ['A1 Amanita vidua', 'A2 Amanita vidua', 'clone 7', 'clone 8']
+    .map((name) => ({ data: { name } }));
+Object.assign(folding, {
+    allNodes: tips, tree: {}, focalTipName: null, _unfoldedTips: new Set(),
+    options: { foldIdentical: true, speciesNameOf: (label) => (label.match(/Amanita \w+/) || [null])[0] },
+    _zeroLengthPolytomyForTip: () => ({ tips }), _getNodeId: (tip) => tip.data.name,
+    _updateNodeStylesOnly() {}, _refreshSequenceFilterDisplay() {}
+});
+folding._applySequenceFilters();
+assert.deepStrictEqual(tips.map((tip) => Boolean(tip.notshown)), [false, true, false, false]);
+assert.strictEqual(folding.getFoldableTipCount(), 1);
+// The alignment gets the folded tip as well, but not one that a slider hides.
+Object.assign(folding, {
+    tree: { traverse_and_compute: (visit) => tips.forEach(visit) }, getSelectedNodes: () => tips.slice(0, 2)
+});
+tips[3].notshown = true;
+assert.deepStrictEqual(Array.from(folding.getVisibleTipOrder()), ['A1 Amanita vidua', 'A2 Amanita vidua', 'clone 7']);
+assert.deepStrictEqual(Array.from(folding.getSelectedTipNames()), ['A1 Amanita vidua', 'A2 Amanita vidua']);
+folding.applyFilter('A2');
+assert.deepStrictEqual(tips.map((tip) => Boolean(tip.__search_match)), [true, true, false, false]);
+folding.setFoldIdentical(false);
+assert.deepStrictEqual(tips.map((tip) => Boolean(tip.__search_match)), [false, true, false, false]);
+folding.setFoldIdentical(true);
+assert.deepStrictEqual(tips.map((tip) => Boolean(tip.__search_match)), [true, true, false, false]);
+folding.applyFilter('');
+assert.ok(tips.every((tip) => !tip.__search_match));
 
 // Alan 8/28/26 - Fit intentionally remains redraw-only; this harness does not claim visual D3 fitting.
 const source = fs.readFileSync(path.join(REPO, 'app/static/js/tree_viewer_phylotree_v2.js'), 'utf8');

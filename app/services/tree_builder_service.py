@@ -51,6 +51,7 @@ from app.services.tree_parameter_validation import (
 )
 from app.services.tree_io import (
     newick_file_to_nexus,
+    read_newick,
     reroot_preserving_support,
     write_tree_file,
 )
@@ -474,28 +475,22 @@ def _get_thread_count(params: TreeBuilderParams) -> int:
 
 
 def _make_log_callback(job_id: Optional[str], step: str, stream: str):
-    """Create a callback function for streaming output to Redis."""
-    if not job_id:
-        return None
+    """Callback that turns the tool's output into live updates on the status page."""
+    from app.services.tool_progress import live_output
 
-    from app.workers.events import publish_log
-
-    def callback(line: str):
-        publish_log(job_id, step, stream, line)
-
-    return callback
+    return live_output(job_id, step, stream)
 
 
 def _tool_time_limit_hours(config: Config, tool: str) -> float:
     return configured_tool_time_limit_hours(config, tool)
 
 
-def _tool_timeout_seconds(config: Config, tool: str) -> int:
-    return configured_tool_timeout_seconds(config, tool)
+def _tool_timeout_seconds(config: Config, tool: str, used: float = 0) -> int:
+    return configured_tool_timeout_seconds(config, tool, used)
 
 
-def _tool_limits(config: Config, tool: str, threads: int) -> Dict[str, Any]:
-    return configured_tool_limits(config, tool, threads)
+def _tool_limits(config: Config, tool: str, threads: int, used: float = 0) -> Dict[str, Any]:
+    return configured_tool_limits(config, tool, threads, used)
 
 
 def _resolve_seed(params: TreeBuilderParams) -> int:
@@ -921,10 +916,11 @@ def _run_moose(
     params: Any, # ResolvedRaxmlParams
     config: Config,
     task_logger,
-    job_id: str
+    job_id: str,
+    used: float = 0,
 ) -> Tuple[Optional[str], Path]:
     """
-    Run MOOSE model selection.
+    Run MOOSE model selection. ``used``: the seconds the network spent on it.
     Returns (best_model, alignment_path_to_use).
     Returns ``None`` for the model when MOOSE cannot provide a usable
     selection, so the caller keeps the model the user configured. The original
@@ -937,7 +933,8 @@ def _run_moose(
     
     prefix = str(alignment_fasta.parent / "moose_run")
     
-    # Constrained search space
+    # Constrained search space. The network's RAxML-NG app has the same DNA options built in
+    # (apps/raxml/app.py in the mycohome repository): change them together.
     # DNA: GTR, HKY, TN93. RHAS: G, I+G
     # AA: LG, JTT, WAG. RHAS: G, I+G
     if params.data_type == "DNA":
@@ -959,8 +956,10 @@ def _run_moose(
     ]
     
     if job_id:
+        from app.services.tool_progress import publish_status
         from app.workers.events import publish_command
         publish_command(job_id, "tree", cmd)
+        publish_status(job_id, "tree", "Testing substitution models")
     
     log_file = alignment_fasta.parent.parent / "logs" / "moose.log"
     # MOOSE model selection is RAxML-NG over the whole alignment, so it gets
@@ -968,7 +967,7 @@ def _run_moose(
     # and a wedged run here holds the single worker exactly as a wedged tree
     # search does -- before a tree has even been started.
     rc, stdout, stderr = run_command(
-        cmd, log_file=log_file, timeout=_tool_timeout_seconds(config, "RAxML")
+        cmd, log_file=log_file, timeout=_tool_timeout_seconds(config, "RAxML", used)
     )
     
     if rc != 0:
@@ -1002,6 +1001,9 @@ def _run_moose(
             if selected_model and base_model and base_model[0].isalpha():
                 task_logger.info(f"MOOSE selected model configuration: {raw_model}")
                 task_logger.info(f"Using MOOSE-selected model: {selected_model}")
+                if job_id:
+                    from app.services.tool_progress import publish_milestone
+                    publish_milestone(job_id, "tree", "model", f"Best-fit model: {selected_model}")
                 return selected_model, alignment_fasta
         except Exception as exc:
             task_logger.warning(f"Could not read MOOSE model output: {exc}")
@@ -1045,7 +1047,7 @@ def _root_on_requested_outgroup(output_newick: Path, output_nexus: Path, outgrou
     """
     from app.services.log_context import log_degradation
     try:
-        tree = Phylo.read(str(output_newick), "newick")
+        tree = read_newick(output_newick)
         tip = _resolve_outgroup_tip([c.name for c in tree.get_terminals()], outgroup)
         if tip is None:
             log_degradation(task_logger, "outgroup_not_in_tree",
@@ -1079,7 +1081,7 @@ def _reroot_tree_file_on_tip(tree_path: Path, tip_name: str) -> bool:
     from app.services.artifact_storage import default_file_mode
 
     tree_path = Path(tree_path)
-    tree = Phylo.read(str(tree_path), "newick")
+    tree = read_newick(tree_path)
     # Terminals only: an internal support label can spell the same text as a
     # tip (e.g. "82/99"), and find_clades() would return that clade first.
     target_clade = next((c for c in tree.get_terminals() if c.name == tip_name), None)
@@ -1212,19 +1214,61 @@ def _run_raxml(
         )
         resolved.bootstrap_cutoff = None
 
-    # 3. Handle MOOSE
-    moose_mapping = None
+    # 3. Handle Early Stopping Flag
+    if resolved.enable_early_stopping and not has_early_stop_support:
+        task_logger.warning("Early stopping requested but not supported/found in help. Disabling.")
+        resolved.enable_early_stopping = False
+        resolved.warnings.append(
+            "Early stopping was requested but is unsupported by the installed "
+            "RAxML-NG; it was disabled."
+        )
+
+    # 4. Prepare the input
+    from app.services import network_compute
+
+    run_moose = resolved.enable_moose and has_moose_support
+    prefix = str(output_newick.parent / "raxml_run")
+    log_file = output_newick.parent.parent / "logs" / "tree_builder.log"
+    sanitized_fasta = output_newick.parent / (
+        "raxml_input_moose_sanitized.fasta" if run_moose else "raxml_input_sanitized.fasta"
+    )
+    name_mapping = sanitize_fasta_headers(alignment_fasta, sanitized_fasta)
+
+    outgroup_tip = None
+    if resolved.outgroup:
+        from app.services.raxml_validator import resolve_outgroup_id
+        outgroup_tip = resolve_outgroup_id(resolved.outgroup, name_mapping)
+        if not HAS_BIOPYTHON:
+            raise RuntimeError("The requested outgroup rooting requires Biopython.")
+
+    network_problems: list[str] = []
+    network_seconds: list[float] = []
+
+    def build_on_network(**kwargs) -> bool:
+        return network_compute.raxml(
+            sanitized_fasta, prefix, resolved, RAXML_BOOTSTRAP_METRICS, config=config,
+            job_id=job_id, notice=_make_log_callback(job_id, "tree", "stdout"), log_file=log_file,
+            timeout=_tool_timeout_seconds(config, "RAxML", sum(network_seconds)),
+            spent=network_seconds, **kwargs,
+        )
+
+    # 5. Handle MOOSE
     model_selected_by = None
     moose_applied = False
+    built = False
 
     if resolved.enable_moose:
         if has_moose_support:
-            sanitized_fasta_moose = output_newick.parent / "raxml_input_moose_sanitized.fasta"
-            moose_mapping = sanitize_fasta_headers(alignment_fasta, sanitized_fasta_moose)
-
-            best_model, _ = _run_moose(
-                sanitized_fasta_moose, resolved, config, task_logger, job_id
-            )
+            # The network chooses the model and builds the tree in one go.
+            built = build_on_network(choose_model=True, problems=network_problems)
+            if built:
+                best_model = resolved.model
+                task_logger.info(f"Using MOOSE-selected model: {best_model}")
+            else:
+                best_model, _ = _run_moose(
+                    sanitized_fasta, resolved, config, task_logger, job_id,
+                    sum(network_seconds),
+                )
             if best_model:
                 resolved.model = best_model
                 model_selected_by = "MOOSE"
@@ -1254,39 +1298,17 @@ def _run_raxml(
             f"No usable model remained after model selection; applied the "
             f"{resolved.data_type} default {resolved.model}."
         )
-            
-    # 4. Handle Early Stopping Flag
-    if resolved.enable_early_stopping and not has_early_stop_support:
-        task_logger.warning("Early stopping requested but not supported/found in help. Disabling.")
-        resolved.enable_early_stopping = False
-        resolved.warnings.append(
-            "Early stopping was requested but is unsupported by the installed "
-            "RAxML-NG; it was disabled."
-        )
 
-    # 5. Prepare Main Run
-    prefix = str(output_newick.parent / "raxml_run")
+    # 6. Main Run
     threads = _get_thread_count(params)
-    
-    if moose_mapping:
-        sanitized_fasta = sanitized_fasta_moose
-        name_mapping = moose_mapping
-    else:
-        sanitized_fasta = output_newick.parent / "raxml_input_sanitized.fasta"
-        name_mapping = sanitize_fasta_headers(alignment_fasta, sanitized_fasta)
-
-    outgroup_tip = None
-    if resolved.outgroup:
-        from app.services.raxml_validator import resolve_outgroup_id
-        outgroup_tip = resolve_outgroup_id(resolved.outgroup, name_mapping)
-        if not HAS_BIOPYTHON:
-            raise RuntimeError("The requested outgroup rooting requires Biopython.")
-    
     cmd = _get_raxml_cmd(resolved, config, sanitized_fasta, prefix, threads)
-    
-    log_file = output_newick.parent.parent / "logs" / "tree_builder.log"
-    
-    if job_id:
+
+    if not built and network_compute.worth_another_try(network_problems):
+        built = build_on_network()
+
+    if built:
+        pass  # The files are where RAxML-NG would have put them.
+    elif job_id:
         from app.workers.events import publish_command
         publish_command(job_id, "tree", cmd)
         
@@ -1295,9 +1317,11 @@ def _run_raxml(
         exit_code, stats = run_command_streaming(
             cmd,
             stderr_path=log_file,
+            # The live view shows a summary, so the whole output belongs in the log.
+            stdout_tee_path=log_file,
             on_stdout_line=_make_log_callback(job_id, "tree", "stdout"),
             on_stderr_line=_make_log_callback(job_id, "tree", "stderr"),
-            **_tool_limits(config, "RAxML", threads),
+            **_tool_limits(config, "RAxML", threads, sum(network_seconds)),
         )
 
         if exit_code != 0:
@@ -1307,12 +1331,13 @@ def _run_raxml(
             )
     else:
         returncode, stdout, stderr = run_command(
-            cmd, log_file=log_file, timeout=_tool_timeout_seconds(config, "RAxML")
+            cmd, log_file=log_file,
+            timeout=_tool_timeout_seconds(config, "RAxML", sum(network_seconds)),
         )
         if returncode != 0:
             raise RuntimeError(tool_failure_message("RAxML", returncode))
             
-    # 6. Output Handling
+    # 7. Output Handling
     best_tree = Path(f"{prefix}.raxml.bestTree")
     # With --bs-metric fbp,tbe RAxML-NG writes one support tree per metric and
     # no bare .raxml.support; that name is kept as a fallback for a binary
@@ -1345,7 +1370,7 @@ def _run_raxml(
         tbe_tree_path = output_newick.with_name(f"{output_newick.stem}_tbe.newick")
         shutil.copy(support_tbe, tbe_tree_path)
     
-    # 7. Post-Processing: Outgroup Rerooting
+    # 8. Post-Processing: Outgroup Rerooting
     applied_outgroup = None
     if resolved.outgroup and HAS_BIOPYTHON:
         try:
@@ -1369,7 +1394,7 @@ def _run_raxml(
             "tree support is unavailable."
         )
 
-    # 8. Final Name Restoration & Nexus Conversion
+    # 9. Final Name Restoration & Nexus Conversion
     restore_tree_names(output_newick, name_mapping)
     _convert_newick_to_nexus(output_newick, output_nexus,
                              rooted=True if applied_outgroup else None)
@@ -1515,8 +1540,19 @@ def _run_iqtree(
         cmd.extend(["--alrt", str(alrt)])
 
     log_file = output_newick.parent.parent / "logs" / "tree_builder.log"
-    
-    if job_id:
+
+    from app.services import network_compute
+
+    network_seconds: list[float] = []
+    if network_compute.iqtree(
+        sanitized_fasta, prefix, model=_validate_iqtree_model(params.model),
+        data_type=_detect_alignment_type(alignment_fasta), seed=seed, bootstrap=bootstrap,
+        alrt=alrt, fast=fast, config=config, job_id=job_id,
+        notice=_make_log_callback(job_id, "tree", "stdout"), log_file=log_file,
+        timeout=_tool_timeout_seconds(config, "IQ-TREE"), spent=network_seconds,
+    ):
+        pass  # The files are where IQ-TREE would have put them.
+    elif job_id:
         # Publish command line (displayed in green)
         from app.workers.events import publish_command
         publish_command(job_id, "tree", cmd)
@@ -1524,9 +1560,10 @@ def _run_iqtree(
         exit_code, stats = run_command_streaming(
             cmd,
             stderr_path=log_file,
+            stdout_tee_path=log_file,  # as for RAxML-NG
             on_stdout_line=_make_log_callback(job_id, "tree", "stdout"),  # IQ-TREE writes progress to stdout
             on_stderr_line=_make_log_callback(job_id, "tree", "stderr"),
-            **_tool_limits(config, "IQ-TREE", threads),
+            **_tool_limits(config, "IQ-TREE", threads, sum(network_seconds)),
         )
 
         if exit_code != 0:
@@ -1535,7 +1572,8 @@ def _run_iqtree(
                     "IQ-TREE", exit_code, _tool_time_limit_hours(config, "IQ-TREE")))
     else:
         returncode, stdout, stderr = run_command(
-            cmd, log_file=log_file, timeout=_tool_timeout_seconds(config, "IQ-TREE")
+            cmd, log_file=log_file,
+            timeout=_tool_timeout_seconds(config, "IQ-TREE", sum(network_seconds)),
         )
 
         if returncode != 0:
@@ -1668,11 +1706,16 @@ _IQTREE_GAMMA_MODIFIER_RE = re.compile(r"^G\d*$")
 # posterior probabilities.
 MRBAYES_TARGET_SAMPLES_PER_RUN = 2000
 
-# Largest samplefreq used when the stop rule is on (see _run_mrbayes): every
-# 1,000 generations keeps an early stop well sampled, at the cost of up to
-# ngen/1,000 trees per run when a high ceiling is run out in full (~2.7 KB a
-# tree at 87 taxa, so ~54 MB per run at the 20M ceiling).
-MRBAYES_STOPRULE_MAX_SAMPLEFREQ = 1000
+# Largest samplefreq used when the stop rule is on (see _run_mrbayes). 500 is
+# what the old 1M default ceiling gave: small trees often stop at 400,000 to
+# 650,000 generations with a min ESS of only 200 to 300, so sampling half as
+# often would leave many of them under MRBAYES_MIN_ESS. The cost is up to
+# ngen/500 trees per run when a high ceiling is run out in full (~2.7 KB a tree
+# at 87 taxa, so ~108 MB per run at the 20M ceiling, before the weekly gzip).
+MRBAYES_STOPRULE_MAX_SAMPLEFREQ = 500
+# Same idea for the progress lines: ngen // 100 of a 20M ceiling is one line per
+# 200,000 generations, which a small tree may finish before printing three of.
+MRBAYES_STOPRULE_MAX_PRINTFREQ = 10_000
 
 # Standard convergence thresholds. ASDSF below 0.01 and PSRF within 0.02 of 1.0
 # are the values the MrBayes manual recommends; ESS >= 200 is the usual floor
@@ -1694,8 +1737,8 @@ MRBAYES_MIN_ESS = 200.0
 MRBAYES_NAN_MARKER = "Log likelihood nan"
 
 # An early-stopped run that missed ESS/PSRF is continued once, but bounded:
-# running on to the full ngen ceiling (1,000,000 by default) from a stop at
-# 20,000 is ~50x the work, on a worker that runs one job at a time. The
+# running on to the full ngen ceiling (20,000,000 by default) from a stop at
+# 400,000 is ~50x the work, on a worker that runs one job at a time. The
 # continuation ends at the EARLIEST of:
 #   - MRBAYES_CONTINUATION_MAX_FACTOR x the generations the first segment ran;
 #   - the length at which min ESS is predicted to reach MRBAYES_MIN_ESS (ESS
@@ -1878,6 +1921,9 @@ def _run_mrbayes_modelfinder(
     timeout = max(1, min(_tool_timeout_seconds(config, "IQ-TREE"), MRBAYES_MODELFINDER_MAX_SECONDS,
                          _tool_timeout_seconds(config, "MrBayes") // 2))
     stats: Dict[str, Any] = {}
+    from app.services import network_compute
+
+    network_compute.wait_for_turn(config, _make_log_callback(job_id, "tree", "stdout"))
     started = time.monotonic()
     try:
         if job_id:
@@ -1887,6 +1933,7 @@ def _run_mrbayes_modelfinder(
             exit_code, stats = run_command_streaming(
                 cmd,
                 stderr_path=log_file,
+                stdout_tee_path=log_file,  # as for RAxML-NG
                 on_stdout_line=_make_log_callback(job_id, "tree", "stdout"),
                 on_stderr_line=_make_log_callback(job_id, "tree", "stderr"),
                 timeout=timeout,
@@ -2208,8 +2255,8 @@ def _run_mrbayes(
 
     # DEFAULT_MCMC_GENERATIONS is a ceiling chosen on the assumption that the
     # stop rule will cut the run short. When it cannot -- one independent run --
-    # that ceiling turns into a promise to run the whole million generations,
-    # 20x the previous default, on a worker that runs one job at a time. Only
+    # that ceiling turns into a promise to run all of its generations, 100x the
+    # fixed-run default, on a worker that runs one job at a time. Only
     # the default is reduced; a generation count the user actually asked for is
     # always honoured.
     requested_ngen = int(params.mcmc_generations or 0)
@@ -2238,9 +2285,11 @@ def _run_mrbayes(
         # many samples an early stop keeps, and ESS cannot exceed that:
         # a 20M ceiling meant samplefreq 10,000, so no stop before ~2.7M
         # generations could ever reach ESS 200 (ljv4 stopped at 280,000 with
-        # 29 samples per run). Ceilings up to 2M are unaffected.
+        # 29 samples per run). Ceilings up to 1M are unaffected.
         samplefreq = min(samplefreq, MRBAYES_STOPRULE_MAX_SAMPLEFREQ)
     printfreq = max(100, ngen // 100)
+    if stop_early:
+        printfreq = min(printfreq, MRBAYES_STOPRULE_MAX_PRINTFREQ)
     # Checkpoints must fall on sampled generations or append=yes refuses the
     # continuation ("Error appending to previous run"): it keeps the samples up
     # to the checkpoint's generation P and then requires P // (samples - 1) ==
@@ -2367,7 +2416,23 @@ def _run_mrbayes(
         attempt_started = time.monotonic()
         remaining = max(1, int(budget - (attempt_started - started)))
 
-        if job_id:
+        # A run that continues from a checkpoint stays here, where the checkpoint is. One made on
+        # the network leaves none, so it is never continued: it ends with a convergence warning.
+        from app.services import network_compute
+
+        network_seconds: list[float] = []
+        built = not resume and network_compute.mrbayes(
+            sanitized_fasta, nexus_input, nst=nst, rates=rates, equal_frequencies=equal_freqs,
+            seed=seed, generations=ngen, runs=nruns, chains=nchains, sample_every=samplefreq,
+            burnin=float(burnin_value), stop_below=stopval if stop_early else None,
+            config=config, job_id=job_id, notice=_make_log_callback(job_id, "tree", "stdout"),
+            log_file=log_file, timeout=remaining, spent=network_seconds,
+        )
+        remaining = max(1, int(remaining - sum(network_seconds)))
+        if built:
+            exit_code, stdout = 0, ""
+            stats = {}
+        elif job_id:
             # Publish command line (displayed in green)
             from app.workers.events import publish_command
             publish_command(job_id, "tree", cmd)

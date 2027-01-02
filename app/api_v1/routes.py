@@ -40,6 +40,7 @@ from app.services.security_utils import validate_safe_file_path, coerce_bool
 from app.services.job_id_service import generate_job_id
 from app.services.raxml_validator import DEFAULT_BOOTSTRAP_CUTOFF
 from app.services.tree_parameter_validation import (
+    is_alignment,
     normalize_inherited_iqtree_ufboot_count,
     prealigned_input_error,
     recompute_tree_model,
@@ -49,6 +50,7 @@ from app.services.tree_parameter_validation import (
 from app.services.tree_edit_service import (
     MAX_TREE_TIP_NAME_LENGTH,
     NEWICK_UNSAFE_TIP_CHARS,
+    recompute_prealigned_error,
 )
 from app.workers.queue import enqueue_job, enqueue_recompute_job, prepare_phylo_job_params
 
@@ -169,7 +171,8 @@ PUBLIC_INPUT_TYPE_ALIASES = {
 }
 # No "iqtree_builtin": it runs `--align-only`, which no installed iqtree3
 # has, so such a job was accepted and then failed at ALIGN.
-VALID_ALIGNERS    = {"mafft", "muscle", "clustalo", "default"}
+# "none" uses the sequences as sent, for input that is already aligned.
+VALID_ALIGNERS    = {"mafft", "muscle", "clustalo", "default", "none"}
 VALID_TRIMMERS    = {"none", "trimal_gappy", "trimal", "bmge"}
 
 # Per-field limits used in both create and recompute paths. Kept in one place
@@ -605,6 +608,11 @@ def create_job():
                          "diagnostic_id": exc.diagnostic_id},
             )
 
+    # Alan 12/31/26 - An alignment sent without naming an aligner is used as it is.
+    already_aligned = "alignment_method" not in data and is_alignment(sequence_text)
+    if already_aligned:
+        aligner = "none"
+
     # `alignment_options` is a free-form dict consumed by the worker; we cap
     # only its shape and a rough byte size to keep it from being abused as
     # an exfiltration channel into stored job params.
@@ -833,7 +841,11 @@ def create_job():
             )
         return server_error(e, where="create_job.enqueue", write_may_have_committed=True)
 
-    return ok(serialize_job(job_record), status=202)
+    notice = {"notice": (
+        "These sequences are already aligned (equal lengths, with gaps), so they are "
+        "used as sent. To align them again, send alignment_method, e.g. \"mafft\"."
+    )} if already_aligned else None
+    return ok(serialize_job(job_record), status=202, meta=notice)
 
 
 def parse_utc_query_timestamp(raw):
@@ -1194,6 +1206,13 @@ def recompute_job(job_id):
             v, err = _validate_categorical(
                 "alignment_method", body["alignment_method"], VALID_ALIGNERS)
             if err: return err
+            if v == "none":
+                prealigned_error = recompute_prealigned_error(job_dir)
+                if prealigned_error:
+                    return error_response(
+                        code="validation_failed", message=prealigned_error, status=422,
+                        details={"field": "alignment_method"},
+                    )
             overrides["alignment_method"] = v
         if "trimming_method" in body:
             v, err = _validate_categorical(
@@ -1477,6 +1496,15 @@ def get_job_log(job_id, log_name):
     log_path = job_dir / "logs" / LOG_NAMES[log_name]
     if not validate_safe_file_path(log_path, job_dir / "logs"):
         return error_response(code="not_found", message="Log not available yet.", status=404)
+    if log_name == "tree_builder":
+        from io import BytesIO
+        from app.services.tool_progress import tree_builder_log
+        log_path = BytesIO(tree_builder_log(job_dir))
+    elif log_name == "pipeline":  # as in the internal route
+        from io import BytesIO
+        from app.services.log_context import without_key_details
+        text = log_path.read_text(encoding="utf-8", errors="replace")
+        log_path = BytesIO(without_key_details(text).encode("utf-8"))
     return send_file(log_path, mimetype="text/plain", as_attachment=False,
                      download_name=LOG_NAMES[log_name])
 
@@ -1717,7 +1745,8 @@ def job_events(job_id):
                             )
                             close_reason = "terminal_completion"
                             break
-                time.sleep(0.05)
+                if message is None:  # as in the internal stream
+                    time.sleep(0.05)
         except GeneratorExit:
             close_reason = "client_disconnect"
             raise

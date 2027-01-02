@@ -1274,6 +1274,18 @@ def _prepare_tree_job(preparation: Dict[str, Any], *, defer_after_ncbi_rerun: bo
         raise MushroomObserverError(
             "MycoMap returned fewer than 2 usable sequences; cannot build a tree.", status=422
         )
+    # Alan 12/31/26 - As in the iNaturalist flow: a common species that filled the hit
+    # lists is searched deeper, unless the user chose how many hits to add.
+    from app.services.common_species_service import (
+        LEFT_OUT_KEY, deepen_if_saturated, hit_limits_are_default,
+    )
+    if include_ncbi and preparation.get("include_local", True) and hit_limits_are_default(
+            preparation.get("mycomap_local_limit"), preparation.get("mycomap_ncbi_limit")):
+        payload = deepen_if_saturated(
+            payload, sequence, keep_observation=f"mo:{observation_id}",
+            include_types=bool(preparation.get("include_types", True)), progress=progress,
+        )
+        sequences = payload["sequences"]
     added, matched = _ensure_source_sequence(sequences, preparation)
     title = _job_title(observation_id, preparation.get("consensus_name"))
     sequence_metadata = _build_sequence_metadata(sequences)
@@ -1337,7 +1349,8 @@ def _prepare_tree_job(preparation: Dict[str, Any], *, defer_after_ncbi_rerun: bo
         list(details.get("warnings") or []) + list((payload or {}).get("warnings") or [])))
     if warnings:
         metrics["mycomap_refresh_warnings"] = warnings
-    return {"job_params": job_params, "metrics": metrics, "mycomap_blast_url": mycomap_url}
+    return {"job_params": job_params, "metrics": metrics, "mycomap_blast_url": mycomap_url,
+            LEFT_OUT_KEY: (payload or {}).get(LEFT_OUT_KEY) or []}
 
 
 def highlight_source_observation_tip(job_id: str, observation_id: int,

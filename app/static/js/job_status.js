@@ -62,6 +62,8 @@ class JobStatusClient {
             currentStepCard: document.getElementById('current-step-card'),
             currentStepName: document.getElementById('current-step-name'),
             currentStepDetail: document.getElementById('current-step-detail'),
+            // Alan 12/31/26 - One line, replaced in place, saying what the running tool is doing.
+            currentStepProgress: document.getElementById('current-step-progress'),
             currentStepTime: document.getElementById('current-step-time'),
             overviewFeed: document.getElementById('overview-feed'),
             terminalContent: document.getElementById('terminal-content'),
@@ -316,14 +318,6 @@ class JobStatusClient {
         // matched by key and left alone, so this both backfills a fresh page load
         // and fills in whatever was missed while a dropped stream reconnected.
 
-        // Alan 7/10/26 - Restore MycoMap refresh fallback warnings when a user opens or reloads the status page.
-        const mycomapRefreshWarnings = Array.isArray(job.meta?.mycomap_refresh_warnings)
-            ? job.meta.mycomap_refresh_warnings
-            : [];
-        mycomapRefreshWarnings.forEach(message => {
-            this.appendOverview({ message, icon: 'failed', key: `msg:${message}` });
-        });
-
         // Alan 8/5/26 - Tell the user when a job was auto-resubmitted after a server
         // restart. Without this the job silently starts over from step one and looks
         // like it stalled or lost progress.
@@ -354,6 +348,16 @@ class JobStatusClient {
             });
         }
 
+        // Alan 12/31/26 - The worker's own messages ("MycoMap results imported", milestones) were
+        // lost on a reload. They go back in between the steps, by time, with the keys live ones get.
+        const messages = [...(job.feed || [])];
+        const showMessagesUntil = (ts) => {
+            while (messages.length && messages[0].ts < ts) {
+                const note = messages.shift();
+                this.appendOverview({ ...note, key: note.key || `msg:${note.message}` });
+            }
+        };
+
         // 3. Backfill step events, in pipeline order, using the same keys the live
         // events use so nothing is shown twice.
         const stepOrder = ['input', 'orient', 'blast', 'its', 'align', 'trim', 'tree', 'post'];
@@ -370,6 +374,8 @@ class JobStatusClient {
             if (step.state === 'skipped') return;
             if (this._isQuietStep(stepKey) && step.state !== 'failed') return;
 
+            // Alan 12/31/26 - What came before this step.
+            showMessagesUntil(step.started_at);
             if (step.state === 'running' || step.state === 'done' || step.state === 'failed') {
                 const startItem = this.appendOverview({
                     message: `Starting ${label}...`,
@@ -381,8 +387,12 @@ class JobStatusClient {
                 // so a long alignment reads as working rather than stalled.
                 if (step.state === 'running' && job.status === 'running') {
                     this._setLiveEntry(startItem, step.started_at ? step.started_at * 1000 : null);
+                    // Alan 12/31/26 - Restore the progress line after a reload or reconnect.
+                    this.renderStepProgress(job.progress?.[stepKey]?.message);
                 }
             }
+            // Alan 12/31/26 - What came during it.
+            showMessagesUntil(step.ended_at);
 
             if (step.state === 'done') {
                 this.appendOverview({
@@ -400,6 +410,18 @@ class JobStatusClient {
                     key: `failed:${stepKey}`,
                 });
             }
+        });
+
+        // Alan 12/31/26 - What came after the last step that is over.
+        showMessagesUntil(Infinity);
+
+        // Alan 7/10/26 - Restore MycoMap refresh fallback warnings when a user opens or reloads the status page.
+        // Alan 12/31/26 - Moved below the messages, which have them too, with their time.
+        const mycomapRefreshWarnings = Array.isArray(job.meta?.mycomap_refresh_warnings)
+            ? job.meta.mycomap_refresh_warnings
+            : [];
+        mycomapRefreshWarnings.forEach(message => {
+            this.appendOverview({ message, icon: 'failed', key: `msg:${message}` });
         });
 
         // Alan 7/18/26 - Explain the otherwise silent wait before a queued Mushroom Observer job starts.
@@ -502,6 +524,11 @@ class JobStatusClient {
             case 'heartbeat':
                 this.handleHeartbeat(event);
                 break;
+            // Alan 12/31/26 - See app/services/tool_progress.py.
+            case 'progress':
+                this._noteActivity();
+                this.renderStepProgress(event.message);
+                break;
             case 'metric':
                 // Optional: could update specific UI elements
                 console.log('Metric:', event);
@@ -598,6 +625,8 @@ class JobStatusClient {
         // Add to overview
         this._noteActivity();
         this._freezeLiveEntry();
+        // Alan 12/31/26 - The tool has exited, so its last progress line no longer holds.
+        this.renderStepProgress('');
         // Alan 12/23/26 - See _isQuietStep.
         if (this._isQuietStep(event.step)) return;
         const started = this._stepStarts[event.step];
@@ -718,7 +747,17 @@ class JobStatusClient {
         return card;
     }
 
+    // Alan 12/31/26 - An empty message hides the line.
+    renderStepProgress(message) {
+        const el = this.elements.currentStepProgress;
+        if (!el) return;
+        el.textContent = message || '';
+        el.classList.toggle('hidden', !message);
+    }
+
     updateCurrentStep(name, detail, status) {
+        // Alan 12/31/26 - A new step starts without the old one's progress line.
+        this.renderStepProgress('');
         const card = this.setCurrentStepState(status);
         card.style.display = 'block';
 
@@ -728,6 +767,8 @@ class JobStatusClient {
 
     updateCurrentStepFailed(event) {
         this.setCurrentStepState('failed');
+        // Alan 12/31/26 - The error takes the place of the progress line.
+        this.renderStepProgress('');
 
         // Alan 12/23/26 - The step's label, not its key ("tree Failed").
         this.elements.currentStepName.textContent =
@@ -850,7 +891,7 @@ class JobStatusClient {
         if (!(info && info.state === 'waiting' && Number.isFinite(info.position))) return '';
 
         const bulk = info.lane === 'bulk';
-        const lane = bulk ? 'long-run queue' : 'queue';
+        const lane = bulk || info.lane === 'network' ? 'long-run queue' : 'queue';
         const ahead = info.position - 1;
         let text = ahead === 0
             ? `Queued: next in line in the ${lane}.`
@@ -1017,6 +1058,8 @@ class JobStatusClient {
         const card = this.setCurrentStepState('completed');
         this.elements.currentStepName.textContent = 'Pipeline Complete';
         this.elements.currentStepDetail.textContent = 'Ready to view results';
+        // Alan 12/31/26 - Nothing is running any more.
+        this.renderStepProgress('');
         // Alan 11/18/26 - A visitor returning to a finished job is not redirected, and the
         // View button sits at the foot of the page, far below the fold on a phone (one
         // visitor reopened this page twice and never reached the tree). Offer it in this
@@ -1279,6 +1322,10 @@ document.addEventListener('DOMContentLoaded', () => {
 
             const logText = await response.text();
             content.textContent = logText || '(Empty log)';
+
+            // Alan 12/31/26 - While the job runs its logs still grow, so opening the tab
+            // again fetches them again. The live terminal no longer repeats them.
+            if (!['completed', 'failed'].includes(window.jobStatusClient?.lastStatus)) return;
 
             // Mark as loaded
             if (logName === 'pipeline') window.pipelineLogLoaded = true;

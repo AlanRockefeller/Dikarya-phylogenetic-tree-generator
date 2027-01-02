@@ -1943,6 +1943,7 @@ def _run_mycomap_blast_request(data):
     from app.services.mycomap_org_service import (
         OrgResultError, ncbi_search_results, search_from_query,
     )
+    from app.services import background_requests
 
     # Alan 12/3/26 - A follow-up for the NCBI half of an earlier search, which
     # MycoMap.org had not finished when that search returned its local hits.
@@ -1956,6 +1957,12 @@ def _run_mycomap_blast_request(data):
             raise ValueError
         min_identity = max(50.0, min(100.0, min_identity))
         max_sequences = max(1, min(500, int(data.get('max_sequences', 50))))
+        # Alan 12/30/26 - The observation panels ask for MycoMap and GenBank hits
+        # separately; without this, max_sequences limits each source.
+        search_limits = {}
+        if data.get('ncbi_max_sequences') is not None:
+            search_limits['ncbi_max_sequences'] = max(
+                1, min(500, int(data['ncbi_max_sequences'])))
     except (TypeError, ValueError, OverflowError):
         return jsonify({"status": "error", "error": "Enter valid identity and result limits."}), 400
     include_types, include_types_ok = coerce_bool(data.get('include_types'), default=True)
@@ -1965,6 +1972,12 @@ def _run_mycomap_blast_request(data):
         # The first response normally carried the types already. Only one that had
         # no hits to compare them with says types_deferred, and then the page asks.
         include_types = False
+    # Alan 12/30/26 - The iNaturalist observation this sequence came from, so the
+    # finished search can be linked from it when it has no MycoMap BLAST yet.
+    inat_observation_id = str(data.get('inat_observation_id') or '').strip()
+    if inat_observation_id and not re.fullmatch(r"[1-9]\d{0,11}", inat_observation_id):
+        return jsonify({"status": "error", "error": "Invalid iNaturalist observation ID."}), 400
+    inat_field = None
 
     try:
         if ncbi_result_id is not None:
@@ -1982,8 +1995,15 @@ def _run_mycomap_blast_request(data):
         else:
             result = search_from_query(
                 query, min_identity=min_identity, max_sequences=max_sequences,
-                time_budget=200,
+                time_budget=200, on_progress=background_requests.report_progress,
+                **search_limits,
             )
+            if inat_observation_id:
+                from app.services.inaturalist_tree_service import (
+                    add_mycomap_blast_field_if_missing,
+                )
+                inat_field = add_mycomap_blast_field_if_missing(
+                    int(inat_observation_id), query, result['result_url'])
         ncbi_pending = "ncbi" in result.get("pending_sources", [])
         if ncbi_pending and not result.get("sequences"):
             # No local hit passed the cutoff and NCBI is still running: the
@@ -1996,6 +2016,7 @@ def _run_mycomap_blast_request(data):
                 "types_deferred": bool(include_types),
                 "ncbi_queue_position": result.get("ncbi_queue_position"),
                 "mycomap_blast_url": result["result_url"], "warnings": [],
+                "inat_field": inat_field,
                 "message": "MycoMap BLAST found no local sequences; NCBI results are still running.",
             })
         payload, err = gather_mycomap_sequences_for_queue(
@@ -2010,6 +2031,7 @@ def _run_mycomap_blast_request(data):
             body, status = err
             return jsonify(body), status
         payload['mycomap_blast_url'] = result['result_url']
+        payload['inat_field'] = inat_field
         payload['warnings'] = (list(result.get('warnings') or [])
                                + list(payload.get('warnings') or []))
         # Alan 12/3/26 - Name what came from where, and say when NCBI is still
@@ -2079,7 +2101,10 @@ def background_request_status(task_id):
                       "(the site may have restarted). Please try again."),
         }), 410
     if record.get("state") != "done":
-        return jsonify({"status": "running"}), 202
+        running = {"status": "running"}
+        if isinstance(record.get("progress"), dict):
+            running["progress"] = record["progress"]
+        return jsonify(running), 202
     response = current_app.response_class(
         record.get("body") or "", status=int(record.get("status") or 500),
         mimetype="application/json",
@@ -2568,6 +2593,8 @@ def gather_mycomap_sequences_for_queue(url, include_ncbi=True, include_local=Tru
         fetch_mycomap_fasta,
         get_mycomap_ncbi_queue_status,
         improve_mycomap_sequence_name,
+        NCBI_NOT_RUN_MESSAGE,
+        ncbi_search_not_run,
         normalize_mycomap_url,
         parse_mycomap_ncbi_fasta_header,
         prefer_local_mycomap_taxa,
@@ -2577,6 +2604,7 @@ def gather_mycomap_sequences_for_queue(url, include_ncbi=True, include_local=Tru
         validate_mycomap_url,
     )
     from app.services.fasta_utils import clean_dna_sequence
+    from app.services.parallel_calls import ParallelCall
 
     # Repair a link that arrived wrapped, without https:// or with a query or
     # fragment its page added, instead of refusing it; every later step (and
@@ -2699,6 +2727,23 @@ def gather_mycomap_sequences_for_queue(url, include_ncbi=True, include_local=Tru
                 "ncbi_queue_position": ncbi_queue_position,
                 "retryable": True,
             }, 409)
+    ncbi_not_run = ncbi_search_not_run(ncbi_queue_status)
+    if ncbi_not_run:
+        logger.info("event=mycomap.ncbi_not_run blast_id=%s", blast_id)
+        if not include_local:
+            return None, ({"status": "error", "error": NCBI_NOT_RUN_MESSAGE}, 422)
+    # Alan 12/31/26 - These two need only the BLAST id, so they run while the
+    # sequences download; the type search alone took over half of an import.
+    metrics_call = types_search = None
+    if provider == "com" and (include_ncbi or include_local):
+        metrics_call = ParallelCall(fetch_mycomap_blast_metrics, blast_id, source_url=url)
+    if include_types and blast_id:
+        from app.services.mycomap_org_service import TYPES_WAIT_SECONDS, start_types_search
+        types_budget = (
+            min(TYPES_WAIT_SECONDS, max(5, float(fetch_time_budget)))
+            if fetch_time_budget is not None else TYPES_WAIT_SECONDS
+        )
+        types_search = start_types_search(blast_id, time_budget=types_budget)
     if not include_ncbi and not include_local:
         result = {
             "sequences": [], "fasta_content": "", "ncbi_count": 0, "local_count": 0,
@@ -2724,7 +2769,7 @@ def gather_mycomap_sequences_for_queue(url, include_ncbi=True, include_local=Tru
                            "retryable": True}, 409)
     else:
         result = fetch_mycomap_fasta(
-            blast_id, include_ncbi and not ncbi_queued, include_local,
+            blast_id, include_ncbi and not ncbi_queued and not ncbi_not_run, include_local,
             time_budget=fetch_time_budget
         )
 
@@ -2836,8 +2881,7 @@ def gather_mycomap_sequences_for_queue(url, include_ncbi=True, include_local=Tru
     sequences = cleaned_sequences
     dropped_count = original_count - len(sequences)
 
-    metrics_by_key = ({} if provider == "org"
-                      else fetch_mycomap_blast_metrics(blast_id, source_url=url))
+    metrics_by_key = metrics_call.result() if metrics_call else {}
     query_tokens = set()
     query_sequences = []
     if filter_conflicting_local_fasta:
@@ -2977,16 +3021,10 @@ def gather_mycomap_sequences_for_queue(url, include_ncbi=True, include_local=Tru
     types_count = 0
     types_warning = None
     if include_types and blast_id:
-        from app.services.mycomap_org_service import (
-            TYPES_WAIT_SECONDS, fetch_type_hits,
-        )
-        types_budget = (
-            min(TYPES_WAIT_SECONDS, max(5, float(fetch_time_budget)))
-            if fetch_time_budget is not None else TYPES_WAIT_SECONDS
-        )
+        from app.services.mycomap_org_service import fetch_type_hits
         types_result = fetch_type_hits(
             blast_id, existing_sequences=sequences, time_budget=types_budget,
-            search_min_identity=search_min_identity,
+            search_min_identity=search_min_identity, search=types_search,
         )
         types_reason = str(types_result.get("reason") or "")
         # MycoMap.org answering that it has no such search (400/404/422) is an
@@ -3136,6 +3174,8 @@ def gather_mycomap_sequences_for_queue(url, include_ncbi=True, include_local=Tru
             f" -- WARNING: {named} results could not be retrieved from MycoMap, "
             f"so those sequences are missing. Try again in a moment."
         )
+    if ncbi_not_run:
+        msg += f" -- {NCBI_NOT_RUN_MESSAGE}"
     if result['errors']:
         msg += f" (warnings: {'; '.join(result['errors'])})"
     if types_warning:
@@ -3155,7 +3195,9 @@ def gather_mycomap_sequences_for_queue(url, include_ncbi=True, include_local=Tru
         "ncbi_count": result['ncbi_count'],
         "local_count": result['local_count'],
         "types_count": types_count,
-        "warnings": [types_warning] if types_warning else [],
+        "types_incomplete": bool(types_warning),
+        "warnings": [warning for warning in (
+            NCBI_NOT_RUN_MESSAGE if ncbi_not_run else None, types_warning) if warning],
         "failed_sources": failed_sources,
         "pending_sources": result.get("pending_sources", ["ncbi"] if ncbi_queued else []),
         "ncbi_queue_position": ncbi_queue_position,
@@ -4258,7 +4300,7 @@ def create_job():
     # DEFAULT_MCMC_GENERATIONS is a ceiling the stop rule is expected to end the
     # run well short of, and the stop rule needs two independent runs. A caller
     # who asks for one run and names no generation count would otherwise inherit
-    # the ceiling as a full-length run -- 5x the work, no early exit, on a worker
+    # the ceiling as a full-length run -- 100x the work, no early exit, on a worker
     # that runs one job at a time. Only the unrequested default is reduced.
     if (tree_method == "mrbayes"
             and data.get("mcmc_generations") in (None, "")
@@ -4889,6 +4931,7 @@ def job_comment_image_snippet(job_id):
             "width": image.width,
             "height": image.height,
             "focal": image.focal_name,
+            "focal_label": image.focal_label,
             "shown": image.shown,
             "total": image.total,
             "observations": observation_for_tip(job_dir, image.focal_name),
@@ -5563,6 +5606,18 @@ def rebuild_with_duplicates(job_id):
 @limiter.limit("6 per minute")
 def rebuild_with_import_filtered(job_id):
     """Start a new job with restorable records excluded by MycoMap import filters."""
+    return _rebuild_with_restored_records(job_id)
+
+
+@bp.route('/job/<job_id>/rebuild-with-similar-hits', methods=['POST'])
+@limiter.limit("6 per minute")
+def rebuild_with_similar_hits(job_id):
+    """Start a new job with every hit a deep search left out (common_species_service)."""
+    return _rebuild_with_restored_records(job_id, similar_hits=True)
+
+
+def _rebuild_with_restored_records(job_id, *, similar_hits=False):
+    """Queue a copy of a job with the records its import left out added back."""
     db_job, error_msg, status_code = check_job_access(job_id, mode="edit")
     if error_msg:
         return jsonify({"status": "error", "error": error_msg}), status_code
@@ -5579,10 +5634,14 @@ def rebuild_with_import_filtered(job_id):
         with open(input_info_path, "r") as handle:
             source_params = _json.load(handle)
 
-        mycomap_filters = (
-            (source_params.get("import_filter_details") or {}).get("mycomap") or {}
-        )
-        filtered_records = mycomap_filters.get("filtered_records") or []
+        if similar_hits:
+            from app.services.common_species_service import load_left_out_hits
+            filtered_records = load_left_out_hits(Config.JOB_DIR / job_id)
+        else:
+            mycomap_filters = (
+                (source_params.get("import_filter_details") or {}).get("mycomap") or {}
+            )
+            filtered_records = mycomap_filters.get("filtered_records") or []
         restored = [
             record for record in filtered_records
             if isinstance(record, dict) and str(record.get("sequence") or "").strip()
@@ -5591,6 +5650,8 @@ def rebuild_with_import_filtered(job_id):
             return jsonify({
                 "status": "error",
                 "error": (
+                    "The hits left out of this tree are no longer stored."
+                    if similar_hits else
                     "These import-filter records do not contain restorable sequence data. "
                     "Older jobs recorded their names and reasons only."
                 ),
@@ -5598,10 +5659,13 @@ def rebuild_with_import_filtered(job_id):
 
         job_params = dict(source_params)
         _append_restored_records(job_params, restored)
-        job_params["skip_observation_dedup"] = True
-        job_params["preserve_exact_duplicate_records"] = True
+        if not similar_hits:
+            # The left-out hits of a deep search were never deduplicated, so their
+            # GenBank and MycoMap copies of one observation are still merged.
+            job_params["skip_observation_dedup"] = True
+            job_params["preserve_exact_duplicate_records"] = True
         import_details = dict(job_params.get("import_filter_details") or {})
-        import_details.pop("mycomap", None)
+        import_details.pop("similar_hits" if similar_hits else "mycomap", None)
         job_params["import_filter_details"] = import_details
         job_params["input_type"] = "pasted_sequence"
         job_params["blast_mode"] = "off"
@@ -5610,10 +5674,12 @@ def rebuild_with_import_filtered(job_id):
         job_params.pop("_mo_tree_preparation", None)
         job_params["notes"] = (
             f"Rebuild of {job_id} including {len(restored)} sequence"
-            f"{'' if len(restored) == 1 else 's'} excluded by import filters"
+            f"{'' if len(restored) == 1 else 's'} "
+            f"{'left out as near-identical' if similar_hits else 'excluded by import filters'}"
         )
         job_params["rebuilt_from_job_id"] = job_id
-        job_params["import_filtered_rebuild"] = True
+        if not similar_hits:
+            job_params["import_filtered_rebuild"] = True
 
         prepare_phylo_job_params(job_params)
         new_job_id = generate_job_id()
@@ -5628,7 +5694,8 @@ def rebuild_with_import_filtered(job_id):
                 "alignment_method": job_params.get("alignment_method"),
                 "trimming_method": job_params.get("trimming_method"),
                 "rebuilt_from_job_id": job_id,
-                "restored_import_filtered_count": len(restored),
+                ("restored_similar_hits_count" if similar_hits
+                 else "restored_import_filtered_count"): len(restored),
             },
         )
         if db_job is not None and db_job.user_id:
@@ -6426,7 +6493,8 @@ def download_mrbayes_files(job_id):
         return jsonify({"status": "error", "error": error_msg}), status_code
 
     from io import BytesIO
-    from zipfile import ZIP_DEFLATED, ZipFile
+    from shutil import copyfileobj
+    from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
     from app.services.fasta_utils import NAME_MAP_FILENAME
 
@@ -6434,10 +6502,11 @@ def download_mrbayes_files(job_id):
     tree_dir = job_dir / "tree"
     files = []
     if tree_dir.exists() and tree_dir.is_dir():
-        files = [
-            path for path in sorted(tree_dir.glob("mrbayes_input.nex*"))
-            if not path.name.endswith("~") and validate_safe_file_path(path, job_dir)
-        ]
+        # Older runs are stored gzipped; the reader gets MrBayes' own files.
+        names = {path.name.removesuffix(".gz") for path in tree_dir.glob("mrbayes_input.nex*")}
+        stored = [resolve_artifact(tree_dir / name) for name in sorted(names)
+                  if not name.endswith(("~", ".tmp"))]
+        files = [path for path in stored if path and validate_safe_file_path(path, job_dir)]
     if not files:
         return jsonify({
             "status": "error",
@@ -6447,7 +6516,12 @@ def download_mrbayes_files(job_id):
     archive = BytesIO()
     with ZipFile(archive, "w", compression=ZIP_DEFLATED) as zip_file:
         for path in files:
-            zip_file.write(path, arcname=path.name)
+            name = path.name.removesuffix(".gz")
+            info = ZipInfo.from_file(path, arcname=name)
+            info.compress_type = ZIP_DEFLATED
+            # info holds the stored file's size, which for a gzipped one says nothing of its own.
+            with open_artifact(tree_dir / name, "rb") as source, zip_file.open(info, "w", force_zip64=True) as target:
+                copyfileobj(source, target, 1024 * 1024)
         name_map = _mrbayes_name_map_text(job_dir)
         if name_map:
             zip_file.writestr(NAME_MAP_FILENAME, name_map)
@@ -7399,9 +7473,9 @@ def _build_snapshot(job_id: str) -> dict:
 
     # Get RQ job meta
     try:
-        from app.workers.queue import get_queue
-        q = get_queue()
-        rq_job = q.fetch_job(job_id)
+        # Whichever queue it is on: a MrBayes or RAxML job is not on the default one.
+        from app.workers.queue import _fetch_phylo_job
+        rq_job = _fetch_phylo_job(job_id)
         if rq_job and rq_job.meta:
             job_info["meta"] = rq_job.meta
     except Exception:
@@ -7471,12 +7545,20 @@ def _build_snapshot(job_id: str) -> dict:
                 f"/api/job/{job_id}/download/alignment/inspection"
             )
     
-    # Read log tails (generous limits to capture most output for completed jobs)
+    from app.services import tool_progress
+    job_info["progress"] = tool_progress.latest(job_id)
+    job_info["feed"] = tool_progress.feed(job_id)
+
+    # Read log tails (generous limits to capture most output for completed jobs).
+    # Not pipeline.log: it is written for troubleshooting, and has its own tab.
     logs_dir = job_dir / "logs"
     log_tails = {
-        "pipeline": _read_log_tail(logs_dir / "pipeline.log", max_lines=500),
-        "alignment": _read_log_tail(logs_dir / "alignment.log", max_lines=500),
-        "tree_builder": _read_log_tail(logs_dir / "tree_builder.log", max_lines=1000),
+        "alignment": tool_progress.worth_showing(
+            "align", _read_log_tail(logs_dir / "alignment.log", max_lines=500)),
+        # The limit is on what is shown: MrBayes ends with 3,000 lines of tables,
+        # which are hidden, and what matters comes before them.
+        "tree_builder": tool_progress.worth_showing("tree", _read_log_tail(
+            logs_dir / "tree_builder.log", max_bytes=1_000_000, max_lines=20000))[-1000:],
     }
     
     return {
@@ -7706,8 +7788,11 @@ def job_events_stream(job_id):
                             close_reason = "terminal_completion"
                             break
                 
-                # Brief sleep to prevent CPU spin (50-100ms effective with pubsub timeout)
-                time.sleep(0.05)
+                # Brief sleep to prevent CPU spin (50-100ms effective with pubsub timeout).
+                # Not after a message: that held the stream to 20 a second, so a tool
+                # with much to say left the page many seconds behind.
+                if message is None:
+                    time.sleep(0.05)
         
         except GeneratorExit:
             close_reason = "client_disconnect"
@@ -7796,6 +7881,23 @@ def download_log(job_id, log_name):
     
     if not validate_safe_file_path(log_path, job_dir / "logs"):
         return jsonify({"status": "error", "error": "Log file not found or invalid"}), 404
+
+    if log_name == "tree_builder":
+        from io import BytesIO
+        from app.services.tool_progress import tree_builder_log
+        return send_file(
+            BytesIO(tree_builder_log(job_dir)),
+            mimetype="text/plain",
+            as_attachment=True,
+            download_name=f"{job_id}_{log_files[log_name]}"
+        )
+
+    if log_name == "pipeline":
+        # Jobs from before 2026-12-31 have details of the API keys in theirs.
+        from io import BytesIO
+        from app.services.log_context import without_key_details
+        text = log_path.read_text(encoding="utf-8", errors="replace")
+        log_path = BytesIO(without_key_details(text).encode("utf-8"))
     
     return send_file(
         log_path,

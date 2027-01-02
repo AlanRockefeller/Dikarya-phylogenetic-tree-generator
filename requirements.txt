@@ -18,7 +18,7 @@ biopython==1.87
     # via -r requirements.in
 blinker==1.9.0
     # via flask
-certifi==2025.11.12
+certifi==2026.11.20
     # via
     #   httpcore
     #   httpx
@@ -90,7 +90,7 @@ jiter==0.16.0
     # via anthropic
 limits==5.6.0
     # via flask-limiter
-mako==1.3.12
+mako==1.4.3
     # via alembic
 markupsafe==3.0.3
     # via
@@ -120,7 +120,7 @@ packaging==25.0
     #   gunicorn
     #   limits
     #   onnxruntime
-pillow==12.3.0
+pillow==13.0.0
     # via rapidocr-onnxruntime
 protobuf==7.36.2
     # via onnxruntime
@@ -152,12 +152,12 @@ pyyaml==6.0.3
     # via rapidocr-onnxruntime
 rapidocr-onnxruntime==1.4.4
     # via -r requirements.in
-regex==2026.9.29
-    # via -r requirements.in
 redis==7.1.0
     # via
     #   -r requirements.in
     #   rq
+regex==2026.9.29
+    # via -r requirements.in
 requests==2.33.0
     # via -r requirements.in
 rq==2.6.1
@@ -189,9 +189,9 @@ typing-extensions==4.15.0
     #   typing-inspection
 typing-inspection==0.4.4
     # via pydantic
-urllib3==2.7.0
+urllib3==2.8.1
     # via requests
-werkzeug==3.1.6
+werkzeug==3.1.9
     # via
     #   flask
     #   flask-login

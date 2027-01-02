@@ -294,6 +294,19 @@ def _in_web_request() -> bool:
         return False
 
 
+def _says_no_such_record(response) -> bool:
+    """True for efetch's 400 about ids it does not hold ("Failed to retrieve sequence: X").
+
+    Alan 12/31/26 - That is NCBI's answer, not a failure, and every caller
+    reports it itself; archiving it put a specimen number that looks like an
+    accession (LK11912000) in errors.log each time its tree was opened. NCBI
+    writes the message with a space after every letter.
+    """
+    if response.status_code != 400:
+        return False
+    return "failedtoretrievesequence:" in re.sub(r"\s+", "", response.text or "").lower()
+
+
 def _ncbi_request(method: str, url: str, max_retries: int = 5, deadline=None, **kwargs) -> requests.Response:
     """
     Helper to perform NCBI requests with:
@@ -362,7 +375,7 @@ def _ncbi_request(method: str, url: str, max_retries: int = 5, deadline=None, **
             kwargs["timeout"] = _clamp_timeout(kwargs.get("timeout"), remaining)
         try:
             response = requests.request(method, url, **kwargs)
-            if response.status_code >= 400:
+            if response.status_code >= 400 and not _says_no_such_record(response):
                 record_requests_failure(response)
             
             # Check for 429 Too Many Requests
@@ -1869,26 +1882,31 @@ def _build_header(record: Dict, display_organism: Optional[str] = None) -> str:
 MYCOMAP_CURATION_BUDGET_SECONDS = 10.0
 
 
-def _mycomap_curated_names(accessions: List[str]) -> Dict[str, str]:
-    """MycoMap.org's curated name per bare accession; {} when unavailable.
+def _mycomap_row_names(accessions: List[str]) -> Tuple[Dict[str, str], Dict[str, str]]:
+    """MycoMap.org's ``(curated, uncurated)`` names per bare accession; empty when unavailable.
 
     Best effort, inside the current request budget: GenBank's names stand
     whenever MycoMap.org cannot answer in time. tests/conftest.py stubs this
     out so the suite never reaches mycomap.org.
     """
     if not accessions:
-        return {}
+        return {}, {}
     try:
         budget = MYCOMAP_CURATION_BUDGET_SECONDS
         remaining = _remaining_budget()
         if remaining is not None:
             budget = min(budget, remaining)
-        from app.services.mycomap_org_service import _curated_genbank_names
-        return _curated_genbank_names(accessions, deadline=time.monotonic() + budget)
+        from app.services.mycomap_org_service import _genbank_row_names
+        return _genbank_row_names(accessions, deadline=time.monotonic() + budget)
     except Exception as exc:  # a label lookup must never fail the fetch
         logger.warning("event=genbank.mycomap_curation_skipped count=%s error=%s",
                        len(accessions), exc)
-        return {}
+        return {}, {}
+
+
+def _mycomap_curated_names(accessions: List[str]) -> Dict[str, str]:
+    """MycoMap.org's curated name per bare accession; {} when unavailable."""
+    return _mycomap_row_names(accessions)[0]
 
 
 def fetch_fasta_for_accessions(accessions: List[str]) -> str:

@@ -31,6 +31,7 @@ from app.services.log_context import (
 from app.services.tree_parameter_validation import validate_iqtree_ufboot_count
 from app.services.security_utils import validate_job_id
 from app.services.subprocess_utils import ToolExecutionError, log_tool_failure
+from app.workers.queue import SLOW_QUEUES
 from app.workers.events import (
     STEP_INPUT, STEP_ORIENT, STEP_BLAST, STEP_ITS, STEP_ALIGN, STEP_TRIM, STEP_TREE, STEP_POST,
     STATE_QUEUED, STATE_RUNNING, STATE_DONE, STATE_SKIPPED, STATE_FAILED,
@@ -70,13 +71,15 @@ def _tree_page_path(job_id):
 def _publish_org_refresh_progress(job, wait_details):
     """Share each MycoMap.org rerun's state with the browser that polls this job.
 
-    Only fixed source names and states are stored -- nothing from the result --
-    because get_job_status() returns this to the browser as ``progress``.
+    Only fixed source names and states and the queue position are stored --
+    nothing from the result -- because get_job_status() returns this to the
+    browser as ``progress``.
     """
     if not job:
         return
     progress = dict(job.meta.get("mycomap_refresh_progress") or {})
     progress.update(wait_details.get("org_source_states") or {})
+    progress["ncbi_queue_position"] = wait_details.get("org_ncbi_queue_position")
     job.meta["mycomap_refresh_progress"] = progress
     job.save_meta()
 
@@ -176,9 +179,17 @@ def summarize_job_params(job_params: dict) -> dict:
     return summary
 
 
+class _JobLogHandler(logging.FileHandler):
+    """Anyone with the job's link can open this file."""
+
+    def format(self, record):
+        from app.services.log_context import without_key_details
+        return without_key_details(super().format(record))
+
+
 def _add_job_log_handler(job_id, log_file):
     """Capture all service logs for this job, without cross-job leakage."""
-    handler = logging.FileHandler(log_file)
+    handler = _JobLogHandler(log_file)
     handler.addFilter(JobContextFilter(job_id))
     # UTC, matching every other Dikarya log timestamp and what the log digest
     # assumes when it reads a timestamp carrying no offset.
@@ -220,8 +231,9 @@ def validate_pipeline_outputs(job_dir, job_params, logger_obj=logger,
                               recompute: bool = False) -> dict:
     """Check completed artifacts without modifying them or job status."""
     from io import StringIO
-    from Bio import Phylo, SeqIO
+    from Bio import SeqIO
     from app.services.log_context import log_degradation
+    from app.services.tree_io import read_newick
 
     if recompute:
         required = [
@@ -288,7 +300,7 @@ def validate_pipeline_outputs(job_dir, job_params, logger_obj=logger,
     tree_path = required[3]
     if tree_path.is_file() and tree_path.stat().st_size:
         try:
-            tree = Phylo.read(StringIO(tree_path.read_text(errors="replace")), "newick")
+            tree = read_newick(StringIO(tree_path.read_text(errors="replace")))
             terminal_count = len(tree.get_terminals())
             tip_names = [str(tip.name or "") for tip in tree.get_terminals()]
             tree_quality = _summarize_tree_quality(
@@ -806,7 +818,7 @@ def remap_outgroup_to_final_header(job_params: dict, header_map,
     return final
 
 
-def apply_mycomap_names_to_job(job_params: dict, fasta_text: str) -> tuple[str, bool, int]:
+def apply_mycomap_names_to_job(job_params: dict, fasta_text: str) -> tuple[str, bool, int, int]:
     """Give GenBank-accession tips MycoMap's curated name before alignment.
 
     Alan 12/21/26 - MycoMap's names override GenBank's, but until now only on
@@ -820,8 +832,9 @@ def apply_mycomap_names_to_job(job_params: dict, fasta_text: str) -> tuple[str, 
     The stored submitted FASTA, the metadata rows and the outgroup follow a
     renamed header, as they do for a label the observation dedup merged, so a
     rebuild starts from the names the tree shows. Returns ``(fasta_text,
-    job_params_changed, renamed_count)``. Best effort: any failure leaves the
-    labels as submitted and never fails the job.
+    job_params_changed, renamed_count, species_named_count)``; the last counts
+    "Genus sp." labels given the species GenBank now files the record under. Best
+    effort: any failure leaves the labels as submitted and never fails the job.
     """
     try:
         from app.services.mycomap_name_service import (
@@ -833,20 +846,20 @@ def apply_mycomap_names_to_job(job_params: dict, fasta_text: str) -> tuple[str, 
         new_headers = result.get("new_headers") or {}
         changed = record_name_details(job_params, result)
         if not new_headers:
-            return fasta_text, changed, 0
+            return fasta_text, changed, 0, 0
         stored = job_params.get("sequence")
         if isinstance(stored, str) and stored.strip():
             job_params["sequence"] = rename_headers_in_fasta(stored, new_headers)
         follow_renames_in_metadata(job_params.get("sequence_metadata"), new_headers)
         remap_outgroup_to_final_header(
             job_params, result.get("header_map"), cause="the MycoMap name override")
-        return result["text"], True, len(new_headers)
+        return result["text"], True, result["renamed"], result["species_named"]
     except Exception:
         logger.warning(
             "event=mycomap_names.failed The GenBank tips were not compared with "
             "MycoMap's names; their labels are as submitted.", exc_info=True,
         )
-        return fasta_text, False, 0
+        return fasta_text, False, 0, 0
 
 
 def dedupe_and_uniquify_fasta(fasta_text: str) -> tuple[str, dict]:
@@ -1542,6 +1555,7 @@ def _defer_for_inat_rate_limit(job, job_id: str, exc: Exception) -> Optional[Ret
         "detail": detail,
     })
     job.meta["current_step"] = STEP_INPUT
+    job.meta["deferred"] = True
     job.save_meta()
     db_job = Job.query.get(job_id)
     if db_job:
@@ -1683,7 +1697,10 @@ def run_phylo_job(job_params: dict) -> dict:
                 db.session.commit()
             
             # Initialize job meta for SSE
+            resumed = False
             if job:
+                # Set only by a deferral, whose Activity Feed this run goes on with.
+                resumed = bool(job.meta.pop("deferred", False))
                 job.meta["steps"] = get_initial_steps_meta()
                 job.meta["current_step"] = None
                 job.meta["current_tool"] = None
@@ -1740,7 +1757,7 @@ def run_phylo_job(job_params: dict) -> dict:
                 job.save_meta()
             
             # Publish job running
-            publish_job_running(job_id)
+            publish_job_running(job_id, resumed=resumed)
             # Same text and key as the line job_status.js rebuilds from
             # started_at, so a reload does not show the start twice.
             publish_overview(job_id, "Job started", key="job:started")
@@ -1821,7 +1838,7 @@ def run_phylo_job(job_params: dict) -> dict:
                                 # Batches share MycoMap's capacity; a single tree
                                 # on the high lane is never held back by them.
                                 throttle_mycomap_creation=bool(
-                                    job and getattr(job, "origin", None) == "phylo_bulk"
+                                    job and getattr(job, "origin", None) in SLOW_QUEUES
                                 ),
                                 # Each deferred poll re-enters here; reuse this
                                 # job's own copy of the observation between polls.
@@ -2079,6 +2096,7 @@ def run_phylo_job(job_params: dict) -> dict:
                             "detail": waiting_message,
                         })
                         job.meta["current_step"] = STEP_INPUT
+                        job.meta["deferred"] = True
                         job.save_meta()
 
                     for warning in refresh_warnings:
@@ -2103,6 +2121,9 @@ def run_phylo_job(job_params: dict) -> dict:
                     return Retry(max=max_retry_attempts, interval=wait_seconds)
 
                 job_params = prepared["job_params"]
+                if prepared.get("left_out_hits"):
+                    from app.services.common_species_service import save_left_out_hits
+                    save_left_out_hits(job_dir, prepared["left_out_hits"])
                 # The iNaturalist and Mushroom Observer flows assemble their
                 # sequences here, in the worker, so the observation dedup that
                 # prepare_phylo_job_params() runs at submit time saw an empty
@@ -2459,8 +2480,8 @@ def run_phylo_job(job_params: dict) -> dict:
             # from the names the tree will show.
             submitted_outgroup = job_params.get("outgroup")
             submitted_headers = [header for header, _seq in parse_fasta_records(final_fasta)]
-            final_fasta, names_changed, names_replaced = apply_mycomap_names_to_job(
-                job_params, final_fasta)
+            final_fasta, names_changed, names_replaced, species_named = (
+                apply_mycomap_names_to_job(job_params, final_fasta))
             if names_changed:
                 _save_job_params(input_info_path, job_params)
             if names_replaced:
@@ -2468,6 +2489,13 @@ def run_phylo_job(job_params: dict) -> dict:
                     job_id,
                     f"Replaced GenBank's name with MycoMap's curated name on "
                     f"{names_replaced} record{'' if names_replaced == 1 else 's'}",
+                    icon=STATE_DONE,
+                )
+            if species_named:
+                publish_overview(
+                    job_id,
+                    "Used GenBank's species name in place of a \u201csp.\u201d placeholder on "
+                    f"{_count_noun(species_named, 'record')}",
                     icon=STATE_DONE,
                 )
             if job_params.get("preserve_exact_duplicate_records"):
@@ -2867,7 +2895,6 @@ def run_phylo_job(job_params: dict) -> dict:
                 job_params.get("bootstrap", Config.DEFAULT_BOOTSTRAPS),
             )
             bootstrap = int(bootstrap)
-            mcmc_gens = int(job_params.get("mcmc_generations", Config.DEFAULT_MCMC_GENERATIONS))
             mcmc_runs = int(job_params.get("mcmc_nruns", Config.DEFAULT_MCMC_NRNS))
             mcmc_chains = int(job_params.get("mcmc_nchains", Config.DEFAULT_MCMC_CHAINS))
             mcmc_burnin = float(
@@ -2876,6 +2903,12 @@ def run_phylo_job(job_params: dict) -> dict:
             # Absent means the job predates the setting, so it ran without the
             # stop rule; every current submission path stores it explicitly.
             mcmc_stop_early = coerce_bool(job_params.get("mcmc_stop_early"), False)[0]
+            # The default maximum is only for a run that can stop itself.
+            mcmc_gens = int(job_params.get(
+                "mcmc_generations",
+                Config.DEFAULT_MCMC_GENERATIONS if mcmc_stop_early and mcmc_runs > 1
+                else Config.DEFAULT_MCMC_GENERATIONS_FIXED_RUN,
+            ))
             
             current_tool = tree_method.lower()
             current_step_label = f"Tree Building ({_tree_method_display(tree_method)})"

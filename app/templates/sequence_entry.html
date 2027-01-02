@@ -812,6 +812,7 @@
                         placeholder="1234567, alan_rockefeller, or inaturalist.org/projects/project-slug">
                     <p class="text-xs text-gray-500 dark:text-gray-400 mt-1">
                         Enter an observation ID, observation URL, username, user URL, project name, or project URL.
+                        A Dikarya tree's link or ID adds that tree's sequences.
                     </p>
                 </div>
 
@@ -842,6 +843,9 @@
                         </button>
                         <button type="button" id="inaturalist_use_project_btn" class="btn btn-small btn-outline-gold">
                             Use project
+                        </button>
+                        <button type="button" id="inaturalist_use_tree_btn" class="hidden btn btn-small btn-outline-gold">
+                            Add the tree's sequences
                         </button>
                     </div>
                     <div id="inaturalist_recreate_tree_option"
@@ -876,28 +880,35 @@
 
                 <div id="inaturalist_tree_options"
                      class="hidden grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm text-gray-700 dark:text-gray-200">
+                    <!-- Alan 12/30/26 - Hits are named by the database they come from. "Local" and "NCBI"
+                         BLAST were the two halves of MycoMap's own search, and read as if they had
+                         something to do with the NCBI BLAST button, which ignored both numbers. -->
+                    <p class="sm:col-span-2 text-xs text-gray-500 dark:text-gray-400">
+                        How many related sequences to add. The tree buttons and MycoMap BLAST use both numbers; NCBI BLAST searches GenBank only.
+                    </p>
                     <div>
-                        <label for="inaturalist_local_limit" class="block font-medium mb-1">Local BLAST hits</label>
+                        <label for="inaturalist_local_limit" class="block font-medium mb-1">MycoMap hits</label>
                         <input type="number" id="inaturalist_local_limit" min="1" max="500" step="1" value="50"
                                class="w-full px-3 py-2 border border-gray-300 dark:border-journal-dark rounded-lg bg-white dark:bg-journal-dark text-gray-900 dark:text-gray-100 focus:ring-2 focus:ring-journal-gold focus:border-transparent">
-                        <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
-                            Local MycoMap BLAST is refreshed by the queued tree job.
-                        </p>
+                        <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">From MycoMap's own sequence database.</p>
                     </div>
                     <div>
-                        <div id="inaturalist_rebuild_ncbi_option" class="flex items-center gap-2 mb-1">
-                            <input type="checkbox" id="inaturalist_rebuild_ncbi"
-                                   class="w-4 h-4 text-journal-gold bg-gray-100 border-gray-300 rounded focus:ring-journal-gold"
-                                   title="Rebuild MycoMap NCBI BLAST. The tree resumes as soon as the new NCBI results are ready, usually within a few minutes.">
-                            <label for="inaturalist_rebuild_ncbi" class="font-medium">Rebuild NCBI BLAST</label>
-                        </div>
-                        <!-- Alan 8/31/26 - Label the hit count when the rebuild choice is hidden because a new Mycomap BLAST is automatic. -->
-                        <label id="inaturalist_ncbi_limit_label" for="inaturalist_ncbi_limit"
-                               class="hidden block font-medium mb-1">NCBI BLAST hits</label>
+                        <label for="inaturalist_ncbi_limit" class="block font-medium mb-1">GenBank hits</label>
                         <input type="number" id="inaturalist_ncbi_limit" min="1" max="500" step="1" value="100"
                                class="w-full px-3 py-2 border border-gray-300 dark:border-journal-dark rounded-lg bg-white dark:bg-journal-dark text-gray-900 dark:text-gray-100 focus:ring-2 focus:ring-journal-gold focus:border-transparent">
-                        <p id="inaturalist_ncbi_wait_hint" class="hidden mt-1 text-xs text-gray-500 dark:text-gray-400">
-                            The tree job queues immediately and resumes as soon as MycoMap finishes the NCBI rebuild (usually a few minutes), without blocking other tree jobs.
+                        <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">From NCBI's public database.</p>
+                    </div>
+                    <!-- Shown only when MycoMap may already hold a search for this observation. -->
+                    <div id="inaturalist_rebuild_ncbi_option" class="sm:col-span-2">
+                        <label class="inline-flex items-center space-x-2 cursor-pointer"
+                               title="MycoMap keeps the GenBank hits from the last search. Tick this to have it search GenBank again.">
+                            <input type="checkbox" id="inaturalist_rebuild_ncbi"
+                                   class="w-4 h-4 text-journal-gold bg-gray-100 border-gray-300 rounded focus:ring-journal-gold dark:bg-journal-dark dark:border-gray-600">
+                            <span class="font-medium">Have MycoMap search GenBank again</span>
+                        </label>
+                        <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+                            If MycoMap already has a search saved for this observation, its GenBank hits are reused as they are,
+                            whatever the number above. Searching again usually takes a few minutes.
                         </p>
                     </div>
                     <div class="sm:col-span-2">
@@ -957,17 +968,24 @@
                     </div>
 
                     <!-- Action Buttons -->
+                    <p id="inaturalist_blast_help" class="hidden text-xs text-gray-500 dark:text-gray-400">
+                        Or put related sequences in the queue to look over before you build a tree.
+                        <strong>NCBI BLAST</strong> searches GenBank only; <strong>MycoMap BLAST</strong> searches
+                        MycoMap's own database and GenBank, and adds a link to its results to the iNaturalist
+                        observation if it has none.
+                    </p>
                     <div id="inaturalist_actions" class="flex flex-wrap gap-3">
                         <!-- NCBI BLAST Button (single observation, live NCBI BLAST of the ITS sequence) -->
                         <button id="inaturalist_blast_btn" class="hidden btn btn-outline-gold flex-1 min-w-[140px]"
-                                title="Submit the DNA Barcode ITS sequence to a live NCBI BLAST search.">
+                                title="Search GenBank at NCBI with this observation's ITS sequence and add the hits to the queue.">
                             <i class="fas fa-search mr-2"></i> NCBI BLAST
                         </button>
 
-                        <!-- MycoMap BLAST Button (single observation, refreshes the observation's Mycomap BLAST Results) -->
+                        <!-- MycoMap BLAST Button (single observation: refreshes its Mycomap BLAST Results, or
+                             runs a new search with its ITS sequence when it has none) -->
                         <button id="inaturalist_mycomap_blast_btn" class="hidden btn btn-outline-gold flex-1 min-w-[140px]"
-                                title="Refresh this observation's Mycomap BLAST Results and add them to the queue.">
-                            <i class="fas fa-dna mr-2"></i> Mycomap BLAST
+                                title="Search MycoMap's own database and GenBank with this observation's sequence and add the hits to the queue.">
+                            <i class="fas fa-dna mr-2"></i> MycoMap BLAST
                         </button>
 
                         <!-- Add to Queue Button (multiple observations) -->
@@ -1002,12 +1020,12 @@
                     <label class="flex items-center space-x-2 cursor-pointer">
                         <input type="checkbox" id="mycomap_ncbi" checked class="w-4 h-4 text-journal-gold bg-gray-100 border-gray-300 rounded
                                       focus:ring-journal-gold dark:bg-journal-dark dark:border-gray-600">
-                        <span class="text-sm text-gray-700 dark:text-gray-200">NCBI Results</span>
+                        <span class="text-sm text-gray-700 dark:text-gray-200">GenBank Results</span>
                     </label>
                     <label class="flex items-center space-x-2 cursor-pointer">
                         <input type="checkbox" id="mycomap_local" checked class="w-4 h-4 text-journal-gold bg-gray-100 border-gray-300 rounded
                                       focus:ring-journal-gold dark:bg-journal-dark dark:border-gray-600">
-                        <span class="text-sm text-gray-700 dark:text-gray-200">Local Results</span>
+                        <span class="text-sm text-gray-700 dark:text-gray-200">MycoMap Results</span>
                     </label>
                     <label class="flex items-center space-x-2 cursor-pointer"
                            title="Add type sequences about as close to yours as the other BLAST hits, one per type specimen. Matches over the conserved 5.8S region alone are left out.">
@@ -1020,10 +1038,10 @@
                                       focus:ring-journal-gold dark:bg-journal-dark dark:border-gray-600">
                         <span class="text-sm text-gray-700 dark:text-gray-200">Remove Duplicates</span>
                     </label>
-                    <label class="flex items-center space-x-2 cursor-pointer" title="Exclude local FASTA records that contradict the MycoMap BLAST table.">
+                    <label class="flex items-center space-x-2 cursor-pointer" title="Exclude MycoMap FASTA records that contradict the MycoMap BLAST table.">
                         <input type="checkbox" id="mycomap_filter_conflicting_local" class="w-4 h-4 text-journal-gold bg-gray-100 border-gray-300 rounded
                                       focus:ring-journal-gold dark:bg-journal-dark dark:border-gray-600">
-                        <span class="text-sm text-gray-700 dark:text-gray-200">Filter Conflicting Local FASTA</span>
+                        <span class="text-sm text-gray-700 dark:text-gray-200">Filter Conflicting MycoMap FASTA</span>
                     </label>
                     <label id="mycomap_allow_identical_locations_option" class="flex items-center space-x-2 cursor-pointer opacity-50" title="Keep exact matching sequences when their known locations differ.">
                         <input type="checkbox" id="mycomap_allow_identical_locations" checked disabled class="w-4 h-4 text-journal-gold bg-gray-100 border-gray-300 rounded
@@ -1036,34 +1054,34 @@
                 <div class="rounded-lg border border-gray-200 dark:border-gray-700 p-3 space-y-2 text-sm text-gray-700 dark:text-gray-200">
                     <div class="flex flex-wrap items-center gap-x-4 gap-y-2">
                         <label class="flex items-center space-x-2 cursor-pointer"
-                               title="Rerun this search's local MycoMap BLAST before importing, so new MycoMap sequences are included.">
+                               title="Search MycoMap's own database again before importing, so new MycoMap sequences are included.">
                             <input type="checkbox" id="mycomap_refresh_blast" checked class="w-4 h-4 text-journal-gold bg-gray-100 border-gray-300 rounded
                                           focus:ring-journal-gold dark:bg-journal-dark dark:border-gray-600">
-                            <span class="font-medium">Refresh MycoMap BLAST first</span>
+                            <span class="font-medium">Search MycoMap again first</span>
                         </label>
                         <label class="flex items-center gap-2">
-                            <span>Local hits</span>
+                            <span>MycoMap hits</span>
                             <input type="number" id="mycomap_refresh_local_limit" min="1" max="500" step="1" value="50"
                                    class="w-20 px-2 py-1 border border-gray-300 dark:border-journal-dark rounded-lg bg-white dark:bg-journal-dark text-gray-900 dark:text-gray-100 focus:ring-2 focus:ring-journal-gold focus:border-transparent">
                         </label>
                     </div>
                     <div class="flex flex-wrap items-center gap-x-4 gap-y-2">
                         <label class="flex items-center space-x-2 cursor-pointer"
-                               title="Also rebuild the NCBI BLAST at MycoMap. The import runs as soon as the new NCBI results are ready, usually within a few minutes.">
+                               title="Also have MycoMap search GenBank again. The import runs as soon as the new GenBank results are ready, usually within a few minutes.">
                             <input type="checkbox" id="mycomap_rebuild_ncbi" class="w-4 h-4 text-journal-gold bg-gray-100 border-gray-300 rounded
                                           focus:ring-journal-gold dark:bg-journal-dark dark:border-gray-600">
-                            <span class="font-medium">Also rebuild NCBI BLAST</span>
+                            <span class="font-medium">Also search GenBank again</span>
                         </label>
                         <label id="mycomap_refresh_ncbi_limit_option" class="flex items-center gap-2 opacity-50">
-                            <span>NCBI hits</span>
+                            <span>GenBank hits</span>
                             <input type="number" id="mycomap_refresh_ncbi_limit" min="1" max="500" step="1" value="100" disabled
                                    class="w-20 px-2 py-1 border border-gray-300 dark:border-journal-dark rounded-lg bg-white dark:bg-journal-dark text-gray-900 dark:text-gray-100 focus:ring-2 focus:ring-journal-gold focus:border-transparent">
                         </label>
                     </div>
                     <p id="mycomap_refresh_counts_note" class="text-xs text-gray-500 dark:text-gray-400" hidden></p>
                     <p class="text-xs text-gray-500 dark:text-gray-400">
-                        Local and NCBI hit counts are separate. With NCBI rebuild off, only the Local hits value is used.
-                        Local refresh takes a few seconds; an NCBI rebuild usually takes a few minutes, then the import runs.
+                        The two hit counts are separate. Unless GenBank is searched again, the saved GenBank hits are used as they are.
+                        Searching MycoMap takes a few seconds; GenBank usually takes a few minutes, then the import runs.
                     </p>
                 </div>
 
@@ -1403,25 +1421,35 @@
 
                     <div id="mushroom_observer_tree_options"
                          class="hidden grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm text-gray-700 dark:text-gray-200">
+                        <!-- Alan 12/30/26 - Hits are named by the database they come from. "Local" and "NCBI"
+                             BLAST were the two halves of MycoMap's own search, and read as if they had
+                             something to do with the NCBI BLAST button, which ignored both numbers. -->
+                        <p class="sm:col-span-2 text-xs text-gray-500 dark:text-gray-400">
+                            How many related sequences to add. The tree buttons and MycoMap BLAST use both numbers; NCBI BLAST searches GenBank only.
+                        </p>
                         <div>
-                            <label for="mushroom_observer_local_limit" class="block font-medium mb-1">
-                                Local BLAST hits
-                            </label>
+                            <label for="mushroom_observer_local_limit" class="block font-medium mb-1">MycoMap hits</label>
                             <input type="number" id="mushroom_observer_local_limit" min="1" max="500" step="1" value="50"
                                    class="w-full px-3 py-2 border border-gray-300 dark:border-journal-dark rounded-lg bg-white dark:bg-journal-dark text-gray-900 dark:text-gray-100 focus:ring-2 focus:ring-journal-gold focus:border-transparent">
+                            <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">From MycoMap's own sequence database.</p>
                         </div>
                         <div>
-                            <div class="flex items-center gap-2 mb-1">
-                                <input type="checkbox" id="mushroom_observer_rebuild_ncbi"
-                                       class="w-4 h-4 text-journal-gold bg-gray-100 border-gray-300 rounded focus:ring-journal-gold">
-                                <label for="mushroom_observer_rebuild_ncbi" class="font-medium">
-                                    Rebuild NCBI BLAST
-                                </label>
-                            </div>
+                            <label for="mushroom_observer_ncbi_limit" class="block font-medium mb-1">GenBank hits</label>
                             <input type="number" id="mushroom_observer_ncbi_limit" min="1" max="500" step="1" value="100"
                                    class="w-full px-3 py-2 border border-gray-300 dark:border-journal-dark rounded-lg bg-white dark:bg-journal-dark text-gray-900 dark:text-gray-100 focus:ring-2 focus:ring-journal-gold focus:border-transparent">
+                            <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">From NCBI's public database.</p>
+                        </div>
+                        <!-- Shown only when MycoMap may already hold a search for this observation. -->
+                        <div id="mushroom_observer_rebuild_ncbi_option" class="sm:col-span-2">
+                            <label class="inline-flex items-center space-x-2 cursor-pointer"
+                                   title="MycoMap keeps the GenBank hits from the last search. Tick this to have it search GenBank again.">
+                                <input type="checkbox" id="mushroom_observer_rebuild_ncbi"
+                                       class="w-4 h-4 text-journal-gold bg-gray-100 border-gray-300 rounded focus:ring-journal-gold dark:bg-journal-dark dark:border-gray-600">
+                                <span class="font-medium">Have MycoMap search GenBank again</span>
+                            </label>
                             <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
-                                New searches include NCBI automatically; this refreshes a reused search.
+                                If MycoMap already has a search saved for this observation, its GenBank hits are reused as they are,
+                                whatever the number above. Searching again usually takes a few minutes.
                             </p>
                         </div>
                         <div class="sm:col-span-2">
@@ -1438,17 +1466,22 @@
                     </div>
 
                     <div id="mushroom_observer_actions" class="hidden flex flex-wrap gap-3">
-                        <button id="mushroom_observer_blast_btn" class="btn btn-outline-gold flex-1 min-w-[140px]" disabled>
-                            <i class="fas fa-search mr-2"></i> BLAST Sequence
+                        <button id="mushroom_observer_blast_btn" class="btn btn-outline-gold flex-1 min-w-[180px]" disabled
+                                title="Search GenBank at NCBI with the chosen sequence and add the hits to the queue.">
+                            <i class="fas fa-search mr-2"></i> NCBI BLAST
                         </button>
-                        <button id="mushroom_observer_add_btn" class="btn btn-outline-gold flex-1 min-w-[140px]" disabled>
+                        <button id="mushroom_observer_mycomap_blast_btn" class="btn btn-outline-gold flex-1 min-w-[180px]" disabled
+                                title="Search MycoMap's own database and GenBank with the chosen sequence and add the hits to the queue.">
+                            <i class="fas fa-dna mr-2"></i> MycoMap BLAST
+                        </button>
+                        <button id="mushroom_observer_add_btn" class="btn btn-outline-gold flex-1 min-w-[180px]" disabled>
                             <i class="fas fa-plus mr-2"></i> Add to Queue
                         </button>
-                        <button id="mushroom_observer_tree_btn" class="btn btn-outline-gold flex-1 min-w-[140px]" disabled
+                        <button id="mushroom_observer_tree_btn" class="btn btn-outline-gold flex-1 min-w-[180px]" disabled
                                 title="Build a tree and post its public link as a Mushroom Observer comment.">
                             <i class="fas fa-tree mr-2"></i> One-Click Tree
                         </button>
-                        <button id="mushroom_observer_thorough_tree_btn" class="btn btn-outline-gold flex-1 min-w-[140px]" disabled
+                        <button id="mushroom_observer_thorough_tree_btn" class="btn btn-outline-gold flex-1 min-w-[180px]" disabled
                                 aria-describedby="mushroom_observer_thorough_tree_note"
                                 title="The same one-click flow, with a full IQ-TREE search and ultrafast bootstrap support. Takes a few minutes longer.">
                             <i class="fas fa-tree mr-2"></i> Thorough Tree
@@ -1974,7 +2007,7 @@
                     <label for="mb_gen" id="mb_gen_label" class="block text-sm font-medium text-gray-700 dark:text-gray-200 mb-2">
                         Maximum generations
                     </label>
-                    <input type="number" id="mb_gen" value="1000000" step="1000" class="w-full px-4 py-3 border border-gray-300 dark:border-journal-dark rounded-lg
+                    <input type="number" id="mb_gen" value="20000000" step="1000" class="w-full px-4 py-3 border border-gray-300 dark:border-journal-dark rounded-lg
                                   bg-white dark:bg-journal-dark text-gray-900 dark:text-gray-100
                                   focus:ring-2 focus:ring-journal-gold focus:border-transparent">
                 </div>
@@ -2715,7 +2748,8 @@
         try { return Boolean((await resp.clone().json())?.background_missing); } catch (_) { return false; }
     }
 
-    async function fetchInBackground(url, options = {}) {
+    // `onProgress` gets the running task's progress object, when the server reports one.
+    async function fetchInBackground(url, options = {}, onProgress = null) {
         const headers = Object.assign({}, options.headers, {
             'X-Dikarya-Background': '1', 'X-Dikarya-BLAST-Pending': '1'
         });
@@ -2752,6 +2786,7 @@
                     let data = null;
                     try { data = await resp.clone().json(); } catch (_) { /* Poll again. */ }
                     if (data?.status === 'pending' && data.can_resume) return resp;
+                    if (data?.progress && onProgress) onProgress(data.progress);
                 }
                 throttled = resp?.status === 429;
                 if (throttled) {
@@ -3590,7 +3625,11 @@
         // explicit exclusion instead of sending an observation id to NCBI.
         const largeScale = /^(?:([A-Z]{4})\d{8,10}|([A-Z]{6})\d{9,11})(?:\.\d+)?$/i.exec(cleaned);
         const prefix = largeScale && (largeScale[1] || largeScale[2]);
-        return !prefix || prefix.toUpperCase() !== 'INAT';
+        if (!prefix) return true;
+        // No accession mixes letter cases: "DMbf1420634136" is a sample id. Also as the backend.
+        const oneCase = prefix === prefix.toUpperCase() || prefix === prefix.toLowerCase()
+            || prefix === prefix[0].toUpperCase() + prefix.slice(1).toLowerCase();
+        return oneCase && prefix.toUpperCase() !== 'INAT';
     }
 
     // Alan 10/12/26 - People copy the GenBank record page URL as often as the bare
@@ -4040,7 +4079,8 @@
                     'X-CSRFToken': csrfToken
                 },
                 body: JSON.stringify(body)
-            });
+            }, source === 'mycomap_blast' && !projects.length
+                ? progress => showMycomapSearchProgress(config.button, progress) : null);
             const data = await resp.json();
             const pending = pendingBlastError(data);
             if (pending) {
@@ -4284,16 +4324,19 @@
     let mycomapNcbiPendingCollection = 0;
     // Alan 12/23/26 - typesDeferred: the first response had no hits to choose type sequences
     // by, so they come with the NCBI half. Otherwise it brought them already.
-    async function collectMycomapNcbiHits(resultId, minIdentity, maxSequences, localAdded, typesDeferred = false) {
+    async function collectMycomapNcbiHits(resultId, minIdentity, maxSequences, localAdded, typesDeferred = false,
+        note = '') {
         const superseded = mycomapNcbiPendingCollection === mycomapNcbiCollection
             && mycomapNcbiPendingCollection !== 0;
         const collection = ++mycomapNcbiCollection;
         mycomapNcbiPendingCollection = collection;
         const deadline = Date.now() + MYCOMAP_NCBI_MAX_WAIT_MS;
-        showStatus(`MycoMap BLAST added ${localAdded} local sequence${localAdded === 1 ? '' : 's'}. ` +
-            'NCBI results are still running at MycoMap.org and will be added to the queue when ready.' +
+        showStatus(`MycoMap BLAST added ${localAdded} sequence${localAdded === 1 ? '' : 's'} from MycoMap's own database. ` +
+            'Its GenBank search is still running and those hits will be added to the queue when ready.' +
+            (note ? ` ${note}` : '') +
             (superseded ? ' The previous search\'s NCBI results will no longer be added; run it again to collect them.' : ''),
             'info');
+        let lastPosition = null;
         try {
             while (Date.now() < deadline) {
                 await new Promise(resolve => setTimeout(resolve, MYCOMAP_NCBI_POLL_MS));
@@ -4315,7 +4358,15 @@
                     continue;  // A network blip; MycoMap.org is still holding the search.
                 }
                 if (collection !== mycomapNcbiCollection) return;
-                if (resp.status === 429 || (resp.ok && data?.status === 'pending')) continue;
+                if (resp.status === 429 || (resp.ok && data?.status === 'pending')) {
+                    const position = data?.ncbi_queue_position;
+                    if (Number.isInteger(position) && position > 0 && position !== lastPosition) {
+                        lastPosition = position;
+                        showStatus(`Your GenBank search is number ${position} in MycoMap's queue. ` +
+                            'Its hits will be added to the queue when ready.', 'info');
+                    }
+                    continue;
+                }
                 if (!resp.ok) {
                     showStatus(`MycoMap BLAST: the NCBI results could not be loaded (${data?.error || resp.status}). ` +
                         'The local results are in the queue.', 'warning');
@@ -4334,6 +4385,177 @@
         } finally {
             if (mycomapNcbiPendingCollection === collection) mycomapNcbiPendingCollection = 0;
         }
+    }
+
+    // Alan 12/30/26 - What a running MycoMap search is waiting for, for its Searching...
+    // button. The position is MycoMap's own count for its queue of NCBI searches.
+    function mycomapSearchLabel(progress) {
+        if (!progress?.local_done) return 'Searching MycoMap...';
+        if (!progress.ncbi_running) return 'Loading hits...';
+        const position = progress.queue_position;
+        if (Number.isInteger(position)) {
+            return position > 0 ? `GenBank queue: #${position}` : 'GenBank queue: next';
+        }
+        return 'Searching GenBank...';
+    }
+
+    function showMycomapSearchProgress(button, progress) {
+        button.innerHTML = '<i class="fas fa-spinner fa-spin mr-2"></i> ' + mycomapSearchLabel(progress);
+        button.title = Number.isInteger(progress?.queue_position)
+            ? 'Your place in MycoMap\'s queue of GenBank searches' : '';
+    }
+
+    // Says what became of the link the server adds to an observation without one.
+    function inatFieldNote(field) {
+        if (field?.status === 'added') return 'Added the MycoMap BLAST link to the iNaturalist observation.';
+        if (field?.status === 'failed') {
+            return `The MycoMap BLAST link was not added to iNaturalist: ${field.message}`;
+        }
+        return '';
+    }
+
+    // Alan 12/30/26 - MycoMap BLAST for one observation, shared by the iNaturalist and
+    // Mushroom Observer panels. An observation with a saved MycoMap BLAST (`resultUrl`) has
+    // that one refreshed; one without is searched with its own sequence. The button used to
+    // exist only in the first case, so an observation with no Mycomap BLAST Results field
+    // offered NCBI BLAST alone. Adds the hits to the queue and returns {message, level};
+    // throws on failure. GenBank hits MycoMap.org has not finished are added when ready.
+    // `button` shows the progress. With `inatObservationId` the server links the new search
+    // from that observation when its Mycomap BLAST Results field is empty.
+    async function runObservationMycomapBlast({resultUrl, sequence, rebuildNcbi, mycomapHits, genbankHits,
+        includeTypes, button = null, inatObservationId = null}) {
+        const onProgress = progress => { if (button) showMycomapSearchProgress(button, progress); };
+        if (resultUrl) {
+            return refreshObservationMycomapBlast({resultUrl, rebuildNcbi, mycomapHits, genbankHits, includeTypes, onProgress});
+        }
+        if (blastRunning) throw expectedError('Another BLAST search is running. Please wait for it to finish.');
+        if (!mycomapSearchAvailable) {
+            throw expectedError('MycoMap BLAST is temporarily unavailable. Use NCBI BLAST while access is restored.');
+        }
+        blastRunning = true;
+        updateBlastButtonState();
+        updateAddSequencesButtonState();
+        showStatus('Searching MycoMap and GenBank... This may take a minute or two.', 'info');
+        try {
+            const minIdentity = 90;  // the same cutoff NCBI BLAST uses
+            const csrfToken = document.querySelector('meta[name="csrf-token"]').getAttribute('content');
+            const resp = await fetchInBackground('/api/mycomap/blast', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json', 'X-CSRFToken': csrfToken},
+                body: JSON.stringify({
+                    query: sequence, min_identity: minIdentity, max_sequences: mycomapHits,
+                    ncbi_max_sequences: genbankHits, include_types: includeTypes,
+                    ...(inatObservationId ? {inat_observation_id: inatObservationId} : {})
+                })
+            }, onProgress);
+            const data = await resp.json();
+            if (!resp.ok) {
+                if (data.retryable === false) refreshMycomapAvailability();
+                throw httpError(resp, data.error || 'MycoMap BLAST failed');
+            }
+            const searchedAt = new Date().toISOString();
+            const hits = Array.isArray(data.sequences) ? data.sequences : [];
+            hits.forEach(seq => {
+                seq.blast_label = 'MycoMap BLAST';
+                seq.blast_searched_at = searchedAt;
+            });
+            const added = addSequences(hits);
+            const warnings = Array.isArray(data.warnings)
+                ? data.warnings.filter(warning => typeof warning === 'string') : [];
+            if (data.mycomap_blast_url) lastMycomapBlastUrl = data.mycomap_blast_url;
+            mergeImportFilterDetails(data.import_filter_details);
+            const fieldNote = inatFieldNote(data.inat_field);
+            if (data.ncbi_pending && data.ncbi_result_id) {
+                collectMycomapNcbiHits(data.ncbi_result_id, minIdentity, genbankHits, added,
+                    Boolean(data.types_deferred), fieldNote);
+                return null;  // collectMycomapNcbiHits() reports from here on
+            }
+            // This search is complete, so an earlier one still collecting must not land under it.
+            if (mycomapNcbiPendingCollection) {
+                mycomapNcbiCollection++;
+                mycomapNcbiPendingCollection = 0;
+                warnings.push('The previous MycoMap search\'s GenBank results will no longer be added; run it again to collect them.');
+            }
+            const failedField = data.inat_field?.status === 'failed';
+            return {
+                message: [`MycoMap BLAST complete! Added ${added} new sequences to queue.`, fieldNote, ...warnings]
+                    .filter(Boolean).join(' '),
+                level: warnings.length || failedField ? 'warning' : 'success'
+            };
+        } finally {
+            blastRunning = false;
+            updateBlastButtonState();
+            updateAddSequencesButtonState();
+        }
+    }
+
+    // Refresh a saved MycoMap BLAST (its own database always, GenBank when asked) and add the
+    // hits to the queue. Runs as a background job because a GenBank search can take minutes.
+    async function refreshObservationMycomapBlast({resultUrl, rebuildNcbi, mycomapHits, genbankHits, includeTypes,
+        onProgress = () => {}}) {
+        showStatus(
+            rebuildNcbi
+                ? 'Searching MycoMap and GenBank again. GenBank usually takes a few minutes.'
+                : 'Searching MycoMap again; its saved GenBank hits are reused...',
+            'info'
+        );
+        const csrfToken = document.querySelector('meta[name="csrf-token"]').getAttribute('content');
+        const startResp = await fetch('/api/mycomap/refresh', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json', 'X-CSRFToken': csrfToken},
+            body: JSON.stringify({
+                url: resultUrl,
+                rebuild_ncbi: rebuildNcbi,
+                local_limit: mycomapHits,
+                ncbi_limit: genbankHits,
+                include_ncbi: true,
+                include_local: true,
+                include_types: includeTypes
+            })
+        });
+        const startData = await startResp.json();
+        if (!startResp.ok) throw httpError(startResp, startData.error || 'Failed to start the MycoMap BLAST');
+
+        const pollIntervalMs = rebuildNcbi ? 15000 : 3000;
+        const maxAttempts = rebuildNcbi ? 80 : 20;
+        let result = null;
+        for (let attempt = 0; attempt < maxAttempts; attempt++) {
+            await new Promise(resolve => setTimeout(resolve, pollIntervalMs));
+            const statusResp = await fetch(`/api/mycomap/refresh/${startData.job_id}`);
+            const statusData = await statusResp.json();
+            if (statusData.status === 'finished') {
+                result = statusData.result;
+                break;
+            }
+            if (statusData.status === 'failed' || statusData.status === 'error') {
+                throw expectedError(statusData.error || 'MycoMap BLAST failed');
+            }
+            const sources = statusData.progress || {};
+            onProgress({
+                local_done: Boolean(sources.local) && sources.local !== 'running',
+                ncbi_running: sources.ncbi === 'running',
+                queue_position: sources.ncbi_queue_position ?? null
+            });
+            if (rebuildNcbi) showStatus('Still waiting for MycoMap\'s GenBank search...', 'info');
+        }
+        if (!result) throw expectedError('MycoMap BLAST is taking longer than expected. Try again in a few minutes.');
+        if (result.status === 'error') throw expectedError(result.error || 'MycoMap BLAST failed');
+
+        const added = addSequences(result.sequences);
+        // The tree built from these hits names the search they came from.
+        lastMycomapBlastUrl = resultUrl;
+        const warnings = Array.isArray(result.warnings) ? [...result.warnings] : [];
+        const genbankPending = (result.pending_sources || []).includes('ncbi');
+        if (genbankPending) {
+            warnings.push('MycoMap has not finished its GenBank search yet, so those hits are not in the queue. ' +
+                'Run MycoMap BLAST again in a few minutes to add them.');
+        }
+        return {
+            message: [genbankPending
+                ? `Added ${added} new sequences from MycoMap's own database to queue.`
+                : `MycoMap BLAST complete! Added ${added} new sequences to queue.`, ...warnings].join(' '),
+            level: warnings.length ? 'warning' : 'success'
+        };
     }
 
     Object.entries(blastSources).forEach(([source, config]) => {
@@ -5082,8 +5304,8 @@
                 input.value = String(Math.min(500, n));
                 parts.push(`${input.value} ${label}`);
             };
-            apply(mycomapRefreshLocalLimitInput, counts.local, 'local');
-            apply(mycomapRefreshNcbiLimitInput, counts.ncbi, 'NCBI');
+            apply(mycomapRefreshLocalLimitInput, counts.local, 'MycoMap');
+            apply(mycomapRefreshNcbiLimitInput, counts.ncbi, 'GenBank');
             if (mycomapRefreshCountsNote) {
                 mycomapRefreshCountsNote.hidden = !parts.length;
                 mycomapRefreshCountsNote.textContent = parts.length
@@ -5462,8 +5684,8 @@
         }
         showStatus(
             rebuildNcbi
-                ? `Refreshing MycoMap with up to ${requestedLocalHits} local hits and ${requestedNcbiHits} NCBI hits. The import runs as soon as the NCBI rebuild finishes, usually within a few minutes.`
-                : `Refreshing the MycoMap local BLAST for up to ${requestedLocalHits} hits before importing...`,
+                ? `Searching again for up to ${requestedLocalHits} MycoMap hits and ${requestedNcbiHits} GenBank hits. The import runs as soon as the GenBank search finishes, usually within a few minutes.`
+                : `Searching MycoMap again for up to ${requestedLocalHits} hits before importing...`,
             'info'
         );
         const csrfToken = document.querySelector('meta[name="csrf-token"]').getAttribute('content');
@@ -5492,8 +5714,8 @@
         const deadline = startedAt + (rebuildNcbi ? 25 : 6) * 60 * 1000;
         setMycomapBusyLabel(
             rebuildNcbi
-                ? `Rebuilding local (${requestedLocalHits}) + NCBI (${requestedNcbiHits}) BLAST...`
-                : `Rebuilding local BLAST (${requestedLocalHits} hits)...`
+                ? `Searching MycoMap (${requestedLocalHits}) + GenBank (${requestedNcbiHits})...`
+                : `Searching MycoMap (${requestedLocalHits} hits)...`
         );
         let announcedLocalDone = false;
         for (let attempt = 0; Date.now() < deadline; attempt++) {
@@ -5533,13 +5755,16 @@
             const progress = statusData.progress || {};
             if (rebuildNcbi && progress.ncbi === 'running' && progress.local && progress.local !== 'running') {
                 const minutes = Math.floor((Date.now() - startedAt) / 60000);
-                setMycomapBusyLabel(`Local done; rebuilding NCBI BLAST${minutes ? ` (${minutes} min)` : ''}...`);
+                const position = progress.ncbi_queue_position;
+                setMycomapBusyLabel(Number.isInteger(position) && position > 0
+                    ? `MycoMap done; GenBank queue: #${position}`
+                    : `MycoMap done; searching GenBank${minutes ? ` (${minutes} min)` : ''}...`);
                 if (!announcedLocalDone) {
                     announcedLocalDone = true;
                     showStatus(
                         progress.local === 'done'
-                            ? 'MycoMap local BLAST rebuilt. Waiting for the NCBI rebuild (usually a few minutes); the import starts as soon as it finishes.'
-                            : 'MycoMap could not rebuild the local BLAST; saved local results will be used. Waiting for the NCBI rebuild (usually a few minutes)...',
+                            ? 'MycoMap search finished. Waiting for the GenBank search (usually a few minutes); the import starts as soon as it finishes.'
+                            : 'MycoMap could not search its own database again; its saved hits will be used. Waiting for the GenBank search (usually a few minutes)...',
                         'info', 30000
                     );
                 }
@@ -5552,9 +5777,9 @@
     // null means the backend did not report them (legacy mycomap.com results).
     function describeMycomapRefresh(sources) {
         if (sources === null || sources === undefined) return 'MycoMap BLAST refresh finished.';
-        const names = sources.map(source => source === 'ncbi' ? 'NCBI' : 'local');
-        if (!names.length) return 'MycoMap BLAST was not refreshed; using saved results.';
-        return `MycoMap ${names.join(' and ')} BLAST refreshed.`;
+        const names = sources.map(source => source === 'ncbi' ? 'GenBank' : 'MycoMap');
+        if (!names.length) return 'Nothing was searched again; using saved results.';
+        return `${names.join(' and ')} searched again.`;
     }
 
     // Alan 10/8/26 - The button that started the current MycoMap import, so a long
@@ -5618,7 +5843,7 @@
         }
 
         if (!includeNcbi && !includeLocal && !includeTypes) {
-            showStatus('Please select at least one result type (NCBI, Local, or Type Sequences).', 'error');
+            showStatus('Please select at least one result type (GenBank, MycoMap, or Type Sequences).', 'error');
             return false;
         }
 
@@ -5848,21 +6073,21 @@
     // Alan 5/12/26 - Hook up the "Generate tree and add iNaturalist Phylogenetic Tree field" action.
     const inaturalistTreeBtn = document.getElementById('inaturalist_tree_btn');
     const inaturalistThoroughTreeBtn = document.getElementById('inaturalist_thorough_tree_btn');
-    // Alan 7/10/26 - Let single-observation one-click trees control the queued local MycoMap BLAST size.
+    // Alan 7/10/26 - Let single-observation one-click trees control how many MycoMap and GenBank hits are added.
     const inaturalistTreeOptions = document.getElementById('inaturalist_tree_options');
     const inaturalistIncludeTypesCheckbox = document.getElementById('inaturalist_include_types');
     const inaturalistRebuildNcbiCheckbox = document.getElementById('inaturalist_rebuild_ncbi');
     // Alan 8/31/26 - Hide the rebuild choice when the tree job will run a new Mycomap BLAST regardless.
     const inaturalistRebuildNcbiOption = document.getElementById('inaturalist_rebuild_ncbi_option');
-    const inaturalistNcbiLimitLabel = document.getElementById('inaturalist_ncbi_limit_label');
     const inaturalistLocalLimitInput = document.getElementById('inaturalist_local_limit');
     const inaturalistNcbiLimitInput = document.getElementById('inaturalist_ncbi_limit');
-    const inaturalistNcbiWaitHint = document.getElementById('inaturalist_ncbi_wait_hint');
+    const inaturalistBlastHelp = document.getElementById('inaturalist_blast_help');
     const inaturalistTreePreview = document.getElementById('inaturalist_tree_preview');
     const inaturalistExistingTreeLink = document.getElementById('inaturalist_existing_tree_link');
     const inaturalistTreeChoices = document.getElementById('inaturalist_tree_choices');
     const inaturalistUseUserBtn = document.getElementById('inaturalist_use_user_btn');
     const inaturalistUseProjectBtn = document.getElementById('inaturalist_use_project_btn');
+    const inaturalistUseTreeBtn = document.getElementById('inaturalist_use_tree_btn');
     const inaturalistUseTaxonSearchBtn = document.getElementById('inaturalist_use_taxon_search_btn');
     // Alan 7/15/26 - Require explicit confirmation before replacing an existing iNaturalist tree URL.
     const inaturalistRecreateTreeOption = document.getElementById('inaturalist_recreate_tree_option');
@@ -5872,7 +6097,7 @@
 
     function checkInatState() {
         const val = inaturalistUrlInput.value.trim();
-        const seemsValid = isValidInaturalistInput(val);
+        const seemsValid = isValidInaturalistInput(val) || isDikaryaTreeLink(val);
         updateButtonVisuals(fetchInaturalistBtn, seemsValid);
         clearInaturalistTreePreview();
         updateInaturalistTreeButtonForInput();
@@ -5912,6 +6137,12 @@
         } catch (e) { return false; }
     }
 
+    // Mirrors _TREE_LINK_RE in tree_import_service.py. A bare id or name is looked up by the
+    // preview instead, since it could also be an iNaturalist username.
+    function isDikaryaTreeLink(value) {
+        return /^(?:https?:\/\/)?(?:www\.)?dikarya\.us\/job\/[^/?#\s]+/i.test(value);
+    }
+
     // Alan 9/22/26 - People paste taxon pages (inaturalist.org/taxa/906595-Caesareae)
     // expecting the sequenced observations of that taxon. That is exactly an
     // observation search on taxon_id with the DNA Barcode ITS field present,
@@ -5948,6 +6179,7 @@
 
     function isLikelyInaturalistTreeInput(value) {
         if (!value) return false;
+        if (isDikaryaTreeLink(value)) return true;
         if (/^\d+$/.test(value)) return true;
         if (/^https?:\/\//i.test(value) || /^www\.inaturalist\.org/i.test(value) || /^inaturalist\.org/i.test(value)) {
             try {
@@ -5993,23 +6225,14 @@
         return Math.max(1, Math.min(500, parsed));
     }
 
-    // Alan 8/31/26 - Keep the hit-count field labeled when the rebuild checkbox is hidden.
+    // Only an observation that may have a saved MycoMap BLAST has GenBank hits to search again.
     function setInaturalistRebuildNcbiVisible(visible) {
         if (inaturalistRebuildNcbiOption) {
             inaturalistRebuildNcbiOption.classList.toggle('hidden', !visible);
         }
-        if (inaturalistNcbiLimitLabel) {
-            inaturalistNcbiLimitLabel.classList.toggle('hidden', visible);
-        }
         if (!visible && inaturalistRebuildNcbiCheckbox) {
             inaturalistRebuildNcbiCheckbox.checked = false;
         }
-        updateInaturalistNcbiWaitHint();
-    }
-
-    function updateInaturalistNcbiWaitHint() {
-        if (!inaturalistNcbiWaitHint || !inaturalistRebuildNcbiCheckbox) return;
-        inaturalistNcbiWaitHint.classList.toggle('hidden', !inaturalistRebuildNcbiCheckbox.checked);
     }
 
     function setInaturalistTreePreviewMessage(message, type = 'info') {
@@ -6135,7 +6358,11 @@
     function updateInaturalistTreeButtonForInput() {
         if (!inaturalistTreeBtn) return;
         const value = inaturalistUrlInput.value.trim();
-        const show = isLikelyInaturalistTreeInput(value)
+        // Another tree's sequences are only added to the list; there is no observation to build from.
+        const isDikaryaTree = isDikaryaTreeLink(value)
+            || (currentInaturalistTreePreview?.type === 'dikarya_tree'
+                && currentInaturalistTreePreviewInput === value);
+        const show = isLikelyInaturalistTreeInput(value) && !isDikaryaTree
             && !isDirectInaturalistSequenceSearchInput(value);
         inaturalistTreeBtn.classList.toggle('hidden', !show);
         const previewMatches = Boolean(
@@ -6164,12 +6391,16 @@
         }
         if (!showBlastOptions && inaturalistRebuildNcbiCheckbox) {
             inaturalistRebuildNcbiCheckbox.checked = false;
-            updateInaturalistNcbiWaitHint();
         }
         // Alan 8/31/26 - A missing Mycomap BLAST is created from DNA Barcode ITS either way, so hide the rebuild choice.
+        // Alan 12/30/26 - Submit already says whether there is one; do not wait for the tree preview.
+        const submittedWithoutMycomapBlast = Boolean(
+            currentInaturalistResult && currentInaturalistUrl === value &&
+            currentInaturalistResult.sequence && !currentInaturalistResult.mycomap_blast_url
+        );
         const autoCreatesMycomapBlast = Boolean(
-            showBlastOptions && previewMatches &&
-            currentInaturalistTreePreview.will_create_mycomap_blast
+            showBlastOptions && (submittedWithoutMycomapBlast ||
+                (previewMatches && currentInaturalistTreePreview.will_create_mycomap_blast))
         );
         setInaturalistRebuildNcbiVisible(!autoCreatesMycomapBlast);
         if (!show) return;
@@ -6198,7 +6429,7 @@
                     '<i class="fas fa-tree mr-2"></i> Build New Tree (Keep Existing URL)';
             } else {
                 inaturalistTreeBtn.innerHTML =
-                    '<i class="fas fa-redo mr-2"></i> Re-create Phylogenetic Tree';
+                    '<i class="fas fa-redo mr-2"></i> Recreate Quick Tree';
             }
             return;
         }
@@ -6234,6 +6465,7 @@
         inaturalistSpeciesList.classList.add('hidden');
         inaturalistBlastBtn.classList.add('hidden');
         if (inaturalistMycomapBlastBtn) inaturalistMycomapBlastBtn.classList.add('hidden');
+        inaturalistBlastHelp?.classList.add('hidden');
         inaturalistAddBtn.classList.add('hidden');
         // Alan 5/12/26 - Reset the iNat-tree action visibility on each analyze.
         if (inaturalistTreeBtn) inaturalistTreeBtn.classList.add('hidden');
@@ -6244,7 +6476,6 @@
         setInaturalistRebuildNcbiVisible(true);
         if (inaturalistLocalLimitInput) inaturalistLocalLimitInput.value = '50';
         if (inaturalistNcbiLimitInput) inaturalistNcbiLimitInput.value = '100';
-        updateInaturalistNcbiWaitHint();
         clearInaturalistTreePreview();
         inaturalistSummary.querySelector('p').textContent = '';
         inaturalistSpeciesItems.innerHTML = '';
@@ -6322,12 +6553,17 @@
             currentInaturalistTreeResolvedType = resolvedType || (data.type === 'user' || data.type === 'project' ? data.type : null);
             setInaturalistTreePreviewMessage(data.message || '');
             setInaturalistExistingTreeLink(
-                data.type === 'single_observation' ? data.phylogenetic_tree_url : ''
+                data.type === 'single_observation' ? data.phylogenetic_tree_url : data.dikarya_tree?.url
             );
             setInaturalistTaxonSearch(data.type === 'not_found' ? data.taxon_hint : null);
             renderInaturalistMycomapOrgChoices(data);
-            if (data.type === 'ambiguous' && inaturalistTreeChoices) {
-                inaturalistTreeChoices.classList.remove('hidden');
+            if (inaturalistTreeChoices) {
+                const ambiguous = data.type === 'ambiguous';
+                const alsoTree = Boolean(data.dikarya_tree) && data.type !== 'dikarya_tree';
+                inaturalistUseUserBtn?.classList.toggle('hidden', !ambiguous);
+                inaturalistUseProjectBtn?.classList.toggle('hidden', !ambiguous);
+                inaturalistUseTreeBtn?.classList.toggle('hidden', !alsoTree);
+                inaturalistTreeChoices.classList.toggle('hidden', !ambiguous && !alsoTree);
             }
             // Alan 7/15/26 - A fresh preview always requires a fresh replacement confirmation.
             if (inaturalistRecreateTreeCheckbox) inaturalistRecreateTreeCheckbox.checked = false;
@@ -6354,6 +6590,7 @@
             nextTarget === inaturalistTreeBtn ||
             nextTarget === inaturalistUseUserBtn ||
             nextTarget === inaturalistUseProjectBtn ||
+            nextTarget === inaturalistUseTreeBtn ||
             nextTarget === inaturalistUseTaxonSearchBtn ||
             nextTarget === inaturalistRecreateTreeCheckbox ||
             nextTarget === inaturalistKeepTreeUrlRadio
@@ -6377,6 +6614,44 @@
     if (inaturalistUseProjectBtn) {
         inaturalistUseProjectBtn.addEventListener('click', () => previewInaturalistTreeInput('project'));
     }
+    if (inaturalistUseTreeBtn) {
+        inaturalistUseTreeBtn.addEventListener('click', () => {
+            importDikaryaTree(currentInaturalistTreePreview?.dikarya_tree);
+        });
+    }
+
+    // Alan 12/31/26 - Another tree's sequences, as that tree shows them: renames
+    // applied, pruned tips left out.
+    async function importDikaryaTree(tree) {
+        if (!tree) return;
+        fetchInaturalistBtn.disabled = true;
+        showStatus(`Adding the sequences of tree ${tree.ref}...`, 'info');
+        try {
+            const resp = await fetch(`/api/job/${encodeURIComponent(tree.job_id)}/download/fasta/edited`);
+            if (!resp.ok) throw httpError(resp, `The sequences of tree ${tree.ref} could not be loaded.`);
+            const sequences = parseFasta(await resp.text());
+            // A new tree that starts from this one is listed under its MycoMap BLAST, as a clone
+            // is; one that only adds these sequences to others is not.
+            if (sequenceQueue.length === 0) {
+                sequences.forEach(seq => { seq.cloned_from_job_id = tree.job_id; });
+            }
+            const added = addSequences(sequences);
+            const present = sequences.length - added;
+            const notes = document.getElementById('job_notes');
+            if (added && notes && !notes.value.trim()) notes.value = `Sequences from tree ${tree.ref}`;
+            showStatus(
+                `Added ${added} sequence${added === 1 ? '' : 's'} from tree ${tree.ref}.`
+                + (present ? ` ${present} already in your list.` : '')
+                + (tree.pruned_count ? ` ${tree.pruned_count} pruned from that tree left out.` : ''),
+                added ? 'success' : 'info'
+            );
+        } catch (e) {
+            reportWorkflowFailure('tree_builder.tree_import', e);
+            showStatus(e.message, 'error');
+        } finally {
+            fetchInaturalistBtn.disabled = false;
+        }
+    }
     if (inaturalistUseTaxonSearchBtn) {
         inaturalistUseTaxonSearchBtn.addEventListener('click', () => {
             const taxonId = inaturalistUseTaxonSearchBtn.dataset.taxonId || '';
@@ -6395,9 +6670,6 @@
             );
             fetchInaturalistBtn.focus();
         });
-    }
-    if (inaturalistRebuildNcbiCheckbox) {
-        inaturalistRebuildNcbiCheckbox.addEventListener('change', updateInaturalistNcbiWaitHint);
     }
     if (inaturalistRecreateTreeCheckbox) {
         // Alan 7/15/26 - Enable re-creation only after the user accepts URL replacement.
@@ -6431,7 +6703,12 @@
 
         if (!isValidInaturalistInput(url)) {
             if (isLikelyInaturalistTreeInput(url)) {
-                const preview = await previewInaturalistTreeInput();
+                const shown = currentInaturalistTreePreviewInput === url ? currentInaturalistTreePreview : null;
+                const preview = shown?.type === 'dikarya_tree' ? shown : await previewInaturalistTreeInput();
+                if (preview?.type === 'dikarya_tree') {
+                    await importDikaryaTree(preview.dikarya_tree);
+                    return;
+                }
                 // A not-found preview explains itself in the panel; announcing
                 // "preview ready" over it read as though something had been found.
                 if (preview && preview.type !== 'not_found') {
@@ -6439,7 +6716,7 @@
                 }
                 return;
             }
-            showStatus('Enter an iNaturalist observation ID, observation URL, username, or project.', 'error');
+            showStatus('Enter an iNaturalist observation ID, observation URL, username or project, or a Dikarya tree link.', 'error');
             return;
         }
 
@@ -6552,10 +6829,13 @@
             if (data.is_single && inaturalistTreeBtn) {
                 updateInaturalistTreeButtonForInput();
             }
-            if (data.is_single && data.mycomap_blast_url && inaturalistMycomapBlastBtn) {
-                inaturalistMycomapBlastBtn.classList.remove('hidden');
-            }
-            if (data.can_blast && data.sequence) {
+            // Alan 12/30/26 - MycoMap BLAST needs a saved result to refresh or a sequence to
+            // search with; it used to need the saved result.
+            const canNcbiBlast = Boolean(data.can_blast && data.sequence);
+            const canMycomapBlast = canNcbiBlast || Boolean(data.is_single && data.mycomap_blast_url);
+            inaturalistMycomapBlastBtn?.classList.toggle('hidden', !canMycomapBlast);
+            inaturalistBlastHelp?.classList.toggle('hidden', !canNcbiBlast);
+            if (canNcbiBlast) {
                 inaturalistBlastBtn.classList.remove('hidden');
                 inaturalistAddBtn.classList.remove('hidden');
                 inaturalistAddBtn.innerHTML = '<i class="fas fa-plus mr-2"></i> Add iNaturalist ITS to Queue';
@@ -6603,7 +6883,10 @@
                     'Content-Type': 'application/json',
                     'X-CSRFToken': csrfToken
                 },
-                body: JSON.stringify({ query: currentInaturalistResult.sequence })
+                body: JSON.stringify({
+                    query: currentInaturalistResult.sequence,
+                    max_sequences: getInaturalistBlastLimit(inaturalistNcbiLimitInput, 100)
+                })
             });
 
             const data = await resp.json();
@@ -6635,90 +6918,35 @@
             + (pending ? 'Continue NCBI BLAST' : 'NCBI BLAST');
     });
 
-    // Mycomap BLAST button for single observation: refreshes the observation's
-    // existing Mycomap BLAST Results (local always, NCBI optionally) and adds
-    // the resulting sequences to the queue. Runs as a background job because
-    // an NCBI rebuild usually takes a few minutes to become available at Mycomap.
+    // MycoMap BLAST button for single observation; see runObservationMycomapBlast().
     if (inaturalistMycomapBlastBtn) {
         inaturalistMycomapBlastBtn.addEventListener('click', async () => {
-            if (!currentInaturalistResult || !currentInaturalistResult.mycomap_blast_url) {
-                showStatus('No Mycomap BLAST Results URL available for this observation.', 'error');
+            if (!currentInaturalistResult?.mycomap_blast_url && !currentInaturalistResult?.sequence) {
+                showStatus('This observation has no sequence or saved MycoMap BLAST to search with.', 'error');
                 return;
             }
-
-            const rebuildNcbi = Boolean(inaturalistRebuildNcbiCheckbox && inaturalistRebuildNcbiCheckbox.checked);
-            const localLimit = inaturalistLocalLimitInput ? inaturalistLocalLimitInput.value : undefined;
-            const ncbiLimit = inaturalistNcbiLimitInput ? inaturalistNcbiLimitInput.value : undefined;
             // Kept for flagInaturalistObservationAsBlastQuery(): the reset below clears both.
             const searchedObservation = currentInaturalistResult;
             const searchedUrl = currentInaturalistUrl;
 
             inaturalistMycomapBlastBtn.disabled = true;
             const originalMycomapBlastHtml = inaturalistMycomapBlastBtn.innerHTML;
-            inaturalistMycomapBlastBtn.innerHTML = '<i class="fas fa-spinner fa-spin mr-2"></i> Refreshing...';
-            showStatus(
-                rebuildNcbi
-                    ? 'Refreshing Mycomap BLAST results. Local results refresh right away; NCBI results usually take a few minutes.'
-                    : 'Refreshing Mycomap local BLAST results...',
-                'info'
-            );
+            const originalMycomapBlastTitle = inaturalistMycomapBlastBtn.title;
+            inaturalistMycomapBlastBtn.innerHTML = '<i class="fas fa-spinner fa-spin mr-2"></i> Searching...';
 
             try {
-                const csrfToken = document.querySelector('meta[name="csrf-token"]').getAttribute('content');
-                const startResp = await fetch('/api/mycomap/refresh', {
-                    method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json',
-                        'X-CSRFToken': csrfToken
-                    },
-                    body: JSON.stringify({
-                        url: currentInaturalistResult.mycomap_blast_url,
-                        rebuild_ncbi: rebuildNcbi,
-                        local_limit: localLimit,
-                        ncbi_limit: ncbiLimit,
-                        include_ncbi: true,
-                        include_local: true,
-                        include_types: Boolean(!inaturalistIncludeTypesCheckbox || inaturalistIncludeTypesCheckbox.checked)
-                    })
+                const outcome = await runObservationMycomapBlast({
+                    button: inaturalistMycomapBlastBtn,
+                    inatObservationId: (String(searchedObservation.inat_source_url || '')
+                        .match(/\/observations\/(\d{1,12})$/) || [])[1] || null,
+                    resultUrl: searchedObservation.mycomap_blast_url,
+                    sequence: searchedObservation.sequence,
+                    rebuildNcbi: Boolean(inaturalistRebuildNcbiCheckbox?.checked),
+                    mycomapHits: getInaturalistBlastLimit(inaturalistLocalLimitInput, 50),
+                    genbankHits: getInaturalistBlastLimit(inaturalistNcbiLimitInput, 100),
+                    includeTypes: Boolean(!inaturalistIncludeTypesCheckbox || inaturalistIncludeTypesCheckbox.checked)
                 });
-                const startData = await startResp.json();
-                if (!startResp.ok) {
-                    throw httpError(startResp, startData.error || 'Failed to start Mycomap BLAST refresh');
-                }
-
-                const jobId = startData.job_id;
-                const pollIntervalMs = rebuildNcbi ? 15000 : 3000;
-                const maxAttempts = rebuildNcbi ? 80 : 20;
-
-                let result = null;
-                for (let attempt = 0; attempt < maxAttempts; attempt++) {
-                    await new Promise(resolve => setTimeout(resolve, pollIntervalMs));
-                    const statusResp = await fetch(`/api/mycomap/refresh/${jobId}`);
-                    const statusData = await statusResp.json();
-                    if (statusData.status === 'finished') {
-                        result = statusData.result;
-                        break;
-                    }
-                    if (statusData.status === 'failed' || statusData.status === 'error') {
-                        throw expectedError(statusData.error || 'Mycomap BLAST refresh failed');
-                    }
-                    if (rebuildNcbi) {
-                        showStatus('Still waiting on the Mycomap NCBI BLAST rebuild...', 'info');
-                    }
-                }
-
-                if (!result) {
-                    throw expectedError('Mycomap BLAST refresh is taking longer than expected. Try again in a few minutes.');
-                }
-                if (result.status === 'error') {
-                    throw expectedError(result.error || 'Mycomap BLAST refresh failed');
-                }
-
-                const added = addSequences(result.sequences);
-                showStatus(`Mycomap BLAST refreshed! Added ${added} new sequences to queue.`, 'success');
-                if (result.warnings && result.warnings.length) {
-                    showStatus(result.warnings.join(' '), 'info');
-                }
+                if (outcome) showStatus(outcome.message, outcome.level);
                 await flagInaturalistObservationAsBlastQuery(searchedObservation, searchedUrl);
 
                 lastBlastQuery = 'iNaturalist';
@@ -6726,11 +6954,13 @@
                 resetInaturalistUI();
 
             } catch (e) {
-                showStatus('Mycomap BLAST error: ' + e.message, 'error');
+                reportWorkflowFailure('tree_builder.inaturalist_mycomap_blast', e);
+                showStatus('MycoMap BLAST error: ' + e.message, 'error');
             }
 
             inaturalistMycomapBlastBtn.disabled = false;
             inaturalistMycomapBlastBtn.innerHTML = originalMycomapBlastHtml;
+            inaturalistMycomapBlastBtn.title = originalMycomapBlastTitle;
         });
     }
 
@@ -6908,15 +7138,15 @@
             // Alan 7/14/26 - Show the queued NCBI wait for both requested rebuilds and automatic new searches.
             clickedBtn.innerHTML =
                 rebuildNcbiBlast || autoCreateMycomapBlast
-                    ? '<i class="fas fa-spinner fa-spin mr-2"></i> Queueing Mycomap BLAST...'
-                    : '<i class="fas fa-spinner fa-spin mr-2"></i> Queueing local BLAST...';
+                    ? '<i class="fas fa-spinner fa-spin mr-2"></i> Queueing MycoMap BLAST...'
+                    : '<i class="fas fa-spinner fa-spin mr-2"></i> Queueing tree...';
             // Alan 7/14/26 - Explain automatic ITS-based Mycomap creation and one-minute NCBI polling before queue submission.
             showStatus(
                 autoCreateMycomapBlast
-                    ? 'Queueing a tree job to create Mycomap BLAST Results from DNA Barcode ITS, add the URL to iNaturalist, and wait for the NCBI results (usually a minute or two)...'
+                    ? `Queueing a tree job to search MycoMap (${localBlastLimit} hits) and GenBank (${ncbiBlastLimit} hits) with the DNA Barcode ITS and add the MycoMap BLAST URL to iNaturalist. The searches usually take a minute or two...`
                     : rebuildNcbiBlast
-                    ? `Queueing a tree job to refresh MycoMap local BLAST (${localBlastLimit} hits) and NCBI BLAST (${ncbiBlastLimit} hits). It resumes as soon as the NCBI results are ready (usually a few minutes) without blocking other tree jobs...`
-                    : `Queueing a tree job to refresh MycoMap local BLAST (${localBlastLimit} hits) in the background...`,
+                    ? `Queueing a tree job to search MycoMap (${localBlastLimit} hits) and GenBank (${ncbiBlastLimit} hits) again. The tree is built as soon as the GenBank results are ready, usually within a few minutes...`
+                    : `Queueing a tree job to search MycoMap again (${localBlastLimit} hits) and reuse its saved GenBank hits...`,
                 'info'
             );
             try {
@@ -7000,7 +7230,8 @@
     const mushroomObserverItems = document.getElementById('mushroom_observer_sequence_items');
     const mushroomObserverActions = document.getElementById('mushroom_observer_actions');
     const mushroomObserverBlastBtn = document.getElementById('mushroom_observer_blast_btn');
-    // The button's own label ("BLAST Sequence"), restored after every search.
+    const mushroomObserverMycomapBlastBtn = document.getElementById('mushroom_observer_mycomap_blast_btn');
+    // The button's own label ("NCBI BLAST"), restored after every search.
     const MUSHROOM_OBSERVER_BLAST_HTML = mushroomObserverBlastBtn.innerHTML;
     // The ITS sequence whose NCBI search is still pending; "Continue" only
     // applies to that query, not to whichever sequence is picked next.
@@ -7021,6 +7252,7 @@
     const mushroomObserverLocalLimit = document.getElementById('mushroom_observer_local_limit');
     const mushroomObserverNcbiLimit = document.getElementById('mushroom_observer_ncbi_limit');
     const mushroomObserverRebuildNcbi = document.getElementById('mushroom_observer_rebuild_ncbi');
+    const mushroomObserverRebuildNcbiOption = document.getElementById('mushroom_observer_rebuild_ncbi_option');
     const mushroomObserverIncludeTypes = document.getElementById('mushroom_observer_include_types');
 
     let currentMushroomObserverResult = null;
@@ -7058,6 +7290,7 @@
     function updateMushroomObserverActions() {
         const hasSelection = Boolean(selectedMushroomObserverSequence());
         mushroomObserverBlastBtn.disabled = !hasSelection;
+        if (mushroomObserverMycomapBlastBtn) mushroomObserverMycomapBlastBtn.disabled = !hasSelection;
         mushroomObserverAddBtn.disabled = !hasSelection;
         mushroomObserverTreeBtn.disabled = !hasSelection;
         if (mushroomObserverThoroughTreeBtn) mushroomObserverThoroughTreeBtn.disabled = !hasSelection;
@@ -7096,8 +7329,11 @@
     }
 
     // Alan 7/17/26 - Default old Mushroom Observer sequences to an NCBI refresh while preserving the user's choice.
+    // Alan 12/30/26 - Only a sequence with a saved MycoMap BLAST has GenBank hits to refresh.
     function applyMushroomObserverNcbiDefault(sequence) {
-        if (!sequence || !sequence.created_at) {
+        const hasSavedBlast = Boolean(sequence && sequence.mycomap_blast_url);
+        mushroomObserverRebuildNcbiOption?.classList.toggle('hidden', !hasSavedBlast);
+        if (!hasSavedBlast || !sequence.created_at) {
             mushroomObserverRebuildNcbi.checked = false;
             return;
         }
@@ -7253,7 +7489,10 @@
             const response = await fetchInBackground('/api/blast', {
                 method: 'POST',
                 headers: {'Content-Type': 'application/json', 'X-CSRFToken': csrfToken},
-                body: JSON.stringify({query: selected.sequence})
+                body: JSON.stringify({
+                    query: selected.sequence,
+                    max_sequences: getInaturalistBlastLimit(mushroomObserverNcbiLimit, 100)
+                })
             });
             const data = await response.json();
             const waiting = pendingBlastError(data);
@@ -7271,6 +7510,39 @@
             mushroomObserverPendingBlastId = pending ? Number(selected.id) : null;
             mushroomObserverBlastBtn.innerHTML = '';  // clear the spinner first
             renderMushroomObserverBlastLabel();
+        }
+    });
+
+    // Alan 12/30/26 - The same MycoMap search the iNaturalist panel offers.
+    mushroomObserverMycomapBlastBtn?.addEventListener('click', async () => {
+        const selected = selectedMushroomObserverSequence();
+        if (!selected) {
+            showStatus('Choose an ITS sequence first.', 'error');
+            return;
+        }
+        const originalHtml = mushroomObserverMycomapBlastBtn.innerHTML;
+        const originalTitle = mushroomObserverMycomapBlastBtn.title;
+        mushroomObserverMycomapBlastBtn.disabled = true;
+        mushroomObserverMycomapBlastBtn.innerHTML = '<i class="fas fa-spinner fa-spin mr-2"></i> Searching...';
+        try {
+            const outcome = await runObservationMycomapBlast({
+                button: mushroomObserverMycomapBlastBtn,
+                resultUrl: selected.mycomap_blast_url,
+                sequence: selected.sequence,
+                rebuildNcbi: Boolean(mushroomObserverRebuildNcbi.checked),
+                mycomapHits: getInaturalistBlastLimit(mushroomObserverLocalLimit, 50),
+                genbankHits: getInaturalistBlastLimit(mushroomObserverNcbiLimit, 100),
+                includeTypes: Boolean(!mushroomObserverIncludeTypes || mushroomObserverIncludeTypes.checked)
+            });
+            lastBlastQuery = 'Mushroom Observer';
+            if (outcome) showStatus(outcome.message, outcome.level);
+        } catch (error) {
+            reportWorkflowFailure('tree_builder.mushroom_observer_mycomap_blast', error);
+            showStatus('MycoMap BLAST error: ' + error.message, 'error');
+        } finally {
+            mushroomObserverMycomapBlastBtn.disabled = !selectedMushroomObserverSequence();
+            mushroomObserverMycomapBlastBtn.innerHTML = originalHtml;
+            mushroomObserverMycomapBlastBtn.title = originalTitle;
         }
     });
 
@@ -7560,7 +7832,7 @@
 
     // MrBayes: generations is a maximum whenever the convergence stop rule is
     // on, so these defaults must match Config.DEFAULT_MCMC_* on the server.
-    const MB_DEFAULT_MAX_GENERATIONS = 1000000;
+    const MB_DEFAULT_MAX_GENERATIONS = 20000000;
     // What a run that cannot stop itself gets instead. The ceiling above is
     // only reasonable because the stop rule is expected to end the run well
     // before it; without one, the ceiling is simply the full length of the run.
@@ -7595,7 +7867,7 @@
     /** Keep the generations field honest about what it means. With the stop
      *  rule on it is a ceiling the run is expected to duck under; with it off
      *  it is the full length of the run, so leaving the ceiling default there
-     *  would silently request 5x the work with no way to finish early. A value
+     *  would silently request 100x the work with no way to finish early. A value
      *  the user typed themselves is never overwritten. */
     function syncMrBayesGenerationsDefault() {
         const mbGen = document.getElementById('mb_gen');
@@ -7604,9 +7876,12 @@
         const label = document.getElementById('mb_gen_label');
         if (label) label.textContent = stopRule ? 'Maximum generations' : 'Generations';
         if (mbGen.dataset.userEdited === '1') return;
-        mbGen.value = stopRule
-            ? MB_DEFAULT_MAX_GENERATIONS
-            : MB_DEFAULT_FIXED_RUN_GENERATIONS;
+        mbGen.value = mbDefaultGenerations();
+    }
+
+    /** What an untouched or emptied generations field stands for. */
+    function mbDefaultGenerations() {
+        return mbStopEarlyValue() ? MB_DEFAULT_MAX_GENERATIONS : MB_DEFAULT_FIXED_RUN_GENERATIONS;
     }
 
     /** What the form is actually asking the server for. */
@@ -7619,9 +7894,8 @@
     // (tests/test_mrbayes_submission_warnings.py keeps them equal): per tier,
     // [largest sequence count or null, recommended ceiling, what past runs needed].
     const MB_GENERATION_GUIDE = [
-        [40, 1000000, '0.4 to 0.9 million'],
-        [55, 5000000, '3 to 4 million'],
-        [null, 20000000, '5 to 15 million'],
+        [55, 10000000, '0.4 to 9 million'],
+        [null, 20000000, '0.9 to 15.5 million'],
     ];
     const MB_LARGE_SEQUENCE_COUNT = 150;
     const MB_MIN_SEQUENCES = 4;
@@ -7640,14 +7914,14 @@
             const ceiling = stopEarly && runs >= 2;
             warnings.push(`MrBayes is set to ${generations.toLocaleString('en-US')} generations for `
                 + `${count} sequences. Past Dikarya runs of this size needed about ${typical} `
-                + 'generations to converge, and shorter runs ended unconverged. Consider '
+                + 'generations to converge, so this one may end unconverged. Consider '
                 + (ceiling
                     ? `a maximum of at least ${recommended.toLocaleString('en-US')}. It stops early once `
                         + 'the runs agree, so a higher maximum costs nothing when it is not needed.'
                     : `at least ${recommended.toLocaleString('en-US')}.`));
         }
         if (count > MB_LARGE_SEQUENCE_COUNT) {
-            warnings.push(`MrBayes with ${count} sequences can take many hours, and one of three past `
+            warnings.push(`MrBayes with ${count} sequences can take many hours, and one of four past `
                 + 'Dikarya runs this large had not converged after 20 million generations. RAxML-NG '
                 + 'or IQ-TREE give a supported tree for this many sequences much faster.');
         }
@@ -7663,7 +7937,7 @@
                 sequenceQueue.length,
                 // The same fallbacks the submission uses for an emptied field, so the
                 // advice describes the run that would actually be sent.
-                parseInt(document.getElementById('mb_gen')?.value, 10) || MB_DEFAULT_MAX_GENERATIONS,
+                parseInt(document.getElementById('mb_gen')?.value, 10) || mbDefaultGenerations(),
                 parseInt(document.getElementById('mb_runs')?.value, 10) || 2,
                 mbStopEarlyValue())
             : [];
@@ -7712,7 +7986,7 @@
             terminalTrim = `${selectedText('its_region')}, ${terminalTrim}`;
         }
         if (treeMethodSelect.value === 'mrbayes') {
-            const generations = parseInt(document.getElementById('mb_gen')?.value, 10) || MB_DEFAULT_MAX_GENERATIONS;
+            const generations = parseInt(document.getElementById('mb_gen')?.value, 10) || mbDefaultGenerations();
             const runs = parseInt(document.getElementById('mb_runs')?.value, 10) || 2;
             const chains = parseInt(document.getElementById('mb_chains')?.value, 10) || 4;
             const burnin = parseFloat(document.getElementById('mb_burnin')?.value) || 0;
@@ -8304,7 +8578,7 @@
                 : 0,
 
             // Bayes params
-            mcmc_generations: parseInt(document.getElementById('mb_gen').value) || MB_DEFAULT_MAX_GENERATIONS,
+            mcmc_generations: parseInt(document.getElementById('mb_gen').value) || mbDefaultGenerations(),
             mcmc_nruns: parseInt(document.getElementById('mb_runs').value) || 2,
             mcmc_nchains: parseInt(document.getElementById('mb_chains').value) || 4,
             mcmc_burnin_fraction: (parseFloat(document.getElementById('mb_burnin').value) || 0) / 100,
@@ -8651,8 +8925,11 @@
             }
         }
 
-        setFieldValue('mb_gen', p.mcmc_generations);
-        if (p.mcmc_generations !== undefined && p.mcmc_generations !== null) {
+        // Only a MrBayes job ran with this number. Any other job stores whatever the
+        // form's default was then, which must not replace today's if the user
+        // switches the recompute to MrBayes.
+        if (method === 'mrbayes' && p.mcmc_generations !== undefined && p.mcmc_generations !== null) {
+            setFieldValue('mb_gen', p.mcmc_generations);
             // What this job actually ran with. Stop the stop-rule default from
             // overwriting it a few lines below.
             const mbGenInput = document.getElementById('mb_gen');
@@ -8750,7 +9027,7 @@
             alrt_replicates: method === 'iqtree'
                 ? (parseInt(document.getElementById('alrt_replicates')?.value, 10) || 0)
                 : 0,
-            mcmc_generations: parseInt(document.getElementById('mb_gen').value, 10) || MB_DEFAULT_MAX_GENERATIONS,
+            mcmc_generations: parseInt(document.getElementById('mb_gen').value, 10) || mbDefaultGenerations(),
             mcmc_nruns: parseInt(document.getElementById('mb_runs').value, 10) || 2,
             mcmc_nchains: parseInt(document.getElementById('mb_chains').value, 10) || 4,
             mcmc_burnin_fraction: (parseFloat(document.getElementById('mb_burnin').value) || 0) / 100,

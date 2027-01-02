@@ -837,6 +837,9 @@
         getStats() { return { supportType: 'none', maxSupport: 0 }; }
 
         // Alan 5/9/26 - Add a public metric-filter stats hook so the controller can size sequence filter sliders from the loaded tree.
+        // Alan 12/31/26 - Fold identical tips (stubs for the no-op viewer).
+        setFoldIdentical() { return this.getSequenceFilterStats(); }
+        getFoldableTipCount() { return 0; }
         getSequenceFilterStats() { return { totalTips: 0, visibleTips: 0, hiddenTips: 0, metricTips: 0, metricsAvailable: false }; }
 
         // Alan 5/9/26 - Add a public metric-filter setter so toolbar sliders can hide tips without mutating the saved tree.
@@ -1192,6 +1195,9 @@
             const next = (typeof name === 'string' && name) ? name : null;
             if (this.focalTipName === next) return;
             this.focalTipName = next;
+            // Alan 12/31/26 - The sequence of interest keeps its own row when identical tips are folded.
+            // Unfolded, this only recounts what the button would hide.
+            if (this.tree) this._applySequenceFilters({ updateDisplay: Boolean(this.options.foldIdentical) });
             if (this.tree && typeof this._updateNodeStylesOnly === 'function') this._updateNodeStylesOnly();
         }
 
@@ -1396,20 +1402,13 @@
                         (node) => window.DikaryaTipRecords?.showCardForNode(node, { pinned: true }),
                         (node) => Boolean(window.DikaryaTipRecords?.hasCardForNode?.(node))
                     ]);
-                    // Alan 12/17/26 - A ready-to-paste comment for this tip's own iNaturalist or
-                    // Mushroom Observer observation: a frozen picture of the tree centred on it
-                    // (partials/comment_image_modal.html, comment_image_service.py).
-                    const commentSiteFor = (node) => {
-                        const refs = window.DikaryaTipRecords?.refsForNode(node) || [];
-                        if (refs.some(ref => String(ref).startsWith('inat:'))) return 'inat';
-                        if (refs.some(ref => String(ref).startsWith('mo:'))) return 'mo';
-                        return null;
-                    };
+                    // Alan 12/31/26 - Share a frozen picture of the tree centered on this tip, as an
+                    // iNaturalist or Mushroom Observer comment or a plain link. Offered for every tip;
+                    // it used to need an observation (partials/comment_image_modal.html).
                     n.menu_items.push([
-                        (node) => (commentSiteFor(node) === 'mo' ? 'Copy MO comment' : 'Copy iNat comment'),
-                        (node) => window.DikaryaCommentImage?.open(
-                            window.DikaryaTipRecords?.originalName(node), commentSiteFor(node)),
-                        (node) => Boolean(window.DikaryaCommentImage && commentSiteFor(node))
+                        () => 'Share tree around this',
+                        (node) => window.DikaryaCommentImage?.open(this._getNodeId(node)),
+                        (node) => Boolean(window.DikaryaCommentImage && this._getNodeId(node))
                     ]);
                     // Alan 12/12/26 - Pan the collection-site map to this tip (tree_map_view.js).
                     // Alan 12/12/26 - When the clicked tip is part of a multi-tip selection (e.g. a
@@ -2169,6 +2168,8 @@
                     // Alan 9/24/26 - Re-add the type-specimen badge after phylotree rewrites the label.
                     this._decorateTypeSpecimen(element, node);
                     this._decorateDirtyRead(element, node);
+                    // Alan 12/31/26 - "+ N identical" on a row that stands for folded tips.
+                    this._decorateFoldedTips(element, node);
                     // Alan 11/11/26 - Give the label its saved font now; drawNode just reset it.
                     this._sizeTipLabel(element, node);
                     // Alan 9/23/26 - Runs after phylotree (re)draws each node, so a polytomy
@@ -3230,14 +3231,20 @@
         }
 
         applyFilter(text) {
-            if (!text) {
+            this._searchText = text || '';
+            this._markSearchMatches();
+            this._updateNodeStylesOnly();
+        }
+
+        // Alan 1/2/27 - Also run when tips are folded or unfolded, which changes the row a match lights up.
+        _markSearchMatches() {
+            const term = (this._searchText || '').toLowerCase();
+            if (!term) {
                 // FAST: Iterate Array
                 for (const n of this.allNodes) { delete n.__search_match; }
-                this._updateNodeStylesOnly();
                 return;
             }
 
-            const term = text.toLowerCase();
             // FAST: Iterate Array
             for (const n of this.allNodes) {
                 const name = n.data.name || "";
@@ -3245,8 +3252,10 @@
                 const savedName = n.data.__original_name || "";
                 n.__search_match = name.toLowerCase().includes(term) || savedName.toLowerCase().includes(term);
             }
-
-            this._updateNodeStylesOnly();
+            // Alan 12/31/26 - A match on a folded tip lights up the row that stands for it.
+            for (const n of this.allNodes) {
+                if (n.__foldedInto && n.__search_match) n.__foldedInto.__search_match = true;
+            }
         }
 
         getNodeIdFromEvent(event) {
@@ -3339,11 +3348,19 @@
                     if (!display) return;
                     node.data.__original_name = id;
                     node.data.name = (display.data || display).name;
-                    node.notshown = Boolean(display.notshown);
+                    // Alan 12/31/26 - Folding is only how the tree is drawn; the file keeps those tips.
+                    node.notshown = Boolean(display.notshown && !display.__foldedInto);
                 });
             }
-            // Alan 12/13/26 - No {Selected} tag: Biopython read 'A B'{Selected} as a tip named "{Selected}", losing the real name.
-            return tree.getNewick(() => "");
+            // Alan 12/31/26 - Same for the display tree itself, put back once it is written.
+            const folded = this.exportTree ? [] : this._getLeafNodes().filter(node => node.__foldedInto);
+            folded.forEach((node) => { node.notshown = false; });
+            try {
+                // Alan 12/13/26 - No {Selected} tag: Biopython read 'A B'{Selected} as a tip named "{Selected}", losing the real name.
+                return tree.getNewick(() => "");
+            } finally {
+                folded.forEach((node) => { node.notshown = true; });
+            }
         }
 
         exportSVG() {
@@ -3691,62 +3708,75 @@
                     reject(new Error('Failed to render SVG as image (check for unsupported CSS or external resources).'));
                 };
 
-                img.onload = () => {
+                img.onload = async () => {
                     URL.revokeObjectURL(svgUrl);
                     try {
                         // Alan 10/20/26 - A widened or clade-stretched tree can be wider than
                         // a canvas may be (32,767px a side, ~268M px in all in Chrome), and an
                         // oversized canvas exports silently blank. Lower the resolution to fit.
-                        const scale = Math.min(
+                        const area = Math.max(1, width * height);
+                        const fullScale = Math.min(
                             window.devicePixelRatio || 1,
                             32767 / Math.max(1, width),
                             32767 / Math.max(1, height),
-                            Math.sqrt(268000000 / Math.max(1, width * height))
+                            Math.sqrt(268000000 / area)
                         );
-                        const canvas = document.createElement('canvas');
-                        canvas.width = Math.round(width * scale);
-                        canvas.height = Math.round(height * scale);
-
-                        const ctx = canvas.getContext('2d');
-                        if (!ctx) {
-                            reject(new Error('Could not obtain 2D canvas context.'));
+                        // Alan 12/31/26 - Safari on iPhones and iPads stops far earlier, at
+                        // 8192 x 8192 pixels in all (4096 x 4096 on older ones), and answers
+                        // with no image, so ask again at those sizes.
+                        let imageBlob = null;
+                        let tried = null;
+                        for (const pixels of [Infinity, 8192 * 8192, 4096 * 4096]) {
+                            const scale = Math.min(fullScale, Math.sqrt(pixels / area));
+                            if (scale === tried) continue;
+                            tried = scale;
+                            imageBlob = await this._encodeExportImage(img, width, height, scale, mimeType, quality);
+                            if (imageBlob) break;
+                        }
+                        if (!imageBlob) {
+                            reject(new Error(`this browser could not make a ${extension.toUpperCase()} of a tree this large. Try the SVG download.`));
                             return;
                         }
-
-                        // JPEG has no alpha channel; PNG deliberately retains transparency.
-                        if (mimeType === 'image/jpeg') {
-                            ctx.fillStyle = '#ffffff';
-                            ctx.fillRect(0, 0, canvas.width, canvas.height);
-                        }
-                        ctx.scale(scale, scale);
-                        ctx.drawImage(img, 0, 0, width, height);
-
-                        canvas.toBlob(imageBlob => {
-                            if (!imageBlob) {
-                                reject(new Error(`canvas.toBlob() returned null, so ${extension.toUpperCase()} encoding failed.`));
-                                return;
-                            }
-                            let imageUrl;
-                            try {
-                                imageUrl = URL.createObjectURL(imageBlob);
-                                const link = document.createElement('a');
-                                link.href = imageUrl;
-                                link.download = `tree_${Date.now()}.${extension}`;
-                                document.body.appendChild(link);
-                                link.click();
-                                document.body.removeChild(link);
-                                resolve();
-                            } catch (err) {
-                                reject(err);
-                            } finally {
-                                if (imageUrl) URL.revokeObjectURL(imageUrl);
-                            }
-                        }, mimeType, quality);
-
+                        const imageUrl = URL.createObjectURL(imageBlob);
+                        const link = document.createElement('a');
+                        link.href = imageUrl;
+                        link.download = `tree_${Date.now()}.${extension}`;
+                        document.body.appendChild(link);
+                        link.click();
+                        document.body.removeChild(link);
+                        // Safari reads the file only after the user accepts the download.
+                        setTimeout(() => URL.revokeObjectURL(imageUrl), 60000);
+                        resolve();
                     } catch (err) { reject(err); }
                 };
 
                 img.src = svgUrl;
+            });
+        }
+
+        /**
+         * Draw a loaded SVG image at one scale and encode it.
+         *
+         * @returns {Promise<Blob|null>} null when the browser cannot make a canvas that large
+         */
+        _encodeExportImage(img, width, height, scale, mimeType, quality) {
+            return new Promise(resolve => {
+                const canvas = document.createElement('canvas');
+                canvas.width = Math.round(width * scale);
+                canvas.height = Math.round(height * scale);
+                const ctx = canvas.getContext('2d');
+                if (!ctx) { resolve(null); return; }
+                // JPEG has no alpha channel; PNG deliberately retains transparency.
+                if (mimeType === 'image/jpeg') {
+                    ctx.fillStyle = '#ffffff';
+                    ctx.fillRect(0, 0, canvas.width, canvas.height);
+                }
+                ctx.scale(scale, scale);
+                ctx.drawImage(img, 0, 0, width, height);
+                canvas.toBlob(blob => {
+                    canvas.width = canvas.height = 0; // iOS counts canvases against one memory limit
+                    resolve(blob);
+                }, mimeType, quality);
             });
         }
 
@@ -4256,7 +4286,8 @@
         _getSequenceFilterStats(leaves = null) {
             const leafNodes = leaves || this._getLeafNodes();
             const totalTips = leafNodes.length;
-            const hiddenTips = leafNodes.filter(node => node.notshown).length;
+            // Alan 12/31/26 - A folded tip is not one the sliders filtered out.
+            const hiddenTips = leafNodes.filter(node => node.notshown && !node.__foldedInto).length;
             const metricTips = leafNodes.filter(node => node.__sequenceMetrics?.blast_metrics_available).length;
 
             return {
@@ -4283,6 +4314,9 @@
             leaves.forEach(leaf => {
                 leaf.notshown = !this._passesSequenceFilters(leaf);
             });
+            // Alan 12/31/26 - Fold identical tips among those the sliders left on show.
+            this._foldIdenticalTips(leaves);
+            this._markSearchMatches();
 
             const stats = this._getSequenceFilterStats(leaves);
             if (updateDisplay) {
@@ -4291,6 +4325,97 @@
                 window.DikaryaTreeMap?.visibilityChanged?.();
             }
             return stats;
+        }
+
+        /**
+         * Alan 12/31/26 - "Fold identical": of the tips with no distance between them, keep one
+         * per species name and mark the rest folded, so a common species takes one row
+         * ("... + 31 identical"). Display only: a folded tip is notshown like a filtered one,
+         * but __foldedInto keeps it in the Newick download, the map and the filter counts.
+         * Types, the sequence of interest and suspected dirty reads always keep their own row.
+         */
+        _foldIdenticalTips(leaves) {
+            this._foldableTipCount = 0;
+            leaves.forEach((leaf) => { leaf.__foldedInto = null; leaf.__foldedCount = 0; });
+            const seen = new Set();
+            for (const leaf of leaves) {
+                if (leaf.notshown || seen.has(leaf)) continue;
+                const component = this._zeroLengthPolytomyForTip(leaf);
+                if (!component) continue;
+                component.tips.forEach((tip) => seen.add(tip));
+                const members = new Set(component.tips);
+                const rows = new Map();
+                for (const tip of leaves) {
+                    if (!members.has(tip) || tip.notshown || tip.__typeSpecimen || tip.__dirtyRead
+                        || this._getNodeId(tip) === this.focalTipName) continue;
+                    const name = this._foldName(tip);
+                    if (!name) continue;  // no species in the label: these may be anything
+                    if (!rows.has(name)) rows.set(name, []);
+                    rows.get(name).push(tip);
+                }
+                rows.forEach(([first, ...others]) => {
+                    this._foldableTipCount += others.length;
+                    if (!this.options.foldIdentical || !others.length
+                        || this._unfoldedTips?.has(this._getNodeId(first))) return;
+                    first.__foldedCount = others.length;
+                    others.forEach((tip) => { tip.notshown = true; tip.__foldedInto = first; });
+                });
+            }
+        }
+
+        // Alan 12/31/26 - The species name in a tip label; tips are folded only with their namesakes.
+        _foldName(tip) {
+            const label = String((tip.data || tip).name || '');
+            const extract = this.options.speciesNameOf;
+            return (typeof extract === 'function' && extract(label)) || '';
+        }
+
+        // Alan 12/31/26 - Turn folding on or off. Off also forgets groups opened one at a time.
+        setFoldIdentical(on) {
+            this.options.foldIdentical = Boolean(on);
+            this._unfoldedTips = new Set();
+            return this._applySequenceFilters({ updateDisplay: true });
+        }
+
+        // Alan 12/31/26 - How many tips folding hides, or would hide.
+        getFoldableTipCount() {
+            return this._foldableTipCount || 0;
+        }
+
+        // Alan 12/31/26 - "+ 31 identical" after a folded row's label; clicking it opens that group.
+        _decorateFoldedTips(element, node) {
+            const group = element && typeof element.node === 'function' ? element.node() : null;
+            const label = group?.querySelector?.('text.phylotree-node-text');
+            if (!label) return;
+            let badge = label.querySelector('tspan.fold-badge');
+            const count = (node && node.__foldedCount) || 0;
+            if (!count || !label.textContent) {
+                badge?.remove();
+                return;
+            }
+            if (!badge) {
+                badge = document.createElementNS(SVG_NS, 'tspan');
+                badge.setAttribute('class', 'fold-badge');
+                badge.setAttribute('dx', '0.4em');
+                badge.style.setProperty('font-weight', '700', 'important');
+                badge.style.setProperty('fill', 'var(--fold-badge, #1d4ed8)', 'important');
+                badge.style.setProperty('cursor', 'pointer');
+                // The label selects its tip on click, so the badge keeps its own events.
+                ['mousedown', 'pointerdown', 'dblclick'].forEach((type) =>
+                    badge.addEventListener(type, (event) => event.stopPropagation()));
+            }
+            badge.onclick = (event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                this._unfoldedTips = this._unfoldedTips || new Set();
+                this._unfoldedTips.add(this._getNodeId(node));
+                this._applySequenceFilters({ updateDisplay: true });
+                this.callbacks.onFoldChange?.();
+            };
+            const text = `+ ${count} identical`;
+            if (badge.textContent !== text) badge.textContent = text;
+            // Last in the label, after a type or dirty-read badge added this pass.
+            if (label.lastElementChild !== badge) label.appendChild(badge);
         }
 
         // Alan 5/9/26 - Refresh the rendered SVG after sequence metric filters change.
@@ -5365,8 +5490,9 @@
                 // gestures. In Navigate mode the touch click guard below must not swallow
                 // their D3 callbacks (Prune, Rename, Collapse, and so on) before they bubble
                 // to the menu item. The pointer bookkeeping has the same exemption.
+                // Alan 1/2/27 - So is the "+ 31 identical" badge of a folded row.
                 const target = event.target;
-                if (target?.closest?.('.phylotree-context-menu')) return;
+                if (target?.closest?.('.phylotree-context-menu, .fold-badge')) return;
 
                 // Only intercept Left Click without modifiers (simple select)
                 const isSimpleClick = event.button === 0 && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey;
@@ -5521,7 +5647,7 @@
             // Alan 8/28/26 - The native action menu is inside the tree container, but its taps
             // are controls, not tree gestures. Tracking them used to suppress the compatibility
             // click before phylotree's shared Prune/Copy/Collapse callback could execute.
-            if (event.target?.closest?.('.phylotree-context-menu')) return;
+            if (event.target?.closest?.('.phylotree-context-menu, .fold-badge')) return;
             const node = this._getContextMenuNode(event.target);
             const pointer = {
                 pointerId: event.pointerId,
@@ -6438,13 +6564,14 @@
         }
 
         // Alan 5/13/26 - Expose rendered, unpruned tip order so the Alignment Viewer can default to tree order.
+        // Alan 1/2/27 - With the folded tips: folding is display only, and the alignment has them too.
         getVisibleTipOrder() {
             if (!this.tree) return [];
             const names = [];
             const seen = new Set();
             this.tree.traverse_and_compute(n => {
                 if (n.children && n.children.length) return;
-                if (n.notshown) return;
+                if (n.notshown && !n.__foldedInto) return;
                 const id = this._getNodeId(n);
                 if (id && !seen.has(id)) {
                     seen.add(id);
@@ -6467,6 +6594,13 @@
                 ? new Map(this._tipHighlightStyles) : new Map();
         }
 
+        // Alan 12/31/26 - The tip Share centers its picture on: the one selected last, because
+        // clicks add to the selection and an earlier pick is often still in it.
+        getLastSelectedTipName() {
+            const tips = new Set(this.getSelectedTipNames());
+            return this._getVisibleSelectionIds().reverse().find(id => tips.has(id)) || null;
+        }
+
         // Alan 5/13/26 - Expose visible selected tip names so the Alignment Viewer can default to selection.
         getSelectedTipNames() {
             const selected = this.getSelectedNodes();
@@ -6474,7 +6608,7 @@
             const seen = new Set();
             for (const node of selected) {
                 if (node.children && node.children.length) continue;
-                if (node.notshown) continue;
+                if (node.notshown && !node.__foldedInto) continue;
                 const id = this._getNodeId(node);
                 if (id && !seen.has(id)) {
                     seen.add(id);
